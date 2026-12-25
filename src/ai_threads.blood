@@ -1203,19 +1203,130 @@ pub fn handle_agent_hook_json(cfg: Config, agent_raw: str, payload: str) -> Opti
     .None
 }
 
-pub fn generate_claude_hook_settings_json(exe_path: str) -> str {
-    let cmd = "${exe_path} hook claude-code"
-    let out = std.bytes.Bytes.with_capacity(512u64)
-    out.push_str("{\n  \"hooks\": {\n")
-    let events: [str; 3] = ["PreToolUse", "PostToolUse", "PostToolUseFailure"]
-    for i in 0u64..3u64 {
-        if i > 0u64 { out.push_str(",\n") }
-        out.push_str("    \"${events[i]}\": [\n      {\n        \"matcher\": \"^Bash$\",\n        \"hooks\": [\n          {\n            \"type\": \"command\",\n            \"command\": ")
-        std.json.push_str(mut out, cmd)
-        out.push_str("\n          }\n        ]\n      }\n    ]")
+/// Serializes any parsed `std.json.Value` back to canonical JSON so config mergers
+/// preserve all sibling keys, arrays, numbers, booleans, and nested objects.
+pub fn json_value_write(mut out: std.bytes.Bytes, v: std.json.Value) {
+    match v {
+        std.json.Value.Null => out.push_str("null"),
+        std.json.Value.Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        std.json.Value.Number { value } => out.push_str("${value}"),
+        std.json.Value.Str { value } => std.json.push_str(mut out, value),
+        std.json.Value.List { items } => {
+            out.push_byte('[')
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_byte(',') }
+                json_value_write(mut out, items.get(i))
+            }
+            out.push_byte(']')
+        },
+        std.json.Value.Object { keys, values } => {
+            out.push_byte('{')
+            let n = std.num.min(keys.len(), values.len())
+            for i in 0u64..n {
+                if i > 0u64 { out.push_byte(',') }
+                std.json.push_str(mut out, keys.get(i))
+                out.push_byte(':')
+                json_value_write(mut out, values.get(i))
+            }
+            out.push_byte('}')
+        },
     }
-    out.push_str("\n  }\n}\n")
-    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+/// Safely merges a `key -> raw_value_json` entry into an existing JSON object string,
+/// preserving all unrelated sibling keys verbatim. If `existing` is empty, creates a new object.
+/// Returns `Err` (`.None`) if `existing` is non-empty but invalid JSON so caller refuses to clobber it.
+pub fn json_merge_object_key(existing: str, target_key: str, raw_value_json: str) -> Option<str> {
+    let tr = existing.trim()
+    if tr.len() == 0u64 {
+        let out = std.bytes.Bytes.with_capacity(target_key.len() + raw_value_json.len() + 16u64)
+        out.push_str("{\n  ")
+        std.json.push_str(mut out, target_key)
+        out.push_str(": ")
+        out.push_str(raw_value_json)
+        out.push_str("\n}\n")
+        return try { .Some(out.to_str()?) } catch { _ => .None }
+    }
+    let root_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(tr)?) } catch { _ => .None }
+    let .Some(root) = root_opt else { return .None }
+    match root {
+        std.json.Value.Object { keys, values } => {
+            let out = std.bytes.Bytes.with_capacity(tr.len() + raw_value_json.len() + 32u64)
+            out.push_str("{\n")
+            let n = std.num.min(keys.len(), values.len())
+            let emitted: u64 = 0u64
+            for i in 0u64..n {
+                let k = keys.get(i)
+                if k == target_key { continue }
+                if emitted > 0u64 { out.push_str(",\n") }
+                out.push_str("  ")
+                std.json.push_str(mut out, k)
+                out.push_str(": ")
+                json_value_write(mut out, values.get(i))
+                emitted += 1u64
+            }
+            if emitted > 0u64 { out.push_str(",\n") }
+            out.push_str("  ")
+            std.json.push_str(mut out, target_key)
+            out.push_str(": ")
+            out.push_str(raw_value_json)
+            out.push_str("\n}\n")
+            try { .Some(out.to_str()?) } catch { _ => .None }
+        },
+        _ => .None,
+    }
+}
+
+/// Safely merges `sub_key -> raw_sub_value_json` inside a nested object `parent_key` of `existing`,
+/// preserving both all sibling top-level keys and all sibling keys inside `parent_key`
+/// (e.g. existing `hooks` events or existing `mcpServers` entries).
+pub fn json_merge_nested_object_key(
+    existing: str,
+    parent_key: str,
+    sub_key: str,
+    raw_sub_value_json: str,
+) -> Option<str> {
+    let existing_parent_str = ""
+    let tr = existing.trim()
+    if tr.len() > 0u64 {
+        let root_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(tr)?) } catch { _ => .None }
+        let .Some(root) = root_opt else { return .None }
+        if root.get_view(parent_key) is .Some(pv) {
+            let pb = std.bytes.Bytes.with_capacity(256u64)
+            json_value_write(mut pb, pv)
+            existing_parent_str = try { pb.to_str()? } catch { _ => "" }
+        }
+    }
+    let merged_parent_opt = json_merge_object_key(existing_parent_str, sub_key, raw_sub_value_json)
+    let .Some(merged_parent) = merged_parent_opt else { return .None }
+    json_merge_object_key(existing, parent_key, merged_parent.trim())
+}
+
+pub fn generate_claude_hook_entry_json(exe_path: str) -> str {
+    let cmd = "${exe_path} hook claude-code"
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("[{\"matcher\":\"^Bash$\",\"hooks\":[{\"type\":\"command\",\"command\":")
+    std.json.push_str(mut out, cmd)
+    out.push_str("}]}]")
+    try { out.to_str()? } catch { std.Malformed { .. } => "[]" }
+}
+
+/// Merges Claude Code `PreToolUse`/`PostToolUse`/`PostToolUseFailure` Bash hooks into `existing_json`
+/// without clobbering existing settings or other hook event handlers.
+pub fn merge_claude_hook_settings_json(existing_json: str, exe_path: str) -> Option<str> {
+    let entry_json = generate_claude_hook_entry_json(exe_path)
+    let cur = existing_json.clone()
+    let events: [str; 3] = ["PreToolUse", "PostToolUse", "PostToolUseFailure"]
+    for ev in events {
+        let next_opt = json_merge_nested_object_key(cur, "hooks", ev, entry_json)
+        let .Some(next) = next_opt else { return .None }
+        cur = next
+    }
+    .Some(cur)
+}
+
+pub fn generate_claude_hook_settings_json(exe_path: str) -> str {
+    merge_claude_hook_settings_json("", exe_path) ?? "{}"
 }
 
 /// Entry point for `batuin hook [install <AGENT> | <AGENT>]`.
@@ -1243,7 +1354,12 @@ pub fn cmd_hook(cfg: Config, args: [str]) -> u8 needs {
         if agent == "claude-code" {
             let target = "${home}/.claude/settings.json"
             ensure_parent_dir(target)
-            let json_text = generate_claude_hook_settings_json(exe)
+            let existing = try { std.sys.Fs.read_text(target)? } catch { _ => "" }
+            let merged_opt = merge_claude_hook_settings_json(existing, exe)
+            let .Some(json_text) = merged_opt else {
+                std.sys.Stdio.eprintln("batuin hook install: refusing to overwrite invalid JSON in ${target}")
+                return 1u8
+            }
             try { std.sys.write_text(target, json_text)? } catch {
                 std.sys.IoError { .. } => {
                     std.sys.Stdio.eprintln("batuin hook install: failed to write ${target}")

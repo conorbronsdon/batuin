@@ -572,12 +572,23 @@ pub fn mcp_handle_jsonrpc_line(cfg: Config, line: str) -> Option<str> needs {
     .Some(mcp_err_response(id_json, -32601i64, "Method not found: '${method}'"))
 }
 
-pub fn generate_mcp_install_json(exe_path: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(256u64)
-    out.push_str("{\n  \"mcpServers\": {\n    \"atuin\": {\n      \"type\": \"stdio\",\n      \"command\": ")
+pub fn generate_mcp_server_entry_json(exe_path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("{\"type\":\"stdio\",\"command\":")
     std.json.push_str(mut out, exe_path)
-    out.push_str(",\n      \"args\": [\"mcp\"],\n      \"env\": {}\n    }\n  }\n}\n")
+    out.push_str(",\"args\":[\"mcp\"],\"env\":{}}")
     try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+/// Safely merges `mcpServers.atuin` into an existing agent MCP config file without
+/// clobbering sibling top-level keys or other registered MCP servers.
+pub fn merge_mcp_install_json(existing_json: str, exe_path: str) -> Option<str> {
+    let entry_json = generate_mcp_server_entry_json(exe_path)
+    json_merge_nested_object_key(existing_json, "mcpServers", "atuin", entry_json)
+}
+
+pub fn generate_mcp_install_json(exe_path: str) -> str {
+    merge_mcp_install_json("", exe_path) ?? "{}"
 }
 
 priv fn mcp_install_agent(agent_raw: str) -> u8 needs { DaemonNative, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
@@ -605,7 +616,12 @@ priv fn mcp_install_agent(agent_raw: str) -> u8 needs { DaemonNative, std.sys.En
         return 2u8
     }
     ensure_parent_dir(target)
-    let content = generate_mcp_install_json(exe)
+    let existing = try { std.sys.Fs.read_text(target)? } catch { _ => "" }
+    let merged_opt = merge_mcp_install_json(existing, exe)
+    let .Some(content) = merged_opt else {
+        std.sys.Stdio.eprintln("batuin mcp install: refusing to overwrite invalid JSON in ${target}")
+        return 1u8
+    }
     try { std.sys.write_text(target, content)? } catch {
         std.sys.IoError { .. } => {
             std.sys.Stdio.eprintln("batuin mcp install: failed to write ${target}")

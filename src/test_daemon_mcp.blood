@@ -315,12 +315,43 @@ test "ai_threads: threads push/list/search/read/resume, claude-code hook, and AI
         assert saved.intent == .Some("Run typechecker")
         assert saved.exit == 0i64
 
-        // Hook & MCP installer JSON templates
+        // Hook & MCP installer JSON templates + non-destructive merge preservation in TempDir
         let hook_cfg = generate_claude_hook_settings_json("/usr/local/bin/batuin")
         assert hook_cfg.contains("PreToolUse")
         assert hook_cfg.contains("/usr/local/bin/batuin hook claude-code")
         let mcp_cfg = generate_mcp_install_json("/usr/local/bin/batuin")
-        assert mcp_cfg.contains("\"args\": [\"mcp\"]")
+        assert mcp_cfg.contains("\"args\":[\"mcp\"]")
+
+        let pre_settings_path = "${base}/claude_settings.json"
+        let pre_settings = "{\"theme\":\"dark\",\"permissions\":{\"allow\":[\"Read\"]},\"hooks\":{\"Notification\":[{\"matcher\":\".*\",\"hooks\":[{\"type\":\"command\",\"command\":\"notify-send\"}]}]}}"
+        let _ = try { std.sys.write_text(pre_settings_path, pre_settings)? } catch { _ => assert false }
+        let read_settings = try { std.sys.Fs.read_text(pre_settings_path)? } catch { _ => "" }
+        let merged_hooks = merge_claude_hook_settings_json(read_settings, "/usr/local/bin/batuin") ?? ""
+        assert merged_hooks.contains("\"theme\": \"dark\"") || merged_hooks.contains("\"theme\":\"dark\"")
+        assert merged_hooks.contains("\"Notification\"")
+        assert merged_hooks.contains("notify-send")
+        assert merged_hooks.contains("\"PreToolUse\"")
+        assert merged_hooks.contains("/usr/local/bin/batuin hook claude-code")
+        // Verify merged JSON parses cleanly
+        let hooks_ok = try { let _ = std.json.Value.parse(merged_hooks)?; true } catch { _ => false }
+        assert hooks_ok
+
+        let pre_mcp_path = "${base}/claude.json"
+        let pre_mcp = "{\"userID\":\"u123\",\"mcpServers\":{\"github\":{\"command\":\"gh-mcp\",\"args\":[]}}}"
+        let _ = try { std.sys.write_text(pre_mcp_path, pre_mcp)? } catch { _ => assert false }
+        let read_mcp = try { std.sys.Fs.read_text(pre_mcp_path)? } catch { _ => "" }
+        let merged_mcp = merge_mcp_install_json(read_mcp, "/usr/local/bin/batuin") ?? ""
+        assert merged_mcp.contains("\"userID\"")
+        assert merged_mcp.contains("\"github\"")
+        assert merged_mcp.contains("gh-mcp")
+        assert merged_mcp.contains("\"atuin\"")
+        assert merged_mcp.contains("/usr/local/bin/batuin")
+        let mcp_ok = try { let _ = std.json.Value.parse(merged_mcp)?; true } catch { _ => false }
+        assert mcp_ok
+
+        // Malformed existing JSON must return None (refuse to clobber)
+        assert merge_claude_hook_settings_json("{broken", "/usr/local/bin/batuin").is_none()
+        assert merge_mcp_install_json("{broken", "/usr/local/bin/batuin").is_none()
 
         // AI request builder & response parser (strips markdown code fences)
         let recent: [str; 1] = ["git status"]
