@@ -27,14 +27,34 @@ blood build batuin.main -o build/batuin
 blood test --show-output
 ```
 
-## Supported Commands
+## Supported Commands (100% Atuin 18.24.5 CLI Surface)
 
-- **Shell hooks**: `batuin init zsh|bash|fish [--disable-ctrl-r] [--disable-up-arrow]`
-- **History**: `batuin history start|end|last|list|prune|init-store`
-- **Search & TUI**: `batuin search [-i|--interactive] [--cmd-only] [--limit N] [--search-mode fuzzy|prefix|fulltext|skim] [--filter-mode global|host|session|directory|workspace] [--cwd ...] [--exit N] [--before ...] [--after ...] [--delete]`
-- **Stats & Import**: `batuin stats`, `batuin import zsh|bash|fish|auto`
-- **Sync v2 & Store**: `batuin key [--base64|--paserk]`, `batuin register`, `batuin login`, `batuin logout`, `batuin status`, `batuin sync [--force]`, `batuin store status|verify|rebuild|push|pull`
-- **Diagnostics**: `batuin doctor`, `batuin uuid`
+- **Core**:
+  - `batuin search [-i|--interactive] [--cmd-only] [--limit N] [--offset N] [--search-mode fuzzy|prefix|fulltext|skim|daemon-fuzzy] [--filter-mode global|host|session|directory|workspace] [--cwd ...] [--exclude-cwd ...] [-e|--exit N] [--exclude-exit N] [--author ...] [--shell ...] [--before ...] [--after ...] [--human] [--tz ...] [--keymap-mode emacs|vim-normal|vim-insert] [--inline-height N] [--include-duplicates] [--delete|--delete-it-all]` (TUI supports matched-character highlighting, Vim/Emacs keymaps, `Alt+1..9` quick-run, `Ctrl+O` inspector, `Ctrl+Y` OSC-52 clipboard copy)
+  - `batuin history start|end|last|list|prune|dedup|init-store|tail` (with POSIX ERE `history_filter`/`cwd_filter` & non-blocking `auto_sync`)
+  - `batuin output search|show|list|capture|clean` (local `output.db` with FTS search & line-range slicing)
+  - `batuin stats [-c N] [-n N] [--filter-mode ...] [PERIOD...]` & `batuin wrapped [YEAR]`
+- **AI, Threads & MCP**:
+  - `batuin ai [inline] [-v] [--api-endpoint URL] [--api-token TOK] [--model M] <PROMPT...>` (OpenSSL HTTPS)
+  - `batuin threads list|show|search|push|tail|import|resume|enable` & `batuin resume [--print] [--in HARNESS] [--fork] [--filter-mode ...]`
+  - `batuin mcp [install [AGENT]]` (JSON-RPC 2.0 stdio server exposing `atuin_history`, `atuin_output`, `atuin_output_search`, `atuin_threads_list`, `atuin_threads_search`, `atuin_threads_read`, `atuin_stats`)
+  - `batuin hook [install claude-code | claude-code]` (non-destructive JSON settings merge + runtime PreToolUse/PostToolUse capture)
+- **Sync v2 & Account**:
+  - `batuin register`, `batuin login`, `batuin logout`, `batuin status`, `batuin sync [--force]`
+  - `batuin account login|register|logout|delete|change-password|link` (flag, env, stdin, and POSIX termios no-echo TTY prompt paths)
+- **Synced Data Stores**:
+  - `batuin kv set|get|delete|list|rebuild` (`kv.db` + encrypted `records.db`)
+  - `batuin store status|rebuild|rekey|compact|purge|verify|push|pull` (`history|kv|dotfiles|scripts|all`, 129B compact binary CEK & PASETO v4)
+  - `batuin dotfiles alias|var|rebuild` (`dotfiles.db` + `config-shell-alias`/`dotfiles-var`)
+  - `batuin scripts new|run|list|get|edit|delete|rebuild` (`scripts.db`, `{{ var | default(...) }}` templating, `$EDITOR`, shebang exec)
+- **Setup & Diagnostics**:
+  - `batuin init zsh|bash|fish|nu|xonsh|powershell [--disable-ctrl-r] [--disable-up-arrow] [--disable-ai] [--bind-ai-resume]`
+  - `batuin import auto|zsh|zsh-hist-db|bash|fish|nu|nu-hist-db|xonsh|xonsh-sqlite|powershell|replxx|resh`
+  - `batuin config get|set|enable|disable|print`, `batuin default-config`, `batuin info`, `batuin gen-completions`, `batuin setup`, `batuin update`, `batuin doctor`, `batuin contributors`
+- **Advanced**:
+  - `batuin daemon start|status|stop|restart` (Unix domain socket NDJSON IPC + background sync + live `history tail`)
+  - `batuin pty-proxy [--debug-markers] [--shell ...] [init [SHELL]]` (transparent PTY proxy + OSC `18188735` capture)
+  - `batuin key [--base64|--paserk]`, `batuin uuid`
 
 ## Drop-in Replacement for `atuin`
 

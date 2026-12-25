@@ -5,31 +5,51 @@ namespace batuin
 pub const BATUIN_VERSION: str = "0.1.0"
 
 priv fn print_usage() needs { std.sys.Stdio } {
-    io_println("batuin ${BATUIN_VERSION} — MIT clean-room Atuin-compatible shell history CLI (Blood)\n")
+    io_println("batuin ${BATUIN_VERSION} — MIT clean-room Atuin 18.24.5 compatible shell history CLI (Blood)\n")
     io_println("Usage: batuin <COMMAND> [OPTIONS]\n")
-    io_println("Commands:")
-    io_println("  init <shell>           Output shell hook script (zsh|bash|fish|nu|xonsh|powershell)")
-    io_println("  history <subcmd>       Record, list, prune, dedup, or init-store history (start|end|last|list|prune|dedup|init-store)")
-    io_println("  search [OPTIONS] [Q]   Search history (non-interactive or -i interactive Ctrl+R TUI)")
-    io_println("  stats [OPTIONS] [P..]  Calculate shell usage statistics")
-    io_println("  wrapped [YEAR]         Show year-in-review shell history recap")
-    io_println("  import <source>        Import history (auto|zsh|zsh-hist-db|bash|fish|nu|nu-hist-db|xonsh|xonsh-sqlite|powershell|replxx|resh)")
-    io_println("  config <subcmd>        Get, set, enable, disable, or print config.toml")
-    io_println("  default-config         Print default config.toml")
-    io_println("  info                   Show data locations, env vars, and host info")
-    io_println("  gen-completions        Generate shell completions (zsh|bash|fish|nu|powershell|elvish)")
-    io_println("  setup [OPTIONS]        Configure batuin features")
-    io_println("  update [OPTIONS]       Show version and update info")
-    io_println("  contributors           List batuin contributors")
-    io_println("  key [--base64|--paserk] Print encryption key (BIP-39 / Atuin Base64 / PASERK k4.local)")
-    io_println("  register               Register account on Atuin Sync v2 server")
-    io_println("  login                  Log into Atuin Sync v2 server")
-    io_println("  logout                 Log out of Sync v2 server")
-    io_println("  sync [--force]         Synchronize encrypted records with Sync v2 server")
-    io_println("  store <subcmd>         Manage encrypted record store (status|rebuild|verify|push|pull)")
-    io_println("  status                 Show local history & sync status")
-    io_println("  doctor                 Print JSON diagnostics")
-    io_println("  uuid                   Generate an Atuin-compatible UUIDv7")
+    io_println("  search           Interactive history search (or non-interactive CLI search)")
+    io_println("  output           Work with captured command output (search|show|list|capture|clean)")
+    io_println("  stats            Calculate statistics for your history")
+    io_println("  history          Manipulate shell history (start|end|last|list|prune|dedup|init-store|tail)")
+    io_println("  wrapped          Show a year-in-review recap of your shell history\n")
+    io_println("AI:")
+    io_println("  ai               Run the AI shell assistant (OpenSSL HTTPS)")
+    io_println("  threads          Search, read and resume coding-agent captured threads")
+    io_println("  resume           Pick a captured coding-agent thread and resume it")
+    io_println("  mcp              Start an MCP JSON-RPC 2.0 stdio server (or install into an agent)\n")
+    io_println("Sync & account:")
+    io_println("  sync             Sync with the configured Atuin Sync v2 server")
+    io_println("  login            Login to the configured server")
+    io_println("  logout           Log out of the configured server")
+    io_println("  register         Register with the configured server")
+    io_println("  status           Display local history and sync status")
+    io_println("  account          Manage your sync account (login|register|logout|delete|change-password|link)\n")
+    io_println("Data:")
+    io_println("  kv               Get, set, delete, list, or rebuild synced key-value pairs")
+    io_println("  store            Manage encrypted record store (status|rebuild|rekey|compact|purge|verify|push|pull)")
+    io_println("  dotfiles         Manage synced shell aliases and environment variables")
+    io_println("  scripts          Manage and run templated scripts\n")
+    io_println("Setup:")
+    io_println("  setup            Configure batuin features")
+    io_println("  init             Print shell init script (zsh|bash|fish|nu|xonsh|powershell)")
+    io_println("  import           Import shell history (12 sources: auto|zsh|zsh-hist-db|bash|fish|nu|nu-hist-db|xonsh|xonsh-sqlite|powershell|replxx|resh)")
+    io_println("  doctor           Print JSON diagnostics")
+    io_println("  update           Show version and update info")
+    io_println("  config           Get, set, enable, disable, or print config.toml")
+    io_println("  gen-completions  Generate shell completions (zsh|bash|fish|nu|powershell|elvish)\n")
+    io_println("Advanced:")
+    io_println("  key              Print encryption key (BIP-39 / Atuin Base64 / PASERK k4.local)")
+    io_println("  hook             Manage AI-agent shell hooks (install claude-code | claude-code)")
+    io_println("  default-config   Print default config.toml")
+    io_println("  info             Show data locations, env vars, and host info")
+    io_println("  daemon           Manage background daemon (start|status|stop|restart)")
+    io_println("  pty-proxy        Transparent PTY proxy with OSC 18188735 output capture")
+    io_println("  contributors     List batuin contributors")
+    io_println("  uuid             Generate an Atuin-compatible UUIDv7\n")
+    io_println("  help             Print this message\n")
+    io_println("Options:")
+    io_println("  -h, --help       Print help")
+    io_println("  -V, --version    Print version")
 }
 
 priv fn join_args(args: [str], start: u64) -> str {
@@ -55,22 +75,13 @@ priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
     }
 }
 
-priv fn matches_any_filter(text: str, patterns: [str]) -> bool {
-    for p in patterns {
-        if p.len() == 0u64 { continue }
-        if p.starts_with("^") {
-            let rest = p[1..p.len()]
-            if text.starts_with(rest) { return true }
-        } else if text.contains(p) {
-            return true
-        }
-    }
-    false
-}
-
 // ---------- `batuin init` ----------
 
 priv fn cmd_init(args: [str]) -> u8 needs { std.sys.Stdio } {
+    if args.len() >= 3u64 && (args[2] == "-h" || args[2] == "--help") {
+        io_println("Usage: batuin init <zsh|bash|fish|nu|xonsh|powershell> [--disable-ctrl-r] [--disable-up-arrow] [--disable-ai] [--bind-ai-resume]")
+        return 0u8
+    }
     cmd_init_entry(args)
 }
 
@@ -169,7 +180,7 @@ priv fn cmd_history_start(cfg: Config, args: [str]) -> u8 needs { SqliteNative, 
     0u8
 }
 
-priv fn cmd_history_end(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_history_end(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let exit_code: i64 = 0i64
     let duration_opt: Option<i64> = .None
     let id = ""
@@ -227,6 +238,9 @@ priv fn cmd_history_end(cfg: Config, args: [str]) -> u8 needs { SqliteNative, So
         if updated_opt is .Some(completed) {
             let _ = try { store_append_history_create(cfg, completed)? } catch { _ => () }
         }
+    }
+    if cfg.auto_sync {
+        let _ = maybe_auto_sync(cfg)
     }
     0u8
 }
@@ -351,10 +365,10 @@ priv fn cmd_history_prune(cfg: Config, args: [str]) -> u8 needs { SqliteNative, 
     cmd_history_prune_regex(cfg, args)
 }
 
-priv fn cmd_history(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SodiumNative, SysNative, RegexNative, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    if args.len() < 3u64 {
-        std.sys.Stdio.eprintln("usage: batuin history <start|end|last|list|prune|dedup|init-store>")
-        return 2u8
+priv fn cmd_history(cfg: Config, args: [str]) -> u8 needs { DaemonNative, SqliteNative, SodiumNative, SysNative, RegexNative, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if args.len() < 3u64 || args[2] == "-h" || args[2] == "--help" || args[2] == "help" {
+        io_println("Usage: batuin history <start|end|last|list|prune|dedup|init-store|tail>")
+        return if args.len() < 3u64 { 2u8 } else { 0u8 }
     }
     let sub = args[2]
     if sub == "start" { return cmd_history_start(cfg, args) }
@@ -364,6 +378,7 @@ priv fn cmd_history(cfg: Config, args: [str]) -> u8 needs { SqliteNative, Sodium
     if sub == "prune" { return cmd_history_prune(cfg, args) }
     if sub == "dedup" { return cmd_history_dedup(cfg, args) }
     if sub == "init-store" { return run_history_init_store(cfg) }
+    if sub == "tail" { return cmd_history_tail(cfg, args) }
     std.sys.Stdio.eprintln("batuin history: unknown subcommand '${sub}'")
     2u8
 }
@@ -375,16 +390,51 @@ priv fn cmd_search(cfg: Config, args: [str]) -> u8 needs {
     std.sys.Env, std.sys.Fs, std.sys.Stdio,
     terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
 } {
+    if args.len() >= 3u64 && (args[2] == "-h" || args[2] == "--help") {
+        io_println("Usage: batuin search [OPTIONS] [QUERY...]\n")
+        io_println("Options:")
+        io_println("  -i, --interactive            Open interactive Ctrl+R TUI")
+        io_println("  -c, --cwd <DIR>              Filter by working directory")
+        io_println("      --exclude-cwd <DIR>      Exclude working directory")
+        io_println("  -e, --exit <CODE>            Filter by exit code (repeatable)")
+        io_println("      --exclude-exit <CODE>    Exclude exit code (repeatable)")
+        io_println("  -b, --before <TIME>          Filter commands before timestamp/date")
+        io_println("      --after <TIME>           Filter commands after timestamp/date")
+        io_println("      --limit <N>              Limit result count")
+        io_println("      --offset <N>             Offset result count")
+        io_println("      --search-mode <MODE>     fuzzy|prefix|fulltext|skim|daemon-fuzzy")
+        io_println("      --filter-mode <MODE>     global|host|session|directory|workspace")
+        io_println("      --author <AUTHOR>        Filter by author ($$all-user, $$all-agent, or name)")
+        io_println("      --shell <SHELL>          Filter by shell")
+        io_println("      --keymap-mode <MODE>     emacs|vim-normal|vim-insert")
+        io_println("      --inline-height <N>      TUI inline height")
+        io_println("      --cmd-only               Print command text only")
+        io_println("  -f, --format <TEMPLATE>      Custom output format")
+        io_println("      --human                  Human-readable relative timestamps")
+        io_println("      --tz, --timezone <TZ>    Timezone override")
+        io_println("      --include-duplicates     Include duplicate commands")
+        io_println("      --delete                 Delete matching history rows")
+        io_println("      --delete-it-all          Delete all matching rows (including empty query)")
+        return 0u8
+    }
     cmd_search_entry(cfg, args)
 }
 
 // ---------- `batuin stats`, `import`, `key`, `register`, `login`, `store`, `doctor` ----------
 
 priv fn cmd_stats(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() >= 3u64 && (args[2] == "-h" || args[2] == "--help") {
+        io_println("Usage: batuin stats [-c|--count N] [-n|--ngram-size N] [--filter-mode MODE] [PERIOD...]")
+        return 0u8
+    }
     cmd_stats_entry(cfg, args)
 }
 
 priv fn cmd_import(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() >= 3u64 && (args[2] == "-h" || args[2] == "--help") {
+        io_println("Usage: batuin import <auto|zsh|zsh-hist-db|bash|fish|nu|nu-hist-db|xonsh|xonsh-sqlite|powershell|replxx|resh> [PATH]")
+        return 0u8
+    }
     cmd_import_entry(cfg, args)
 }
 
@@ -392,14 +442,19 @@ priv fn cmd_key(cfg: Config, args: [str]) -> u8 needs { SodiumNative, SysNative,
     let as_b64 = false
     let as_paserk = false
     for i in 2u64..args.len() {
-        if args[i] == "--base64" { as_b64 = true }
-        else if args[i] == "--paserk" { as_paserk = true }
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            io_println("Usage: batuin key [--base64|--paserk]")
+            return 0u8
+        }
+        if a == "--base64" { as_b64 = true }
+        else if a == "--paserk" { as_paserk = true }
     }
     run_key(cfg, as_b64, as_paserk)
 }
 
 priv fn cmd_register(cfg: Config, args: [str]) -> u8
-    needs { OpenSslNative, SodiumNative, SqliteNative, SysNative, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    needs { OpenSslNative, SodiumNative, SqliteNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
 {
     let user = ""
     let email = ""
@@ -407,29 +462,57 @@ priv fn cmd_register(cfg: Config, args: [str]) -> u8
     let i: u64 = 2u64
     while i < args.len() {
         let a = args[i]
+        if a == "-h" || a == "--help" {
+            io_println("Usage: batuin register [-u USERNAME] [-e EMAIL] [-p PASSWORD]")
+            return 0u8
+        }
         if (a == "-u" || a == "--username") && i + 1u64 < args.len() { user = args[i + 1u64].clone(); i += 2u64; continue }
         if (a == "-e" || a == "--email") && i + 1u64 < args.len() { email = args[i + 1u64].clone(); i += 2u64; continue }
         if (a == "-p" || a == "--password") && i + 1u64 < args.len() { pass = args[i + 1u64].clone(); i += 2u64; continue }
         i += 1u64
     }
-    run_register(cfg, user, email, pass)
+    run_register_interactive(cfg, user, email, pass)
 }
 
 priv fn cmd_login(cfg: Config, args: [str]) -> u8
-    needs { OpenSslNative, SodiumNative, SqliteNative, SysNative, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    needs { OpenSslNative, SodiumNative, SqliteNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
 {
     let user = ""
     let pass = ""
     let key = ""
+    let totp = ""
     let i: u64 = 2u64
     while i < args.len() {
         let a = args[i]
+        if a == "-h" || a == "--help" {
+            io_println("Usage: batuin login [-u USERNAME] [-p PASSWORD] [-k KEY] [-t TOTP_CODE]")
+            return 0u8
+        }
         if (a == "-u" || a == "--username") && i + 1u64 < args.len() { user = args[i + 1u64].clone(); i += 2u64; continue }
         if (a == "-p" || a == "--password") && i + 1u64 < args.len() { pass = args[i + 1u64].clone(); i += 2u64; continue }
         if (a == "-k" || a == "--key") && i + 1u64 < args.len() { key = args[i + 1u64].clone(); i += 2u64; continue }
+        if (a == "-t" || a == "--totp-code") && i + 1u64 < args.len() { totp = args[i + 1u64].clone(); i += 2u64; continue }
         i += 1u64
     }
-    run_login(cfg, user, pass, key)
+    run_login_interactive(cfg, user, pass, key, totp)
+}
+
+priv fn cmd_logout(cfg: Config, args: [str]) -> u8 needs { SqliteNative, std.sys.Fs, std.sys.Stdio } {
+    if args.len() >= 3u64 && (args[2] == "-h" || args[2] == "--help") {
+        io_println("Usage: batuin logout")
+        return 0u8
+    }
+    run_logout(cfg)
+}
+
+priv fn cmd_status(cfg: Config, args: [str]) -> u8
+    needs { OpenSslNative, SqliteNative, SysNative, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+{
+    if args.len() >= 3u64 && (args[2] == "-h" || args[2] == "--help") {
+        io_println("Usage: batuin status")
+        return 0u8
+    }
+    run_status(cfg)
 }
 
 priv fn cmd_sync(cfg: Config, args: [str]) -> u8
@@ -437,7 +520,12 @@ priv fn cmd_sync(cfg: Config, args: [str]) -> u8
 {
     let force = false
     for i in 2u64..args.len() {
-        if args[i] == "-f" || args[i] == "--force" { force = true }
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            io_println("Usage: batuin sync [-f|--force]")
+            return 0u8
+        }
+        if a == "-f" || a == "--force" { force = true }
     }
     run_sync(cfg, force)
 }
@@ -445,25 +533,7 @@ priv fn cmd_sync(cfg: Config, args: [str]) -> u8
 priv fn cmd_store(cfg: Config, args: [str]) -> u8
     needs { OpenSslNative, SodiumNative, SqliteNative, SysNative, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
 {
-    if args.len() < 3u64 {
-        std.sys.Stdio.eprintln("usage: batuin store <status|rebuild|verify|push|pull>")
-        return 2u8
-    }
-    let sub = args[2]
-    if sub == "status" { return run_store_status(cfg) }
-    if sub == "verify" { return run_store_verify(cfg) }
-    if sub == "rebuild" {
-        let tag = if args.len() >= 4u64 { args[3].clone() } else { "history" }
-        return run_store_rebuild(cfg, tag)
-    }
-    if sub == "push" { return run_store_push(cfg) }
-    if sub == "pull" {
-        let force = false
-        for i in 3u64..args.len() { if args[i] == "--force" || args[i] == "-f" { force = true } }
-        return run_store_pull(cfg, force)
-    }
-    std.sys.Stdio.eprintln("batuin store: unknown subcommand '${sub}'")
-    2u8
+    cmd_store_full(cfg, args)
 }
 
 priv fn cmd_doctor(cfg: Config) -> u8 needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs, std.sys.Stdio } {
@@ -518,6 +588,7 @@ pub fn main() -> u8 {
         OpenSslNative,
         SysNative,
         RegexNative,
+        DaemonNative,
     } {
         let _ = SodiumNative.init()
         let raw_args = std.os.args()
@@ -538,6 +609,10 @@ pub fn main() -> u8 {
             return 0u8
         }
         if cmd == "uuid" {
+            if args.len() >= 3u64 && (args[2] == "-h" || args[2] == "--help") {
+                io_println("Usage: batuin uuid")
+                return 0u8
+            }
             io_println(uuid_v7_compact())
             return 0u8
         }
@@ -545,27 +620,63 @@ pub fn main() -> u8 {
             return cmd_init(args.view_of())
         }
         if cmd == "default-config" { return cmd_default_config() }
-        if cmd == "gen-completions" { return cmd_gen_completions(args.view_of()) }
+        if cmd == "gen-completions" {
+            if args.len() >= 3u64 && (args[2] == "-h" || args[2] == "--help") {
+                io_println("Usage: batuin gen-completions --shell <zsh|bash|fish|nu|nushell|powershell|elvish> [--out-dir <DIR>]")
+                return 0u8
+            }
+            return cmd_gen_completions(args.view_of())
+        }
         if cmd == "contributors" { return cmd_contributors() }
         if cmd == "update" { return cmd_update(args.view_of()) }
 
         let cfg = load_config()
-        if cmd == "history" { return cmd_history(cfg, args.view_of()) }
+        // Core
         if cmd == "search" { return cmd_search(cfg, args.view_of()) }
+        if cmd == "output" { return cmd_output(cfg, args.view_of()) }
         if cmd == "stats" { return cmd_stats(cfg, args.view_of()) }
+        if cmd == "history" { return cmd_history(cfg, args.view_of()) }
         if cmd == "wrapped" { return cmd_wrapped(cfg, args.view_of()) }
-        if cmd == "import" { return cmd_import(cfg, args.view_of()) }
-        if cmd == "config" { return cmd_config_entry(cfg, args.view_of()) }
-        if cmd == "info" { return cmd_info(cfg) }
-        if cmd == "setup" { return cmd_setup(cfg, args.view_of()) }
-        if cmd == "key" { return cmd_key(cfg, args.view_of()) }
-        if cmd == "register" { return cmd_register(cfg, args.view_of()) }
-        if cmd == "login" { return cmd_login(cfg, args.view_of()) }
-        if cmd == "logout" { return run_logout(cfg) }
-        if cmd == "status" { return run_status(cfg) }
+        // AI & MCP
+        if cmd == "ai" { return cmd_ai(cfg, args.view_of()) }
+        if cmd == "threads" { return cmd_threads(cfg, args.view_of()) }
+        if cmd == "resume" { return cmd_resume(cfg, args.view_of()) }
+        if cmd == "mcp" { return cmd_mcp(cfg, args.view_of()) }
+        // Sync & account
         if cmd == "sync" { return cmd_sync(cfg, args.view_of()) }
+        if cmd == "login" { return cmd_login(cfg, args.view_of()) }
+        if cmd == "logout" { return cmd_logout(cfg, args.view_of()) }
+        if cmd == "register" { return cmd_register(cfg, args.view_of()) }
+        if cmd == "status" { return cmd_status(cfg, args.view_of()) }
+        if cmd == "account" { return cmd_account(cfg, args.view_of()) }
+        // Data
+        if cmd == "kv" { return cmd_kv(cfg, args.view_of()) }
         if cmd == "store" { return cmd_store(cfg, args.view_of()) }
-        if cmd == "doctor" { return cmd_doctor(cfg) }
+        if cmd == "dotfiles" { return cmd_dotfiles(cfg, args.view_of()) }
+        if cmd == "scripts" { return cmd_scripts(cfg, args.view_of()) }
+        // Setup
+        if cmd == "setup" { return cmd_setup(cfg, args.view_of()) }
+        if cmd == "import" { return cmd_import(cfg, args.view_of()) }
+        if cmd == "doctor" {
+            if args.len() >= 3u64 && (args[2] == "-h" || args[2] == "--help") {
+                io_println("Usage: batuin doctor")
+                return 0u8
+            }
+            return cmd_doctor(cfg)
+        }
+        if cmd == "config" {
+            if args.len() >= 3u64 && (args[2] == "-h" || args[2] == "--help") {
+                io_println("Usage: batuin config <get|set|enable|disable|print> [OPTIONS]")
+                return 0u8
+            }
+            return cmd_config_entry(cfg, args.view_of())
+        }
+        // Advanced
+        if cmd == "key" { return cmd_key(cfg, args.view_of()) }
+        if cmd == "hook" { return cmd_hook(cfg, args.view_of()) }
+        if cmd == "info" { return cmd_info(cfg) }
+        if cmd == "daemon" { return cmd_daemon(cfg, args.view_of()) }
+        if cmd == "pty-proxy" { return cmd_pty_proxy(cfg, args.view_of()) }
 
         std.sys.Stdio.eprintln("batuin: unknown command '${cmd}' (try `batuin --help`)")
         2u8
