@@ -28,6 +28,7 @@ pub struct OutputSearchMatch {
 
 pub struct OscCapturedCommand {
     pub history_id: str,
+    pub command: str,
     pub exit_code: i64,
     pub output: str,
 }
@@ -57,7 +58,13 @@ pub fn init_output_schema(db: SqliteDb) needs { SqliteNative } fails { SqliteErr
             byte_len integer not null
         );
         CREATE INDEX IF NOT EXISTS idx_output_history_id ON command_output(history_id);
-        CREATE INDEX IF NOT EXISTS idx_output_timestamp ON command_output(timestamp);"
+        CREATE INDEX IF NOT EXISTS idx_output_timestamp ON command_output(timestamp);
+        CREATE VIRTUAL TABLE IF NOT EXISTS command_output_fts USING fts5(
+            output_id UNINDEXED,
+            history_id UNINDEXED,
+            command,
+            output
+        );"
     )?
 }
 
@@ -96,6 +103,22 @@ pub fn output_save(db: SqliteDb, entry: CapturedOutput) needs { SqliteNative } f
     stmt.bind_text(7i32, entry.output)?
     stmt.bind_i64(8i32, entry.byte_len)?
     let _ = stmt.step()?
+
+    // Keep FTS5 index synced with command + output
+    let del_fts = db.prepare("DELETE FROM command_output_fts WHERE output_id = ?1")?
+    defer del_fts.finalize()
+    del_fts.bind_text(1i32, entry.id)?
+    let _ = del_fts.step()?
+
+    let ins_fts = db.prepare(
+        "INSERT INTO command_output_fts(output_id, history_id, command, output) VALUES(?1, ?2, ?3, ?4)"
+    )?
+    defer ins_fts.finalize()
+    ins_fts.bind_text(1i32, entry.id)?
+    ins_fts.bind_text(2i32, entry.history_id)?
+    ins_fts.bind_text(3i32, entry.command)?
+    ins_fts.bind_text(4i32, entry.output)?
+    let _ = ins_fts.step()?
 }
 
 pub fn output_get_by_history_id(db: SqliteDb, history_id: str) -> Option<CapturedOutput> needs { SqliteNative } fails { SqliteError } {
@@ -124,26 +147,31 @@ pub fn output_list(db: SqliteDb, limit: u64) -> Vec<CapturedOutput> needs { Sqli
 }
 
 pub fn output_clean(db: SqliteDb, older_than_ns: Option<i64>, keep_last: Option<u64>) -> i64 needs { SqliteNative } fails { SqliteError } {
+    let removed: i64 = 0i64
     if older_than_ns is .Some(cutoff) {
         let stmt = db.prepare("DELETE FROM command_output WHERE timestamp < ?1")?
         defer stmt.finalize()
         stmt.bind_i64(1i32, cutoff)?
         let _ = stmt.step()?
-        return db.changes()
-    }
-    if keep_last is .Some(keep) {
+        removed = db.changes()
+    } else if keep_last is .Some(keep) {
         let stmt = db.prepare(
             "DELETE FROM command_output WHERE id NOT IN (SELECT id FROM command_output ORDER BY timestamp DESC LIMIT ?1)"
         )?
         defer stmt.finalize()
         stmt.bind_i64(1i32, keep.to_i64())?
         let _ = stmt.step()?
-        return db.changes()
+        removed = db.changes()
+    } else {
+        let stmt = db.prepare("DELETE FROM command_output")?
+        defer stmt.finalize()
+        let _ = stmt.step()?
+        removed = db.changes()
     }
-    let stmt = db.prepare("DELETE FROM command_output")?
-    defer stmt.finalize()
-    let _ = stmt.step()?
-    db.changes()
+    let _ = try {
+        db.exec("DELETE FROM command_output_fts WHERE output_id NOT IN (SELECT id FROM command_output)")?
+    } catch { _ => () }
+    removed
 }
 
 priv fn opty_ascii_lower_str(s: str) -> str {
@@ -204,7 +232,84 @@ pub fn output_slice_ranges(text: str, ranges: [(i64, i64)]) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => "" }
 }
 
-/// Case-insensitive multi-term AND full-text search across `output.db` with optional context lines.
+priv fn opty_build_fts_query(terms: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let count: u64 = 0u64
+    for t in terms {
+        let tr = t.trim()
+        if tr.len() == 0u64 { continue }
+        if count > 0u64 { out.push_str(" AND ") }
+        out.push_byte('"')
+        let tb: [u8] = tr
+        for i in 0u64..tb.len() {
+            if tb[i] == '"' {
+                out.push_str("\"\"")
+            } else {
+                out.push_byte(tb[i])
+            }
+        }
+        out.push_byte('"')
+        count += 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn opty_build_search_match(entry: CapturedOutput, norm_terms: [str], context_lines: u64) -> Option<OutputSearchMatch> {
+    let hay = opty_ascii_lower_str("${entry.command}\n${entry.output}")
+    for nt in norm_terms {
+        if !hay.contains(nt) { return .None }
+    }
+
+    let lines = opty_split_lines(entry.output)
+    let matched_flags: Vec<bool> = Vec.with_capacity(lines.len())
+    let match_count: u64 = 0u64
+    for li in 0u64..lines.len() {
+        let ll = opty_ascii_lower_str(lines[li])
+        let line_hit = false
+        for nt in norm_terms {
+            if ll.contains(nt) {
+                line_hit = true
+                break
+            }
+        }
+        matched_flags.push(line_hit)
+        if line_hit { match_count += 1u64 }
+    }
+
+    let include_flags: Vec<bool> = Vec.with_capacity(lines.len())
+    for _k in 0u64..lines.len() { include_flags.push(false) }
+    for li in 0u64..lines.len() {
+        if matched_flags[li] {
+            let lo = if li > context_lines { li - context_lines } else { 0u64 }
+            let hi = std.num.min(lines.len(), li + context_lines + 1u64)
+            for j in lo..hi { include_flags[j] = true }
+        }
+    }
+
+    let snippets: Vec<OutputLineSnippet> = []
+    for li in 0u64..lines.len() {
+        if include_flags[li] {
+            snippets.push(OutputLineSnippet {
+                line_no: li,
+                text: lines[li].clone(),
+                is_match: matched_flags[li],
+            })
+        }
+    }
+
+    if match_count == 0u64 {
+        // Matched via command column: include first line snippet if available
+        match_count = 1u64
+        if lines.len() > 0u64 {
+            snippets.push(OutputLineSnippet { line_no: 0u64, text: lines[0].clone(), is_match: false })
+        }
+    }
+
+    .Some(OutputSearchMatch { entry: entry.clone(), snippets, match_count })
+}
+
+/// Case-insensitive multi-term AND full-text search across `output.db` (`command` + `output`),
+/// accelerated by SQLite FTS5 (`command_output_fts`) with substring fallback and context lines.
 pub fn output_search_terms(
     db: SqliteDb,
     terms: [str],
@@ -220,134 +325,268 @@ pub fn output_search_terms(
     if norm_terms.len() == 0u64 { return [] }
 
     let eff_limit = if limit > 0u64 { limit } else { 5u64 }
+    let results: Vec<OutputSearchMatch> = []
+    let seen_ids = Set.new<str>()
+
+    // Fast path: FTS5 index query over command + output
+    let fts_q = opty_build_fts_query(norm_terms.view_of())
+    if fts_q.len() > 0u64 {
+        let fts_stmt_opt: Option<SqliteStmt> = try {
+            .Some(db.prepare(
+                "SELECT c.id, c.history_id, c.command, c.cwd, c.exit_code, c.timestamp, c.output, c.byte_len
+                 FROM command_output_fts f
+                 JOIN command_output c ON c.id = f.output_id
+                 WHERE command_output_fts MATCH ?1
+                 ORDER BY c.timestamp DESC LIMIT 200"
+            )?)
+        } catch { _ => .None }
+        if fts_stmt_opt is .Some(fstmt) {
+            defer fstmt.finalize()
+            let bound = try { fstmt.bind_text(1i32, fts_q)?; true } catch { _ => false }
+            if bound {
+                while true {
+                    let has_row = try { fstmt.step()? } catch { _ => false }
+                    if !has_row { break }
+                    let entry = opty_read_row(fstmt)
+                    if seen_ids.contains(entry.id) { continue }
+                    if opty_build_search_match(entry, norm_terms.view_of(), context_lines) is .Some(m) {
+                        let _ = seen_ids.insert(m.entry.id.clone())
+                        results.push(m)
+                        if results.len() >= eff_limit { return results }
+                    }
+                }
+            }
+        }
+    }
+
+    if results.len() > 0u64 { return results }
+
+    // Substring fallback (covers partial tokens / punctuation / pre-FTS rows)
     let stmt = db.prepare(
         "SELECT id, history_id, command, cwd, exit_code, timestamp, output, byte_len
          FROM command_output ORDER BY timestamp DESC LIMIT 2000"
     )?
     defer stmt.finalize()
 
-    let results: Vec<OutputSearchMatch> = []
     while stmt.step()? {
         let entry = opty_read_row(stmt)
-        let hay = opty_ascii_lower_str(entry.output)
-        let all_found = true
-        for nt in norm_terms {
-            if !hay.contains(nt) {
-                all_found = false
-                break
-            }
+        if seen_ids.contains(entry.id) { continue }
+        if opty_build_search_match(entry, norm_terms.view_of(), context_lines) is .Some(m) {
+            let _ = seen_ids.insert(m.entry.id.clone())
+            results.push(m)
+            if results.len() >= eff_limit { break }
         }
-        if !all_found { continue }
-
-        let lines = opty_split_lines(entry.output)
-        let matched_flags: Vec<bool> = Vec.with_capacity(lines.len())
-        let match_count: u64 = 0u64
-        for li in 0u64..lines.len() {
-            let ll = opty_ascii_lower_str(lines[li])
-            let line_hit = false
-            for nt in norm_terms {
-                if ll.contains(nt) {
-                    line_hit = true
-                    break
-                }
-            }
-            matched_flags.push(line_hit)
-            if line_hit { match_count += 1u64 }
-        }
-
-        let include_flags: Vec<bool> = Vec.with_capacity(lines.len())
-        for _k in 0u64..lines.len() { include_flags.push(false) }
-        for li in 0u64..lines.len() {
-            if matched_flags[li] {
-                let lo = if li > context_lines { li - context_lines } else { 0u64 }
-                let hi = std.num.min(lines.len(), li + context_lines + 1u64)
-                for j in lo..hi { include_flags[j] = true }
-            }
-        }
-
-        let snippets: Vec<OutputLineSnippet> = []
-        for li in 0u64..lines.len() {
-            if include_flags[li] {
-                snippets.push(OutputLineSnippet {
-                    line_no: li,
-                    text: lines[li].clone(),
-                    is_match: matched_flags[li],
-                })
-            }
-        }
-
-        results.push(OutputSearchMatch { entry, snippets, match_count })
-        if results.len() >= eff_limit { break }
     }
     results
 }
 
-/// Parses Atuin's OSC `18188735` command boundary markers from a raw PTY capture stream:
-/// `\x1b]18188735;start;<history_id>\x07` ... `\x1b]18188735;end;<history_id>;<exit>\x07`
-/// (also accepts ST terminator `\x1b\\`).
-pub fn parse_osc_18188735_segments(raw: str) -> Vec<OscCapturedCommand> {
+/// Incremental streaming parser for Atuin OSC `18188735` command boundary markers.
+/// Handles markers split across arbitrary PTY read chunks and supports BOTH:
+/// - `OSC 18188735;C;<history_id>[;<command>]` ... `OSC 18188735;D;<history_id>[;<exit>]`
+/// - `OSC 18188735;start;<history_id>[;<command>]` ... `OSC 18188735;end;<history_id>[;<exit>]`
+/// with BEL (`\x07`) or ST (`\x1b\\`) terminators.
+pub struct OscStreamParser {
+    priv pending: Vec<u8>,
+    priv active: bool,
+    priv cur_id: str,
+    priv cur_cmd: str,
+    priv cur_buf: std.bytes.Bytes,
+}
+
+pub fn OscStreamParser.new() -> OscStreamParser {
+    OscStreamParser {
+        pending: [],
+        active: false,
+        cur_id: "",
+        cur_cmd: "",
+        cur_buf: std.bytes.Bytes.with_capacity(256u64),
+    }
+}
+
+priv fn opty_join_tail_parts(parts: [str], start: u64) -> str {
+    if start >= parts.len() { return "" }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in start..parts.len() {
+        if i > start { out.push_byte(';') }
+        out.push_str(parts[i])
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+/// Feeds a live chunk of PTY bytes into the parser, returning any commands whose
+/// `D` / `end` marker completed inside this chunk so they can be indexed immediately.
+pub fn OscStreamParser.feed(mut p: OscStreamParser, chunk: [u8]) -> Vec<OscCapturedCommand> {
     let out: Vec<OscCapturedCommand> = []
-    let b: [u8] = raw
-    let n = b.len()
+    for i in 0u64..chunk.len() {
+        p.pending.push(chunk[i])
+    }
+
     let prefix: [u8] = b"\x1b]18188735;"
     let plen = prefix.len()
-
-    let active = false
-    let cur_id = ""
-    let cur_buf = std.bytes.Bytes.with_capacity(256u64)
+    let data = p.pending.view_of()
+    let n = data.len()
 
     let i: u64 = 0u64
+    let keep_from: u64 = n
     while i < n {
-        let is_osc = false
-        if i + plen <= n {
-            is_osc = true
-            for k in 0u64..plen {
-                if b[i + k] != prefix[k] { is_osc = false; break }
-            }
-        }
-        if is_osc {
-            let pstart = i + plen
-            let pend = pstart
-            let next_i = n
-            while pend < n {
-                if b[pend] == 0x07u8 {
-                    next_i = pend + 1u64
+        if data[i] == 0x1bu8 {
+            // Check if remaining bytes might be a partial OSC prefix
+            let rem = n - i
+            if rem < plen {
+                let maybe = true
+                for k in 0u64..rem {
+                    if data[i + k] != prefix[k] { maybe = false; break }
+                }
+                if maybe {
+                    keep_from = i
                     break
                 }
-                if b[pend] == 0x1bu8 && pend + 1u64 < n && b[pend + 1u64] == '\\' {
-                    next_i = pend + 2u64
-                    break
+            } else {
+                let is_osc = true
+                for k in 0u64..plen {
+                    if data[i + k] != prefix[k] { is_osc = false; break }
                 }
-                pend += 1u64
-            }
-            let payload = raw[pstart..pend].clone()
-            let parts = payload.split(";")
-            if parts.len() >= 2u64 && parts[0] == "start" {
-                active = true
-                cur_id = parts[1].clone()
-                cur_buf = std.bytes.Bytes.with_capacity(256u64)
-            } else if parts.len() >= 2u64 && parts[0] == "end" {
-                let hid = if parts[1].len() > 0u64 { parts[1].clone() } else { cur_id.clone() }
-                let ex: i64 = if parts.len() >= 3u64 {
-                    try { std.num.parse_i64(parts[2])? } catch { _ => 0i64 }
-                } else { 0i64 }
-                let text = try { cur_buf.to_str()? } catch { std.Malformed { .. } => "" }
-                if hid.len() > 0u64 {
-                    out.push(OscCapturedCommand { history_id: hid, exit_code: ex, output: text })
+                if is_osc {
+                    let pstart = i + plen
+                    let pend = pstart
+                    let found_term = false
+                    let next_i = n
+                    while pend < n {
+                        if data[pend] == 0x07u8 {
+                            found_term = true
+                            next_i = pend + 1u64
+                            break
+                        }
+                        if data[pend] == 0x1bu8 {
+                            if pend + 1u64 < n && data[pend + 1u64] == '\\' {
+                                found_term = true
+                                next_i = pend + 2u64
+                                break
+                            }
+                            if pend + 1u64 == n {
+                                // Incomplete ST terminator split across chunks
+                                break
+                            }
+                        }
+                        pend += 1u64
+                    }
+                    if !found_term {
+                        // Incomplete OSC payload — wait for next chunk (unless absurdly long > 4KB)
+                        if (n - i) < 4096u64 {
+                            keep_from = i
+                            break
+                        }
+                    } else {
+                        let payload = try { std.text.from_utf8_slice(data[pstart..pend])? } catch { std.Malformed { .. } => "" }
+                        let parts = payload.split(";")
+                        if parts.len() >= 1u64 {
+                            let kind = parts[0]
+                            if (kind == "start" || kind == "C") && parts.len() >= 2u64 {
+                                p.active = true
+                                p.cur_id = parts[1].clone()
+                                p.cur_cmd = if parts.len() >= 3u64 { opty_join_tail_parts(parts.view_of(), 2u64) } else { "" }
+                                p.cur_buf = std.bytes.Bytes.with_capacity(256u64)
+                            } else if (kind == "end" || kind == "D") && parts.len() >= 2u64 {
+                                let hid = if parts[1].len() > 0u64 { parts[1].clone() } else { p.cur_id.clone() }
+                                let ex: i64 = 0i64
+                                let cmd_meta = p.cur_cmd.clone()
+                                if parts.len() >= 3u64 {
+                                    let ex_opt: Option<i64> = try { .Some(std.num.parse_i64(parts[2])?) } catch { _ => .None }
+                                    if ex_opt is .Some(v) {
+                                        ex = v
+                                        if cmd_meta.len() == 0u64 && parts.len() >= 4u64 {
+                                            cmd_meta = opty_join_tail_parts(parts.view_of(), 3u64)
+                                        }
+                                    } else if cmd_meta.len() == 0u64 {
+                                        cmd_meta = opty_join_tail_parts(parts.view_of(), 2u64)
+                                    }
+                                }
+                                let text = try { p.cur_buf.to_str()? } catch { std.Malformed { .. } => "" }
+                                if hid.len() > 0u64 {
+                                    out.push(OscCapturedCommand {
+                                        history_id: hid,
+                                        command: cmd_meta,
+                                        exit_code: ex,
+                                        output: text,
+                                    })
+                                }
+                                p.active = false
+                                p.cur_id = ""
+                                p.cur_cmd = ""
+                                p.cur_buf = std.bytes.Bytes.with_capacity(64u64)
+                            }
+                            // Other OSC 18188735 markers (e.g. A, B) are consumed cleanly
+                        }
+                        i = next_i
+                        continue
+                    }
                 }
-                active = false
-                cur_id = ""
-                cur_buf = std.bytes.Bytes.with_capacity(64u64)
             }
-            i = next_i
-            continue
         }
-        if active {
-            cur_buf.push_byte(b[i])
+        if p.active {
+            p.cur_buf.push_byte(data[i])
         }
         i += 1u64
     }
+
+    if keep_from < n {
+        let tail: Vec<u8> = Vec.with_capacity(n - keep_from)
+        for k in keep_from..n { tail.push(data[k]) }
+        p.pending = tail
+    } else {
+        p.pending = []
+    }
     out
+}
+
+/// Parses Atuin's OSC `18188735` command boundary markers from a raw PTY capture stream:
+/// Supports both `C`/`D` (`\x1b]18188735;C;<id>[;<cmd>]\x07` ... `\x1b]18188735;D;<id>[;<exit>]\x07`)
+/// and `start`/`end` (`\x1b]18188735;start;<id>\x07` ... `\x1b]18188735;end;<id>;<exit>\x07`),
+/// with BEL (`\x07`) or ST (`\x1b\\`) terminators.
+pub fn parse_osc_18188735_segments(raw: str) -> Vec<OscCapturedCommand> {
+    let parser = OscStreamParser.new()
+    let b: [u8] = raw
+    parser.feed(b)
+}
+
+/// Looks up the command & cwd from `history.db` (by `seg.history_id`, falling back to OSC metadata
+/// when present) and indexes `seg` into `output.db` (`command_output` + `command_output_fts`) immediately.
+pub fn output_index_osc_segment(cfg: Config, odb: SqliteDb, seg: OscCapturedCommand) -> bool needs {
+    SqliteNative, SodiumNative, SysNative, std.sys.Fs,
+} {
+    let resolved_cmd = seg.command.clone()
+    let resolved_cwd = ""
+    let resolved_exit = seg.exit_code
+    let ts_ns = sys_wall_time_ns()
+
+    // Look up canonical command & cwd from history.db by history_id
+    let hdb_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, true)?) } catch { _ => .None }
+    if hdb_opt is .Some(hdb) {
+        defer hdb.close()
+        let hist_opt = try { history_load_by_id(hdb, seg.history_id)? } catch { _ => .None }
+        if hist_opt is .Some(h) {
+            if h.command.len() > 0u64 { resolved_cmd = h.command }
+            if h.cwd.len() > 0u64 { resolved_cwd = h.cwd }
+            if resolved_exit < 0i64 && h.exit >= 0i64 { resolved_exit = h.exit }
+        }
+    }
+
+    if resolved_cwd.len() == 0u64 {
+        resolved_cwd = sys_cwd()
+    }
+
+    let ob: [u8] = seg.output
+    let rec = CapturedOutput {
+        id: uuid_v7_compact(),
+        history_id: seg.history_id.clone(),
+        command: resolved_cmd,
+        cwd: resolved_cwd,
+        exit_code: resolved_exit,
+        timestamp: ts_ns,
+        output: seg.output.clone(),
+        byte_len: ob.len().to_i64(),
+    }
+    try { output_save(odb, rec)?; true } catch { _ => false }
 }
 
 pub fn generate_pty_proxy_init(shell: str) -> str {
@@ -362,9 +601,12 @@ pub fn generate_pty_proxy_init(shell: str) -> str {
 }
 
 /// Entry point for `batuin pty-proxy [--debug-markers] [--shell <PATH>]... [init [SHELL]]`.
+/// Streams PTY output in real time, indexing every completed OSC `18188735;C;...` / `18188735;D;...`
+/// (and `start`/`end`) command into `output.db` while the shell session is still alive.
 pub fn cmd_pty_proxy(cfg: Config, args: [str]) -> u8 needs {
     DaemonNative, SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio,
 } {
+    let prog = if args.len() >= 2u64 && args[1] == "hex" { "hex" } else { "pty-proxy" }
     if args.len() >= 3u64 && args[2] == "init" {
         let sh = if args.len() >= 4u64 {
             args[3].clone()
@@ -385,8 +627,9 @@ pub fn cmd_pty_proxy(cfg: Config, args: [str]) -> u8 needs {
     while i < args.len() {
         let a = args[i]
         if a == "-h" || a == "--help" {
-            io_println("PTY proxy for batuin (transparent terminal wrapper + OSC 18188735 output capture)\n")
-            io_println("Usage: batuin pty-proxy [OPTIONS] [init [zsh|bash|fish|nu]]")
+            io_println("PTY proxy for batuin (transparent terminal wrapper + real-time OSC 18188735 output capture)\n")
+            io_println("Usage: batuin ${prog} [OPTIONS] [init [zsh|bash|fish|nu]]")
+            io_println("Aliases: pty-proxy, hex")
             io_println("Options:")
             io_println("      --debug-markers   Highlight OSC 18188735 output boundary markers")
             io_println("      --shell <ARG>     Shell binary and arguments to spawn (repeatable)")
@@ -406,55 +649,56 @@ pub fn cmd_pty_proxy(cfg: Config, args: [str]) -> u8 needs {
         shell_argv.push(def_shell)
     }
 
-    let tmpdir = std.sys.Env.var("TMPDIR") ?? "/tmp"
-    let cap_id = uuid_v7_compact()
-    let cap_path = "${tmpdir}/batuin-pty-${cap_id}.cap"
     let packed = daemon_pack_argv_nul(shell_argv.view_of())
-    let cap_b: [u8] = cap_path
-    let exit_code: i32 = 0i32
-    let rc = DaemonNative.pty_run(
+    let start_rc: i32 = 0i32
+    let handle_opt = DaemonNative.pty_start(
         packed.view_of(),
-        cap_b,
         if debug_markers { 1i32 } else { 0i32 },
-        mut exit_code,
+        mut start_rc,
     )
-    if rc != 0i32 {
-        let _ = DaemonNative.unlink(cap_b)
-        std.sys.Stdio.eprintln("batuin pty-proxy: failed to start PTY (rc=${rc})")
+    let .Some(handle) = handle_opt else {
+        std.sys.Stdio.eprintln("batuin ${prog}: failed to start PTY (rc=${start_rc})")
         return 1u8
     }
 
-    // Ingest any OSC 18188735 captured outputs into output.db
-    let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(cap_path)?) } catch { _ => .None }
-    let _ = DaemonNative.unlink(cap_b)
-    if raw_opt is .Some(raw) {
-        let segs = parse_osc_18188735_segments(raw)
-        if segs.len() > 0u64 {
-            let odb_path = resolve_output_db_path(cfg)
-            let odb_opt: Option<SqliteDb> = try { .Some(open_output_db(odb_path, false)?) } catch { _ => .None }
-            if odb_opt is .Some(odb) {
-                defer odb.close()
-                let now_ns = sys_wall_time_ns()
-                let cwd = sys_cwd()
-                for seg in segs {
-                    let ob: [u8] = seg.output
-                    let rec = CapturedOutput {
-                        id: uuid_v7_compact(),
-                        history_id: seg.history_id.clone(),
-                        command: "",
-                        cwd: cwd.clone(),
-                        exit_code: seg.exit_code,
-                        timestamp: now_ns,
-                        output: seg.output.clone(),
-                        byte_len: ob.len().to_i64(),
+    // Open output.db upfront so completed commands are indexed in real time while the shell stays alive
+    let odb_path = resolve_output_db_path(cfg)
+    let odb_opt: Option<SqliteDb> = try { .Some(open_output_db(odb_path, false)?) } catch { _ => .None }
+    let parser = OscStreamParser.new()
+    let chunk_buf: [u8; 4096] = [0u8; 4096]
+
+    while true {
+        let got: u64 = 0u64
+        let step_rc = DaemonNative.pty_step(handle, mut chunk_buf[0..4096], 50i32, mut got)
+        if step_rc == 1i32 && got > 0u64 {
+            let completed = parser.feed(chunk_buf[0..got])
+            if completed.len() > 0u64 {
+                if odb_opt is .Some(odb) {
+                    for seg in completed {
+                        let _ = output_index_osc_segment(cfg, odb, seg)
                     }
-                    let _ = try { output_save(odb, rec)? } catch { _ => () }
                 }
             }
+        } else if step_rc == 2i32 || step_rc < 0i32 {
+            break
         }
     }
 
+    if odb_opt is .Some(odb) {
+        odb.close()
+    }
+
+    let exit_code: i32 = 0i32
+    let _ = DaemonNative.pty_finish(handle, mut exit_code)
     if exit_code < 0i32 { 1u8 } else { (exit_code & 0xffi32).to_u8() }
+}
+
+/// Exact alias entrypoint for `batuin hex` -> `batuin pty-proxy`
+/// (supports `--debug-markers`, `--shell <PATH>`, and `init [SHELL]`).
+pub fn cmd_hex(cfg: Config, args: [str]) -> u8 needs {
+    DaemonNative, SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio,
+} {
+    cmd_pty_proxy(cfg, args)
 }
 
 priv fn opty_push_match_json(mut out: std.bytes.Bytes, m: OutputSearchMatch) {

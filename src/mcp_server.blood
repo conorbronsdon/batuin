@@ -72,7 +72,7 @@ priv fn mcp_tools_list_result() -> str {
     let out = std.bytes.Bytes.with_capacity(4096u64)
     out.push_str("{\"tools\":[")
     // 1. atuin_history
-    out.push_str("{\"name\":\"atuin_history\",\"description\":\"Search the user's shell history (command, timestamp, cwd, exit code, duration, history ID, agent author/intent). An empty query returns the most recent commands.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search query (empty string returns most recent commands)\"},\"filter_modes\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"global\",\"host\",\"session\",\"directory\",\"workspace\"]}},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":50,\"default\":10},\"only_failed\":{\"type\":\"boolean\",\"default\":false},\"authors\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"query\"]},\"annotations\":{\"title\":\"Search shell history\",\"readOnlyHint\":true}},")
+    out.push_str("{\"name\":\"atuin_history\",\"description\":\"Search the user's shell history (command, timestamp, cwd, exit code, duration, history ID, agent author/intent). An empty query returns the most recent commands.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search query (empty string returns most recent commands)\"},\"filter_modes\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"global\",\"host\",\"session\",\"directory\",\"workspace\"]}},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":50,\"default\":10},\"only_failed\":{\"type\":\"boolean\",\"default\":false},\"authors\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"ngram_size\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":8,\"description\":\"Optional character n-gram size for n-gram overlap ranking and filtering\"}},\"required\":[\"query\"]},\"annotations\":{\"title\":\"Search shell history\",\"readOnlyHint\":true}},")
     // 2. atuin_output
     out.push_str("{\"name\":\"atuin_output\",\"description\":\"Read captured terminal output for a history ID from atuin_history. Supports optional [start, end] line ranges including negative indices like [[-80, -1]].\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"history_id\":{\"type\":\"string\"},\"ranges\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"minItems\":2,\"maxItems\":2}}},\"required\":[\"history_id\"]},\"annotations\":{\"title\":\"Read past command output\",\"readOnlyHint\":true}},")
     // 3. atuin_output_search
@@ -122,6 +122,83 @@ priv fn mcp_author_matches(entry: HistoryEntry, authors: [str]) -> bool {
     false
 }
 
+priv fn mcp_ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32u8) } else { out.push_byte(c) }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Computes overlapping character n-gram overlap score for `query` against `cmd`.
+/// Returns 0 when no query n-gram occurs in `cmd`.
+pub fn mcp_char_ngram_score(query: str, cmd: str, ngram_size: u64) -> i64 {
+    let q = mcp_ascii_lower(query.trim())
+    let c = mcp_ascii_lower(cmd)
+    let qb: [u8] = q
+    let cb: [u8] = c
+    if qb.len() == 0u64 || cb.len() == 0u64 { return 0i64 }
+
+    let eff_n = if ngram_size == 0u64 { 1u64 } else { ngram_size }
+    let grams: Vec<str> = []
+    let seen = Set.new<str>()
+    if qb.len() <= eff_n {
+        grams.push(q.clone())
+        let _ = seen.insert(q.clone())
+    } else {
+        let i: u64 = 0u64
+        while i + eff_n <= qb.len() {
+            let g = q[i..(i + eff_n)].clone()
+            if !seen.contains(g) {
+                let _ = seen.insert(g.clone())
+                grams.push(g)
+            }
+            i += 1u64
+        }
+    }
+    if grams.len() == 0u64 { return 0i64 }
+
+    let hits: u64 = 0u64
+    for g in grams {
+        if c.contains(g) { hits += 1u64 }
+    }
+    if hits == 0u64 { return 0i64 }
+
+    let ratio_score = (hits.to_i64() * 1000i64) / grams.len().to_i64()
+    let exact_bonus: i64 = if c.contains(q) { 500i64 } else { 0i64 }
+    ratio_score + (hits.to_i64() * 100i64) + exact_bonus
+}
+
+priv fn mcp_row_matches_filter(
+    table: HistoryTable,
+    row: u64,
+    fm: FilterMode,
+    cur_host: str,
+    cur_sess: str,
+    cur_cwd: str,
+    ws: str,
+) -> bool {
+    match fm {
+        FilterMode.Global => true,
+        FilterMode.Host => cur_host.len() == 0u64 || table.host_str(row) == cur_host,
+        FilterMode.Session => cur_sess.len() == 0u64 || table.session_str(row) == cur_sess,
+        FilterMode.Directory => cur_cwd.len() == 0u64 || table.cwd_str(row) == cur_cwd,
+        FilterMode.Workspace => {
+            if ws.len() == 0u64 { return true }
+            let rcwd = table.cwd_str(row)
+            rcwd == ws || rcwd.starts_with("${ws}/")
+        },
+    }
+}
+
+priv struct McpScoredRow {
+    row: u64,
+    score: i64,
+    ts: i64,
+}
+
 priv fn mcp_call_history(cfg: Config, args_val: std.json.Value) -> str needs {
     SqliteNative, SysNative, std.sys.Env, std.sys.Fs,
 } {
@@ -129,9 +206,19 @@ priv fn mcp_call_history(cfg: Config, args_val: std.json.Value) -> str needs {
     let limit_i = match args_val.get_view("limit") { .Some(v) => v.as_i64() ?? 10i64, .None => 10i64 }
     let limit: u64 = if limit_i < 1i64 { 10u64 } else if limit_i > 50i64 { 50u64 } else { limit_i.to_u64() }
     let only_failed = match args_val.get_view("only_failed") { .Some(v) => v.as_bool() ?? false, .None => false }
+    let ngram_i = match args_val.get_view("ngram_size") { .Some(v) => v.as_i64() ?? 0i64, .None => 0i64 }
+    let ngram_size: u64 = if ngram_i > 0i64 { ngram_i.to_u64() } else { 0u64 }
     let authors = mcp_extract_str_list(args_val, "authors")
-    let fmodes = mcp_extract_str_list(args_val, "filter_modes")
-    let fm = if fmodes.len() > 0u64 { parse_filter_mode(fmodes[0]) } else { FilterMode.Global }
+    let fmode_strs = mcp_extract_str_list(args_val, "filter_modes")
+
+    let modes: Vec<FilterMode> = []
+    if fmode_strs.len() == 0u64 {
+        modes.push(FilterMode.Global)
+    } else {
+        for ms in fmode_strs {
+            modes.push(parse_filter_mode(ms))
+        }
+    }
 
     let db_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, true)?) } catch { _ => .None }
     let .Some(db) = db_opt else {
@@ -146,24 +233,93 @@ priv fn mcp_call_history(cfg: Config, args_val: std.json.Value) -> str needs {
         return mcp_tool_result_json("Failed to load history table", true)
     }
 
-    let cur_cwd = sys_cwd()
-    let cur_host = sys_host_user()
-    let cur_sess = std.sys.Env.var("ATUIN_SESSION") ?? ""
-    let ws = if fm == FilterMode.Workspace { find_workspace_root(cur_cwd) ?? "" } else { "" }
+    let cur_cwd = match args_val.get_view("cwd") {
+        .Some(v) => {
+            let s = v.as_str() ?? ""
+            if s.len() > 0u64 { s } else { sys_cwd() }
+        },
+        .None => sys_cwd(),
+    }
+    let cur_host = match args_val.get_view("host") {
+        .Some(v) => {
+            let s = v.as_str() ?? ""
+            if s.len() > 0u64 { s } else { sys_host_user() }
+        },
+        .None => match args_val.get_view("hostname") {
+            .Some(v) => {
+                let s = v.as_str() ?? ""
+                if s.len() > 0u64 { s } else { sys_host_user() }
+            },
+            .None => sys_host_user(),
+        },
+    }
+    let cur_sess = match args_val.get_view("session") {
+        .Some(v) => {
+            let s = v.as_str() ?? ""
+            if s.len() > 0u64 { s } else { std.sys.Env.var("ATUIN_SESSION") ?? "" }
+        },
+        .None => std.sys.Env.var("ATUIN_SESSION") ?? "",
+    }
+    let need_ws = false
+    for m in modes {
+        if m == FilterMode.Workspace { need_ws = true; break }
+    }
+    let ws = if need_ws { find_workspace_root(cur_cwd) ?? "" } else { "" }
 
     let eng = SearchEngine.new()
-    // Fetch extra rows so only_failed & authors post-filters still fill `limit`
-    let scan_limit = if only_failed || authors.len() > 0u64 { 500u64 } else { limit }
-    let hits = eng.search_table(table, query, SearchMode.Fuzzy, fm, cur_host, cur_sess, cur_cwd, ws, scan_limit)
+    // Fetch extra rows so only_failed, authors, and multi-filter-mode dedup still fill `limit`
+    let scan_limit = if only_failed || authors.len() > 0u64 || modes.len() > 1u64 { 500u64 } else { limit }
+
+    // Evaluate EVERY requested filter_mode in priority order and deduplicate by history id
+    let combined_rows: Vec<u64> = []
+    let seen_ids = Set.new<str>()
+    let use_ngram = ngram_size > 0u64 && query.trim().len() > 0u64
+
+    for fm in modes {
+        if use_ngram {
+            let scored: Vec<McpScoredRow> = []
+            for r in 0u64..table.rows {
+                if !mcp_row_matches_filter(table, r, fm, cur_host, cur_sess, cur_cwd, ws) { continue }
+                let sc = mcp_char_ngram_score(query, table.cmd_str(r), ngram_size)
+                if sc > 0i64 {
+                    scored.push(McpScoredRow { row: r, score: sc, ts: table.timestamp(r) })
+                }
+            }
+            scored.sort_by({ a, b =>
+                if a.score > b.score { std.Ordering.Less }
+                else if a.score < b.score { std.Ordering.Greater }
+                else if a.ts > b.ts { std.Ordering.Less }
+                else if a.ts < b.ts { std.Ordering.Greater }
+                else { std.Ordering.Equal }
+            })
+            let take = std.num.min(scan_limit, scored.len())
+            for k in 0u64..take {
+                let row = scored[k].row
+                let id = table.id_str(row)
+                if !seen_ids.contains(id) {
+                    let _ = seen_ids.insert(id)
+                    combined_rows.push(row)
+                }
+            }
+        } else {
+            let mode_hits = eng.search_table(table, query, SearchMode.Fuzzy, fm, cur_host, cur_sess, cur_cwd, ws, scan_limit)
+            for h in mode_hits {
+                let id = table.id_str(h.row)
+                if !seen_ids.contains(id) {
+                    let _ = seen_ids.insert(id)
+                    combined_rows.push(h.row)
+                }
+            }
+        }
+    }
 
     let now_ns = sys_wall_time_ns()
     let tz_off = resolve_tz_offset_secs(cfg.timezone, now_ns / 1_000_000_000i64)
     let out = std.bytes.Bytes.with_capacity(512u64)
     let emitted: u64 = 0u64
 
-    for h in hits {
+    for row in combined_rows {
         if emitted >= limit { break }
-        let row = h.row
         let ex = table.exit_code(row)
         if only_failed && ex <= 0i64 { continue }
 
@@ -438,8 +594,17 @@ priv fn mcp_call_stats(cfg: Config, args_val: std.json.Value) -> str needs {
 } {
     let count_i = match args_val.get_view("count") { .Some(v) => v.as_i64() ?? 10i64, .None => 10i64 }
     let top_n: u64 = if count_i < 1i64 { 10u64 } else if count_i > 100i64 { 100u64 } else { count_i.to_u64() }
-    let fm_s = match args_val.get_view("filter_mode") { .Some(v) => v.as_str() ?? "global", .None => "global" }
-    let fm = parse_filter_mode(fm_s)
+    let ngram_i = match args_val.get_view("ngram_size") { .Some(v) => v.as_i64() ?? 1i64, .None => 1i64 }
+    let ngram_size: u64 = if ngram_i < 1i64 { 1u64 } else if ngram_i > 5i64 { 5u64 } else { ngram_i.to_u64() }
+
+    let fmode_strs = mcp_extract_str_list(args_val, "filter_modes")
+    let modes: Vec<FilterMode> = []
+    if fmode_strs.len() > 0u64 {
+        for ms in fmode_strs { modes.push(parse_filter_mode(ms)) }
+    } else {
+        let fm_s = match args_val.get_view("filter_mode") { .Some(v) => v.as_str() ?? "global", .None => "global" }
+        modes.push(parse_filter_mode(fm_s))
+    }
 
     let db_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, true)?) } catch { _ => .None }
     let .Some(db) = db_opt else {
@@ -447,28 +612,65 @@ priv fn mcp_call_stats(cfg: Config, args_val: std.json.Value) -> str needs {
     }
     defer db.close()
 
-    let cwd_opt: Option<str> = if fm == FilterMode.Directory { .Some(sys_cwd()) } else { .None }
-    let ws_opt: Option<str> = if fm == FilterMode.Workspace { find_workspace_root(sys_cwd()) } else { .None }
-    let sess_opt: Option<str> = if fm == FilterMode.Session { std.sys.Env.var("ATUIN_SESSION") } else { .None }
-    let host_opt: Option<str> = if fm == FilterMode.Host { .Some(sys_host_user()) } else { .None }
-
     let table_opt: Option<HistoryTable> = try {
-        .Some(history_load_compact(db, cwd_opt, ws_opt, sess_opt, host_opt, .None, .None, .None, false, 0u64)?)
+        .Some(history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, false, 0u64)?)
     } catch { _ => .None }
     let .Some(table) = table_opt else {
         return mcp_tool_result_json("Failed to load history for stats.", true)
     }
 
-    let counts = Map.new<str, u64>()
+    let cur_cwd = sys_cwd()
+    let cur_host = sys_host_user()
+    let cur_sess = std.sys.Env.var("ATUIN_SESSION") ?? ""
+    let need_ws = false
+    for m in modes { if m == FilterMode.Workspace { need_ws = true; break } }
+    let ws = if need_ws { find_workspace_root(cur_cwd) ?? "" } else { "" }
+
+    let matched_cmds: Vec<str> = []
     let uniq = Set.new<str>()
     for i in 0u64..table.rows {
+        let keep = false
+        for fm in modes {
+            if mcp_row_matches_filter(table, i, fm, cur_host, cur_sess, cur_cwd, ws) {
+                keep = true
+                break
+            }
+        }
+        if !keep { continue }
         let full = table.cmd_str(i)
         let _ = uniq.insert(full.clone())
-        let h = mcp_cmd_head(full)
-        if h.len() == 0u64 { continue }
-        let cur = counts.lookup(h) ?? 0u64
-        counts.insert(move h, cur + 1u64)
+        matched_cmds.push(full)
     }
+
+    let counts = Map.new<str, u64>()
+    let total = matched_cmds.len()
+    if ngram_size <= 1u64 {
+        for full in matched_cmds {
+            let h = mcp_cmd_head(full)
+            if h.len() == 0u64 { continue }
+            let cur = counts.lookup(h) ?? 0u64
+            counts.insert(move h, cur + 1u64)
+        }
+    } else if total >= ngram_size {
+        // matched_cmds is newest-first; emit chronological command-head n-grams `a -> b -> ...`
+        let i: u64 = 0u64
+        while i + ngram_size <= total {
+            let buf = std.bytes.Bytes.with_capacity(64u64)
+            let k: u64 = ngram_size
+            while k > 0u64 {
+                k -= 1u64
+                if k + 1u64 < ngram_size { buf.push_str(" -> ") }
+                buf.push_str(mcp_cmd_head(matched_cmds[i + k]))
+            }
+            let key = try { buf.to_str()? } catch { std.Malformed { .. } => "" }
+            if key.len() > 0u64 {
+                let cur = counts.lookup(key) ?? 0u64
+                counts.insert(move key, cur + 1u64)
+            }
+            i += 1u64
+        }
+    }
+
     let items: Vec<McpStatPair> = []
     counts.for_each({ k, v => items.push(McpStatPair { cmd: k.clone(), count: v }) })
     items.sort_by({ a, b =>
@@ -488,7 +690,7 @@ priv fn mcp_call_stats(cfg: Config, args_val: std.json.Value) -> str needs {
         out.push_byte('\n')
     }
     out.push_str("Total commands: ")
-    out.push_u64(table.rows)
+    out.push_u64(total)
     out.push_str("\nUnique commands: ")
     out.push_u64(uniq.len())
     out.push_byte('\n')

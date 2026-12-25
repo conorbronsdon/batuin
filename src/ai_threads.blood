@@ -77,6 +77,7 @@ pub fn init_threads_schema(db: SqliteDb) needs { SqliteNative } fails { SqliteEr
             created_at integer not null,
             updated_at integer not null,
             message_count integer not null default 0,
+            deleted_at integer,
             unique(harness, session_id)
         );
         CREATE INDEX IF NOT EXISTS idx_threads_updated ON threads(updated_at);
@@ -95,8 +96,40 @@ pub fn init_threads_schema(db: SqliteDb) needs { SqliteNative } fails { SqliteEr
             cwd text not null,
             branch text not null
         );
-        CREATE INDEX IF NOT EXISTS idx_tmsg_thread_seq ON thread_messages(thread_id, seq);"
+        CREATE INDEX IF NOT EXISTS idx_tmsg_thread_seq ON thread_messages(thread_id, seq);
+        CREATE VIRTUAL TABLE IF NOT EXISTS threads_fts USING fts5(
+            thread_id UNINDEXED,
+            msg_seq UNINDEXED,
+            role UNINDEXED,
+            title,
+            text_content,
+            tool_names
+        );
+        CREATE TABLE IF NOT EXISTS thread_branch_backups (
+            id text primary key,
+            source_thread_id text not null,
+            harness text not null,
+            session_id text not null,
+            branch text not null,
+            host text not null,
+            backup_path text not null,
+            created_at integer not null
+        );"
     )?
+
+    // Safe migration for pre-v18.29.0 threads.db missing `deleted_at`
+    let has_deleted = false
+    let pragma = db.prepare("PRAGMA table_info(threads)")?
+    defer pragma.finalize()
+    while pragma.step()? {
+        if pragma.col_text(1i32) == "deleted_at" {
+            has_deleted = true
+            break
+        }
+    }
+    if !has_deleted {
+        db.exec("ALTER TABLE threads ADD COLUMN deleted_at integer")?
+    }
 }
 
 pub fn open_threads_db(path: str, readonly: bool) -> SqliteDb needs { SqliteNative, std.sys.Fs } fails { SqliteError } {
@@ -344,7 +377,8 @@ pub fn threads_upsert_message(
                 branch = CASE WHEN ?3 != '' THEN ?3 ELSE branch END,
                 model = CASE WHEN ?4 != '' THEN ?4 ELSE model END,
                 updated_at = CASE WHEN ?5 > updated_at THEN ?5 ELSE updated_at END,
-                message_count = message_count + 1
+                message_count = message_count + 1,
+                deleted_at = NULL
              WHERE id = ?6"
         )?
         defer upd.finalize()
@@ -355,8 +389,122 @@ pub fn threads_upsert_message(
         upd.bind_i64(5i32, ts_ns)?
         upd.bind_text(6i32, thread_id)?
         let _ = upd.step()?
+
+        // Sync new message + thread title into FTS5 index
+        let fts_ins = db.prepare(
+            "INSERT INTO threads_fts(thread_id, msg_seq, role, title, text_content, tool_names)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6)"
+        )?
+        defer fts_ins.finalize()
+        fts_ins.bind_text(1i32, thread_id)?
+        fts_ins.bind_i64(2i32, cur_count)?
+        fts_ins.bind_text(3i32, role)?
+        fts_ins.bind_text(4i32, new_title)?
+        fts_ins.bind_text(5i32, text_content)?
+        fts_ins.bind_text(6i32, tool_names)?
+        let _ = fts_ins.step()?
     }
     .Some(thread_id)
+}
+
+/// Soft-deletes a thread (`deleted_at` tombstone) and removes it from `threads_fts`.
+pub fn threads_soft_delete(
+    db: SqliteDb,
+    id_or_prefix: str,
+    deleted_at_ns: i64,
+) -> Option<ThreadSummary> needs { SqliteNative } fails { SqliteError } {
+    let thr_opt = threads_find_by_id_or_latest(db, id_or_prefix)?
+    let .Some(thr) = thr_opt else { return .None }
+
+    let upd = db.prepare("UPDATE threads SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2")?
+    defer upd.finalize()
+    upd.bind_i64(1i32, deleted_at_ns)?
+    upd.bind_text(2i32, thr.id)?
+    let _ = upd.step()?
+
+    let del_fts = db.prepare("DELETE FROM threads_fts WHERE thread_id = ?1")?
+    defer del_fts.finalize()
+    del_fts.bind_text(1i32, thr.id)?
+    let _ = del_fts.step()?
+
+    .Some(thr)
+}
+
+/// Encodes an `ai-thread` v18.29.0 tombstone record payload (MessagePack):
+/// `[u8(1) /* Delete */, thread_id, harness, session_id, deleted_at_ns]`
+pub fn encode_thread_delete_msgpack(
+    thread_id: str,
+    harness: str,
+    session_id: str,
+    deleted_at_ns: i64,
+) -> Vec<u8> fails { CryptoError } {
+    let w = msgpack.Writer.with_capacity(128u64)
+    try {
+        w.write_array_len(5u32)
+        w.write_uint64(1u64)
+        w.write_str(thread_id)?
+        w.write_str(harness)?
+        w.write_str(session_id)?
+        w.write_int64(deleted_at_ns)
+    } catch {
+        _ => fail CryptoError { message: "msgpack encode ai-thread tombstone failed" },
+    }
+    let out = std.bytes.Bytes.with_capacity(w.view_of().len())
+    out.push_bytes(w.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Appends an encrypted `"ai-thread"` deletion tombstone record to `records.db`
+/// so thread deletions propagate cleanly across Atuin Sync v2.
+pub fn store_append_thread_delete(
+    cfg: Config,
+    thr: ThreadSummary,
+    deleted_at_ns: i64,
+) needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs } fails { SyncError } {
+    let key = try { load_or_create_key(cfg.key_path)? } catch {
+        CryptoError { message } => fail SyncError { message },
+    }
+    let host_id = try { resolve_host_id_fast(cfg)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+
+    ensure_parent_dir(cfg.record_store_path)
+    let rdb = try { open_records_db(cfg.record_store_path, false)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    defer rdb.close()
+
+    let next_idx = try { store_next_idx(rdb, host_id, "ai-thread")? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    let mp = try { encode_thread_delete_msgpack(thr.id, thr.harness, thr.session_id, deleted_at_ns)? } catch {
+        CryptoError { message } => fail SyncError { message },
+    }
+    let rec_id = uuid_v7_hyphenated()
+    let rec = try {
+        encrypt_store_record(rec_id, next_idx, host_id, "ai-thread", deleted_at_ns, "v1", mp.view_of(), key[0..32])?
+    } catch {
+        CryptoError { message } => fail SyncError { message },
+    }
+    try { store_insert_record(rdb, rec)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+}
+
+/// Soft-deletes a thread in `threads.db` (clearing `threads_fts`) and appends an `"ai-thread"`
+/// sync tombstone record to `records.db`.
+pub fn threads_delete_with_tombstone(
+    cfg: Config,
+    id_or_prefix: str,
+) -> Option<ThreadSummary> needs { SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs } fails { SqliteError } {
+    let tdb_path = resolve_threads_db_path(cfg)
+    let db = open_threads_db(tdb_path, false)?
+    defer db.close()
+    let now_ns = sys_wall_time_ns()
+    let del_opt = threads_soft_delete(db, id_or_prefix, now_ns)?
+    let .Some(thr) = del_opt else { return .None }
+    let _ = try { store_append_thread_delete(cfg, thr.clone(), now_ns)? } catch { _ => () }
+    .Some(thr)
 }
 
 pub fn threads_list_query(
@@ -369,7 +517,7 @@ pub fn threads_list_query(
 ) -> Vec<ThreadSummary> needs { SqliteNative } fails { SqliteError } {
     let stmt = db.prepare(
         "SELECT id, harness, session_id, title, cwd, branch, host, model, provider, parent_session, parent_kind, created_at, updated_at, message_count
-         FROM threads ORDER BY updated_at DESC LIMIT 1000"
+         FROM threads WHERE deleted_at IS NULL ORDER BY updated_at DESC LIMIT 1000"
     )?
     defer stmt.finalize()
     let norm_h: Option<str> = match harness_opt {
@@ -486,6 +634,63 @@ pub fn threads_read_messages(
     out
 }
 
+priv fn ait_build_fts_match_query(terms: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    let count: u64 = 0u64
+    for t in terms {
+        let tr = t.trim()
+        if tr.len() == 0u64 { continue }
+        if count > 0u64 { out.push_str(" AND ") }
+        out.push_byte('"')
+        let tb: [u8] = tr
+        for i in 0u64..tb.len() {
+            if tb[i] == '"' {
+                out.push_str("\"\"")
+            } else {
+                out.push_byte(tb[i])
+            }
+        }
+        out.push_byte('"')
+        count += 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn ait_thread_passes_filters(
+    t: ThreadSummary,
+    norm_h: Option<str>,
+    cwd_opt: Option<str>,
+    include_subagents: bool,
+) -> bool {
+    if !include_subagents {
+        if t.parent_kind is .Some(pk) {
+            if pk == "subagent" { return false }
+        }
+    }
+    if norm_h is .Some(h) {
+        if t.harness != h { return false }
+    }
+    if cwd_opt is .Some(c) {
+        if c.len() > 0u64 {
+            let exact = t.cwd == c
+            let under = t.cwd.starts_with("${c}/")
+            if !exact && !under { return false }
+        }
+    }
+    true
+}
+
+priv fn ait_role_matches(role: str, roles: [str]) -> bool {
+    if roles.len() == 0u64 { return true }
+    let rl = ait_ascii_lower(role)
+    for r in roles {
+        if rl == ait_ascii_lower(r) { return true }
+    }
+    false
+}
+
+/// Full-text search across captured threads using SQLite FTS5 (`threads_fts`) with
+/// automatic fallback for substring/cross-message queries, excluding soft-deleted threads.
 pub fn threads_search_query(
     db: SqliteDb,
     terms: [str],
@@ -502,6 +707,66 @@ pub fn threads_search_query(
     }
     if norm_terms.len() == 0u64 { return [] }
 
+    let norm_h: Option<str> = match harness_opt {
+        .Some(h) => .Some(normalize_harness_name(h)),
+        .None => .None,
+    }
+
+    // Fast path: SQLite FTS5 (`threads_fts`) ranked by BM25, joined with active (non-deleted) threads
+    let fts_hits: Vec<ThreadSearchHit> = []
+    let seen_tids = Set.new<str>()
+    let fts_q = ait_build_fts_match_query(norm_terms.view_of())
+    if fts_q.len() > 0u64 {
+        let fstmt_opt: Option<SqliteStmt> = try {
+            .Some(db.prepare(
+                "SELECT t.id, t.harness, t.session_id, t.title, t.cwd, t.branch, t.host, t.model, t.provider,
+                        t.parent_session, t.parent_kind, t.created_at, t.updated_at, t.message_count,
+                        f.msg_seq, f.role, f.text_content
+                 FROM threads_fts f
+                 JOIN threads t ON t.id = f.thread_id
+                 WHERE t.deleted_at IS NULL AND threads_fts MATCH ?1
+                 ORDER BY bm25(threads_fts) ASC, t.updated_at DESC
+                 LIMIT 400"
+            )?)
+        } catch { _ => .None }
+        if fstmt_opt is .Some(fstmt) {
+            defer fstmt.finalize()
+            let bound = try { fstmt.bind_text(1i32, fts_q)?; true } catch { _ => false }
+            if bound {
+                let rank_bonus: i64 = 10000i64
+                while true {
+                    let has_row = try { fstmt.step()? } catch { _ => false }
+                    if !has_row { break }
+                    let thr = ait_read_thread_row(fstmt)
+                    if seen_tids.contains(thr.id) { continue }
+                    let msg_seq = fstmt.col_i64(14i32)
+                    let msg_role = fstmt.col_text(15i32)
+                    let msg_text = fstmt.col_text(16i32)
+                    if !ait_thread_passes_filters(thr.clone(), norm_h.clone(), cwd_opt.clone(), include_subagents) { continue }
+                    if !ait_role_matches(msg_role, roles) { continue }
+                    let preview = if msg_text.len() > 160u64 {
+                        msg_text[0..160].clone()
+                    } else if msg_text.len() > 0u64 {
+                        msg_text.clone()
+                    } else {
+                        thr.title.clone()
+                    }
+                    let _ = seen_tids.insert(thr.id.clone())
+                    fts_hits.push(ThreadSearchHit {
+                        thread: thr,
+                        best_seq: msg_seq,
+                        snippet: preview,
+                        score: rank_bonus,
+                    })
+                    if rank_bonus > 100i64 { rank_bonus -= 10i64 }
+                    if limit > 0u64 && fts_hits.len() >= limit { return fts_hits }
+                }
+            }
+        }
+    }
+    if fts_hits.len() > 0u64 { return fts_hits }
+
+    // Fallback: cross-message & partial-substring scan across non-deleted threads
     let candidates = threads_list_query(db, harness_opt, cwd_opt, .None, include_subagents, 0u64)?
     let hits: Vec<ThreadSearchHit> = []
 
@@ -659,15 +924,1471 @@ priv fn ait_push_thread_json(mut out: std.bytes.Bytes, t: ThreadSummary) {
     out.push_byte('}')
 }
 
+pub struct ThreadImportReport {
+    pub files_scanned: u64,
+    pub threads_touched: u64,
+    pub messages_imported: u64,
+    pub harnesses_seen: Vec<str>,
+}
+
+pub fn resolve_import_home() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BATUIN_IMPORT_HOME") is .Some(p) {
+        if p.len() > 0u64 { return p }
+    }
+    std.sys.Env.var("HOME") ?? "/tmp"
+}
+
+priv fn ait_collect_files_rec(
+    dir: str,
+    depth: u64,
+    max_depth: u64,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    if depth > max_depth { return }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch { _ => .None }
+    let .Some(entries) = entries_opt else { return }
+    for ent in entries {
+        let name = ent.name
+        if name == "." || name == ".." { continue }
+        let full = if dir.ends_with("/") { "${dir}${name}" } else { "${dir}/${name}" }
+        match ent.kind {
+            std.sys.FileKind.Dir => {
+                ait_collect_files_rec(full, depth + 1u64, max_depth, mut out)
+            },
+            std.sys.FileKind.File => {
+                if name.ends_with(".jsonl") || name.ends_with(".json") {
+                    out.push(full)
+                }
+            },
+            std.sys.FileKind.Symlink => {
+                if name.ends_with(".jsonl") || name.ends_with(".json") {
+                    out.push(full)
+                } else {
+                    ait_collect_files_rec(full, depth + 1u64, max_depth, mut out)
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+priv fn ait_path_basename_stem(path: str) -> str {
+    let parts = path.split("/")
+    let base = if parts.len() > 0u64 { parts[parts.len() - 1u64].clone() } else { path.clone() }
+    if base.ends_with(".jsonl") && base.len() > 6u64 {
+        return base[0..(base.len() - 6u64)].clone()
+    }
+    if base.ends_with(".json") && base.len() > 5u64 {
+        return base[0..(base.len() - 5u64)].clone()
+    }
+    base
+}
+
+priv fn ait_build_canonical_msg_json(
+    msg_id: str,
+    parent_id: str,
+    role: str,
+    ts_str: str,
+    cwd: str,
+    branch: str,
+    model: str,
+    provider: str,
+    title: str,
+    text: str,
+    tools: [str],
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64 + text.len())
+    out.push_str("{\"v\":1")
+    if msg_id.len() > 0u64 {
+        out.push_str(",\"id\":")
+        std.json.push_str(mut out, msg_id)
+    }
+    if parent_id.len() > 0u64 {
+        out.push_str(",\"parent\":")
+        std.json.push_str(mut out, parent_id)
+    }
+    out.push_str(",\"role\":")
+    std.json.push_str(mut out, role)
+    if ts_str.len() > 0u64 {
+        out.push_str(",\"time\":")
+        std.json.push_str(mut out, ts_str)
+    }
+    if cwd.len() > 0u64 {
+        out.push_str(",\"cwd\":")
+        std.json.push_str(mut out, cwd)
+    }
+    if branch.len() > 0u64 {
+        out.push_str(",\"branch\":")
+        std.json.push_str(mut out, branch)
+    }
+    if model.len() > 0u64 {
+        out.push_str(",\"model\":")
+        std.json.push_str(mut out, model)
+    }
+    if provider.len() > 0u64 {
+        out.push_str(",\"provider\":")
+        std.json.push_str(mut out, provider)
+    }
+    if title.len() > 0u64 {
+        out.push_str(",\"title\":")
+        std.json.push_str(mut out, title)
+    }
+    out.push_str(",\"content\":[")
+    let emitted: u64 = 0u64
+    if text.len() > 0u64 {
+        out.push_str("{\"type\":\"text\",\"text\":")
+        std.json.push_str(mut out, text)
+        out.push_byte('}')
+        emitted += 1u64
+    }
+    for tn in tools {
+        if tn.len() == 0u64 { continue }
+        if emitted > 0u64 { out.push_byte(',') }
+        out.push_str("{\"type\":\"tool_use\",\"name\":")
+        std.json.push_str(mut out, tn)
+        out.push_byte('}')
+        emitted += 1u64
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn ait_extract_flexible_content(val: std.json.Value) -> (str, Vec<str>) {
+    let text_buf = std.bytes.Bytes.with_capacity(256u64)
+    let tools: Vec<str> = []
+    if val.as_str() is .Some(plain) {
+        text_buf.push_str(plain)
+    } else if val is std.json.Value.List { items } {
+        for i in 0u64..items.len() {
+            let blk = items.get(i)
+            if blk.as_str() is .Some(s) {
+                if text_buf.len() > 0u64 { text_buf.push_byte('\n') }
+                text_buf.push_str(s)
+                continue
+            }
+            let btype = match blk.get_view("type") { .Some(v) => v.as_str() ?? "", .None => "" }
+            if btype == "tool_use" || btype == "function_call" || btype == "tool_call" {
+                let tn = match blk.get_view("name") { .Some(v) => v.as_str() ?? "tool", .None => "tool" }
+                tools.push(tn)
+            } else if btype == "tool_result" || btype == "function_call_output" {
+                let out_s = match blk.get_view("content") {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => match blk.get_view("output") { .Some(v2) => v2.as_str() ?? "", .None => "" },
+                }
+                if out_s.len() > 0u64 {
+                    if text_buf.len() > 0u64 { text_buf.push_byte('\n') }
+                    text_buf.push_str(out_s)
+                }
+            } else if btype == "thinking" {
+                let th = match blk.get_view("thinking") {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => match blk.get_view("text") { .Some(v2) => v2.as_str() ?? "", .None => "" },
+                }
+                if th.len() > 0u64 {
+                    if text_buf.len() > 0u64 { text_buf.push_byte('\n') }
+                    text_buf.push_str(th)
+                }
+            } else {
+                let ts = match blk.get_view("text") {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => match blk.get_view("input_text") {
+                        .Some(v2) => v2.as_str() ?? "",
+                        .None => match blk.get_view("output_text") { .Some(v3) => v3.as_str() ?? "", .None => "" },
+                    },
+                }
+                if ts.len() > 0u64 {
+                    if text_buf.len() > 0u64 { text_buf.push_byte('\n') }
+                    text_buf.push_str(ts)
+                }
+            }
+        }
+    }
+    let text_s = try { text_buf.to_str()? } catch { std.Malformed { .. } => "" }
+    (text_s, tools)
+}
+
+priv fn ait_import_claude_jsonl_file(
+    db: SqliteDb,
+    path: str,
+    host: str,
+    mut seen_threads: Set<str>,
+) -> u64 needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs } fails { SqliteError } {
+    let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+    let .Some(raw) = raw_opt else { return 0u64 }
+    let fallback_sid = ait_path_basename_stem(path)
+    let cur_sid = fallback_sid.clone()
+    let cur_cwd = ""
+    let cur_branch = ""
+    let cur_title = ""
+    let imported: u64 = 0u64
+    let line_idx: u64 = 0u64
+
+    for line in raw.split("\n") {
+        line_idx += 1u64
+        let tr = line.trim()
+        if tr.len() == 0u64 { continue }
+        let root_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(tr)?) } catch { _ => .None }
+        let .Some(root) = root_opt else { continue }
+
+        if root.get_view("sessionId") is .Some(v) {
+            let s = v.as_str() ?? ""
+            if s.len() > 0u64 { cur_sid = s }
+        } else if root.get_view("session_id") is .Some(v) {
+            let s = v.as_str() ?? ""
+            if s.len() > 0u64 { cur_sid = s }
+        }
+        if root.get_view("cwd") is .Some(v) {
+            let c = v.as_str() ?? ""
+            if c.len() > 0u64 { cur_cwd = c }
+        }
+        if root.get_view("gitBranch") is .Some(v) {
+            let b = v.as_str() ?? ""
+            if b.len() > 0u64 { cur_branch = b }
+        } else if root.get_view("branch") is .Some(v) {
+            let b = v.as_str() ?? ""
+            if b.len() > 0u64 { cur_branch = b }
+        }
+
+        let rtype = match root.get_view("type") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if rtype == "summary" {
+            let sum_s = match root.get_view("summary") { .Some(v) => v.as_str() ?? "", .None => "" }
+            if sum_s.len() > 0u64 { cur_title = sum_s }
+            continue
+        }
+
+        let uuid_s = match root.get_view("uuid") {
+            .Some(v) => v.as_str() ?? "",
+            .None => match root.get_view("id") { .Some(v2) => v2.as_str() ?? "", .None => "" },
+        }
+        let parent_s = match root.get_view("parentUuid") {
+            .Some(v) => v.as_str() ?? "",
+            .None => match root.get_view("parent") { .Some(v2) => v2.as_str() ?? "", .None => "" },
+        }
+        let ts_s = match root.get_view("timestamp") {
+            .Some(v) => v.as_str() ?? "",
+            .None => match root.get_view("time") { .Some(v2) => v2.as_str() ?? "", .None => "" },
+        }
+
+        let role = ""
+        let model = ""
+        let text = ""
+        let tools: Vec<str> = []
+
+        if root.get_view("message") is .Some(msg) {
+            role = match msg.get_view("role") { .Some(v) => v.as_str() ?? rtype, .None => rtype }
+            model = match msg.get_view("model") { .Some(v) => v.as_str() ?? "", .None => "" }
+            if msg.get_view("content") is .Some(cv) {
+                let (t, ts) = ait_extract_flexible_content(cv)
+                text = t
+                tools = ts
+            }
+        } else {
+            role = match root.get_view("role") { .Some(v) => v.as_str() ?? "", .None => "" }
+            model = match root.get_view("model") { .Some(v) => v.as_str() ?? "", .None => "" }
+            if root.get_view("content") is .Some(cv) {
+                let (t, ts) = ait_extract_flexible_content(cv)
+                text = t
+                tools = ts
+            }
+        }
+
+        if role != "user" && role != "assistant" && role != "system" && role != "tool" { continue }
+        if text.len() == 0u64 && tools.len() == 0u64 { continue }
+
+        let mid = if uuid_s.len() > 0u64 { uuid_s } else { "cc_l${line_idx}" }
+        let canon = ait_build_canonical_msg_json(
+            mid, parent_s, role, ts_s, cur_cwd, cur_branch, model, "anthropic", cur_title, text, tools.view_of(),
+        )
+        let prev_changes = db.changes()
+        let tid_opt = threads_upsert_message(db, "claude-code", cur_sid, canon, host)?
+        if tid_opt is .Some(tid) {
+            let _ = seen_threads.insert(tid)
+            if db.changes() > 0i64 || prev_changes >= 0i64 {
+                imported += 1u64
+            }
+        }
+    }
+    imported
+}
+
+priv fn ait_import_codex_jsonl_file(
+    db: SqliteDb,
+    path: str,
+    host: str,
+    mut seen_threads: Set<str>,
+) -> u64 needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs } fails { SqliteError } {
+    let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+    let .Some(raw) = raw_opt else { return 0u64 }
+    let cur_sid = ait_path_basename_stem(path)
+    let cur_cwd = ""
+    let cur_branch = ""
+    let cur_model = ""
+    let cur_title = ""
+    let imported: u64 = 0u64
+    let line_idx: u64 = 0u64
+
+    for line in raw.split("\n") {
+        line_idx += 1u64
+        let tr = line.trim()
+        if tr.len() == 0u64 { continue }
+        let root_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(tr)?) } catch { _ => .None }
+        let .Some(root) = root_opt else { continue }
+
+        let rtype = match root.get_view("type") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let ts_s = match root.get_view("timestamp") {
+            .Some(v) => v.as_str() ?? "",
+            .None => match root.get_view("time") { .Some(v2) => v2.as_str() ?? "", .None => "" },
+        }
+
+        if rtype == "session_meta" {
+            if root.get_view("payload") is .Some(pl) {
+                if pl.get_view("id") is .Some(v) {
+                    let s = v.as_str() ?? ""
+                    if s.len() > 0u64 { cur_sid = s }
+                }
+                if pl.get_view("cwd") is .Some(v) {
+                    let c = v.as_str() ?? ""
+                    if c.len() > 0u64 { cur_cwd = c }
+                }
+                if pl.get_view("model") is .Some(v) {
+                    let m = v.as_str() ?? ""
+                    if m.len() > 0u64 { cur_model = m }
+                }
+                if pl.get_view("git") is .Some(gv) {
+                    if gv.get_view("branch") is .Some(bv) {
+                        let b = bv.as_str() ?? ""
+                        if b.len() > 0u64 { cur_branch = b }
+                    }
+                }
+            }
+            continue
+        }
+
+        let role = ""
+        let text = ""
+        let tools: Vec<str> = []
+        let msg_id = ""
+
+        if rtype == "response_item" {
+            if root.get_view("payload") is .Some(pl) {
+                let ptype = match pl.get_view("type") { .Some(v) => v.as_str() ?? "", .None => "" }
+                msg_id = match pl.get_view("id") {
+                    .Some(v) => v.as_str() ?? "",
+                    .None => match pl.get_view("call_id") { .Some(v2) => v2.as_str() ?? "", .None => "" },
+                }
+                if ptype == "message" {
+                    role = match pl.get_view("role") { .Some(v) => v.as_str() ?? "", .None => "" }
+                    if pl.get_view("content") is .Some(cv) {
+                        let (t, ts) = ait_extract_flexible_content(cv)
+                        text = t
+                        tools = ts
+                    }
+                } else if ptype == "function_call" || ptype == "custom_tool_call" {
+                    role = "assistant"
+                    let tn = match pl.get_view("name") { .Some(v) => v.as_str() ?? "tool", .None => "tool" }
+                    tools.push(tn)
+                    text = match pl.get_view("arguments") {
+                        .Some(v) => v.as_str() ?? "",
+                        .None => match pl.get_view("input") { .Some(v2) => v2.as_str() ?? "", .None => "" },
+                    }
+                } else if ptype == "function_call_output" || ptype == "custom_tool_call_output" {
+                    role = "tool"
+                    text = match pl.get_view("output") { .Some(v) => v.as_str() ?? "", .None => "" }
+                }
+            }
+        } else if rtype == "event_msg" {
+            if root.get_view("payload") is .Some(pl) {
+                let ptype = match pl.get_view("type") { .Some(v) => v.as_str() ?? "", .None => "" }
+                if ptype == "user_message" {
+                    role = "user"
+                    text = match pl.get_view("message") { .Some(v) => v.as_str() ?? "", .None => "" }
+                } else if ptype == "agent_message" {
+                    role = "assistant"
+                    text = match pl.get_view("message") { .Some(v) => v.as_str() ?? "", .None => "" }
+                }
+            }
+        } else {
+            // Flat codex / generic message line fallback
+            role = match root.get_view("role") { .Some(v) => v.as_str() ?? "", .None => "" }
+            if root.get_view("session_id") is .Some(v) {
+                let s = v.as_str() ?? ""
+                if s.len() > 0u64 { cur_sid = s }
+            }
+            if root.get_view("cwd") is .Some(v) {
+                let c = v.as_str() ?? ""
+                if c.len() > 0u64 { cur_cwd = c }
+            }
+            if root.get_view("content") is .Some(cv) {
+                let (t, ts) = ait_extract_flexible_content(cv)
+                text = t
+                tools = ts
+            }
+        }
+
+        if role != "user" && role != "assistant" && role != "system" && role != "tool" { continue }
+        if text.len() == 0u64 && tools.len() == 0u64 { continue }
+
+        let mid = if msg_id.len() > 0u64 { msg_id } else { "cx_l${line_idx}" }
+        let canon = ait_build_canonical_msg_json(
+            mid, "", role, ts_s, cur_cwd, cur_branch, cur_model, "openai", cur_title, text, tools.view_of(),
+        )
+        let tid_opt = threads_upsert_message(db, "codex", cur_sid, canon, host)?
+        if tid_opt is .Some(tid) {
+            let _ = seen_threads.insert(tid)
+            imported += 1u64
+        }
+    }
+    imported
+}
+
+priv fn ait_import_generic_session_file(
+    db: SqliteDb,
+    harness: str,
+    path: str,
+    host: str,
+    mut seen_threads: Set<str>,
+) -> u64 needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs } fails { SqliteError } {
+    let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+    let .Some(raw) = raw_opt else { return 0u64 }
+    let trimmed = raw.trim()
+    if trimmed.len() == 0u64 { return 0u64 }
+    let cur_sid = ait_path_basename_stem(path)
+    let imported: u64 = 0u64
+
+    // Single JSON document containing `messages` / `turns` / `history` array
+    if path.ends_with(".json") && trimmed.starts_with("{") {
+        let root_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(trimmed)?) } catch { _ => .None }
+        if root_opt is .Some(root) {
+            if root.get_view("session_id") is .Some(v) {
+                let s = v.as_str() ?? ""
+                if s.len() > 0u64 { cur_sid = s }
+            } else if root.get_view("id") is .Some(v) {
+                let s = v.as_str() ?? ""
+                if s.len() > 0u64 { cur_sid = s }
+            }
+            let cwd = match root.get_view("cwd") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let branch = match root.get_view("branch") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let title = match root.get_view("title") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let model = match root.get_view("model") { .Some(v) => v.as_str() ?? "", .None => "" }
+            let arr_opt = root.get_view("messages")
+            if arr_opt.is_none() { arr_opt = root.get_view("turns") }
+            if arr_opt.is_none() { arr_opt = root.get_view("history") }
+            if arr_opt is .Some(arr) {
+                if arr is std.json.Value.List { items } {
+                    for idx in 0u64..items.len() {
+                        let it = items.get(idx)
+                        let role = match it.get_view("role") { .Some(v) => v.as_str() ?? "", .None => "" }
+                        if role.len() == 0u64 { continue }
+                        let ts_s = match it.get_view("timestamp") {
+                            .Some(v) => v.as_str() ?? "",
+                            .None => match it.get_view("time") { .Some(v2) => v2.as_str() ?? "", .None => "" },
+                        }
+                        let mid = match it.get_view("id") { .Some(v) => v.as_str() ?? "${harness}_${idx}", .None => "${harness}_${idx}" }
+                        let text = ""
+                        let tools: Vec<str> = []
+                        if it.get_view("content") is .Some(cv) {
+                            let (t, ts) = ait_extract_flexible_content(cv)
+                            text = t
+                            tools = ts
+                        } else if it.get_view("text") is .Some(tv) {
+                            text = tv.as_str() ?? ""
+                        }
+                        if text.len() == 0u64 && tools.len() == 0u64 { continue }
+                        let canon = ait_build_canonical_msg_json(
+                            mid, "", role, ts_s, cwd, branch, model, "", title, text, tools.view_of(),
+                        )
+                        let tid_opt = threads_upsert_message(db, harness, cur_sid, canon, host)?
+                        if tid_opt is .Some(tid) {
+                            let _ = seen_threads.insert(tid)
+                            imported += 1u64
+                        }
+                    }
+                    return imported
+                }
+            }
+        }
+    }
+
+    // JSONL stream fallback
+    let line_idx: u64 = 0u64
+    let cur_cwd = ""
+    let cur_branch = ""
+    let cur_title = ""
+    for line in raw.split("\n") {
+        line_idx += 1u64
+        let tr = line.trim()
+        if tr.len() == 0u64 { continue }
+        let root_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(tr)?) } catch { _ => .None }
+        let .Some(root) = root_opt else { continue }
+        if root.get_view("session_id") is .Some(v) {
+            let s = v.as_str() ?? ""
+            if s.len() > 0u64 { cur_sid = s }
+        }
+        if root.get_view("cwd") is .Some(v) {
+            let c = v.as_str() ?? ""
+            if c.len() > 0u64 { cur_cwd = c }
+        }
+        if root.get_view("branch") is .Some(v) {
+            let b = v.as_str() ?? ""
+            if b.len() > 0u64 { cur_branch = b }
+        }
+        if root.get_view("title") is .Some(v) {
+            let t = v.as_str() ?? ""
+            if t.len() > 0u64 { cur_title = t }
+        }
+        let role = match root.get_view("role") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if role.len() == 0u64 { continue }
+        let ts_s = match root.get_view("timestamp") {
+            .Some(v) => v.as_str() ?? "",
+            .None => match root.get_view("time") { .Some(v2) => v2.as_str() ?? "", .None => "" },
+        }
+        let model = match root.get_view("model") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let mid = match root.get_view("id") { .Some(v) => v.as_str() ?? "${harness}_l${line_idx}", .None => "${harness}_l${line_idx}" }
+        let text = ""
+        let tools: Vec<str> = []
+        if root.get_view("content") is .Some(cv) {
+            let (t, ts) = ait_extract_flexible_content(cv)
+            text = t
+            tools = ts
+        } else if root.get_view("text") is .Some(tv) {
+            text = tv.as_str() ?? ""
+        }
+        if text.len() == 0u64 && tools.len() == 0u64 { continue }
+        let canon = ait_build_canonical_msg_json(
+            mid, "", role, ts_s, cur_cwd, cur_branch, model, "", cur_title, text, tools.view_of(),
+        )
+        let tid_opt = threads_upsert_message(db, harness, cur_sid, canon, host)?
+        if tid_opt is .Some(tid) {
+            let _ = seen_threads.insert(tid)
+            imported += 1u64
+        }
+    }
+    imported
+}
+
+/// Scans local coding-agent transcript directories under `import_home` (Claude Code, Codex,
+/// OpenCode, Pi, Amp, OMP, Copilot, Grok, Kiro), parses real session JSON/JSONL files, and
+/// idempotently upserts threads & messages into `threads.db` + `threads_fts`.
+/// Missing harness directories are skipped cleanly without error.
+pub fn threads_import_from_home(
+    db: SqliteDb,
+    import_home: str,
+    harness_filter: Option<str>,
+    host: str,
+) -> ThreadImportReport needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs } fails { SqliteError } {
+    let want_h: Option<str> = match harness_filter {
+        .Some(h) => {
+            let nh = normalize_harness_name(h)
+            if nh.len() > 0u64 { .Some(nh) } else { .None }
+        },
+        .None => .None,
+    }
+    let home = import_home.trim()
+    while home.len() > 1u64 && home.ends_with("/") {
+        home = home[0..(home.len() - 1u64)].clone()
+    }
+
+    let before_msgs: i64 = 0i64
+    let cnt_pre = db.prepare("SELECT count(*) FROM thread_messages")?
+    defer cnt_pre.finalize()
+    if cnt_pre.step()? { before_msgs = cnt_pre.col_i64(0i32) }
+
+    let seen_threads = Set.new<str>()
+    let harnesses_seen: Vec<str> = []
+    let files_scanned: u64 = 0u64
+
+    // 1. Claude Code (`~/.claude/projects/*/*.jsonl`)
+    if want_h.is_none() || want_h == .Some("claude-code") {
+        let cc_files: Vec<str> = []
+        ait_collect_files_rec("${home}/.claude/projects", 0u64, 4u64, mut cc_files)
+        let cc_msgs: u64 = 0u64
+        for fp in cc_files {
+            if !fp.ends_with(".jsonl") { continue }
+            files_scanned += 1u64
+            cc_msgs += ait_import_claude_jsonl_file(db, fp, host, mut seen_threads)?
+        }
+        if cc_msgs > 0u64 { harnesses_seen.push("claude-code") }
+    }
+
+    // 2. Codex (`~/.codex/sessions/**/*.jsonl` + `~/.codex/archived_sessions/**/*.jsonl`)
+    if want_h.is_none() || want_h == .Some("codex") {
+        let cx_files: Vec<str> = []
+        ait_collect_files_rec("${home}/.codex/sessions", 0u64, 6u64, mut cx_files)
+        ait_collect_files_rec("${home}/.codex/archived_sessions", 0u64, 6u64, mut cx_files)
+        let cx_msgs: u64 = 0u64
+        for fp in cx_files {
+            if !fp.ends_with(".jsonl") { continue }
+            files_scanned += 1u64
+            cx_msgs += ait_import_codex_jsonl_file(db, fp, host, mut seen_threads)?
+        }
+        if cx_msgs > 0u64 { harnesses_seen.push("codex") }
+    }
+
+    // 3. Additional agent harnesses (opencode, pi, amp, omp, copilot, grok, kiro)
+    let extra_specs: [(str, str); 7] = [
+        ("opencode", "${home}/.local/share/opencode"),
+        ("pi", "${home}/.pi"),
+        ("amp", "${home}/.amp"),
+        ("omp", "${home}/.omp"),
+        ("copilot", "${home}/.copilot"),
+        ("grok", "${home}/.grok"),
+        ("kiro", "${home}/.kiro"),
+    ]
+    for spec in extra_specs {
+        let (hname, hdir) = spec
+        if want_h is .Some(wh) {
+            if wh != hname { continue }
+        }
+        let gfiles: Vec<str> = []
+        ait_collect_files_rec(hdir, 0u64, 5u64, mut gfiles)
+        let gmsgs: u64 = 0u64
+        for fp in gfiles {
+            files_scanned += 1u64
+            gmsgs += ait_import_generic_session_file(db, hname, fp, host, mut seen_threads)?
+        }
+        if gmsgs > 0u64 { harnesses_seen.push(hname.clone()) }
+    }
+
+    let after_msgs: i64 = before_msgs
+    let cnt_post = db.prepare("SELECT count(*) FROM thread_messages")?
+    defer cnt_post.finalize()
+    if cnt_post.step()? { after_msgs = cnt_post.col_i64(0i32) }
+    let delta_msgs: u64 = if after_msgs > before_msgs { (after_msgs - before_msgs).to_u64() } else { 0u64 }
+
+    ThreadImportReport {
+        files_scanned,
+        threads_touched: seen_threads.len(),
+        messages_imported: delta_msgs,
+        harnesses_seen,
+    }
+}
+
+// ---------- Resume Branch / Fork / Cross-Harness Export & Interactive TUI Picker ----------
+
+pub fn ait_detect_git_branch(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let ws_opt = find_workspace_root(cwd)
+    let .Some(root) = ws_opt else { return .None }
+    let head_txt = try { std.sys.Fs.read_text("${root}/.git/HEAD")? } catch { _ => "" }
+    let tr = head_txt.trim()
+    if tr.starts_with("ref: refs/heads/") && tr.len() > 16u64 {
+        return .Some(tr[16..tr.len()].clone())
+    }
+    if tr.len() >= 7u64 {
+        return .Some(tr[0..7].clone())
+    }
+    .None
+}
+
+pub fn threads_filter_by_mode(
+    items: [ThreadSummary],
+    filter_mode: str,
+    cur_host: str,
+    cur_cwd: str,
+    cur_ws: Option<str>,
+    cur_branch: Option<str>,
+) -> Vec<ThreadSummary> {
+    let fm = ait_ascii_lower(filter_mode.trim())
+    let out: Vec<ThreadSummary> = []
+    for t in items {
+        if fm == "host" {
+            if cur_host.len() > 0u64 && t.host != cur_host { continue }
+        } else if fm == "directory" {
+            if cur_cwd.len() > 0u64 {
+                let exact = t.cwd == cur_cwd
+                let under = t.cwd.starts_with("${cur_cwd}/")
+                if !exact && !under { continue }
+            }
+        } else if fm == "workspace" {
+            if cur_ws is .Some(ws) {
+                if ws.len() > 0u64 {
+                    let exact = t.cwd == ws
+                    let under = t.cwd.starts_with("${ws}/")
+                    if !exact && !under { continue }
+                }
+            }
+        } else if fm == "branch" {
+            if cur_branch is .Some(br) {
+                if br.len() > 0u64 && t.branch != br { continue }
+            }
+        }
+        out.push(t.clone())
+    }
+    out
+}
+
+/// Resolves `--branch <SPEC>` across threads:
+/// - `"this"` matches threads on the current host (and current git branch when available)
+/// - `"@<host_id>"` matches threads whose `host` matches or starts with `<host_id>`
+/// - Otherwise matches exact/prefix `branch`, `id`, or `session_id`
+pub fn threads_resolve_branch(
+    items: [ThreadSummary],
+    branch_spec: str,
+    cur_host: str,
+    cur_branch: Option<str>,
+) -> Option<ThreadSummary> {
+    let sp = branch_spec.trim()
+    if sp.len() == 0u64 { return .None }
+    if sp == "this" {
+        if cur_branch is .Some(br) {
+            for t in items {
+                if t.host == cur_host && t.branch == br { return .Some(t.clone()) }
+            }
+        }
+        for t in items {
+            if t.host == cur_host { return .Some(t.clone()) }
+        }
+        return .None
+    }
+    if sp.starts_with("@") && sp.len() > 1u64 {
+        let target_host = sp[1..sp.len()].clone()
+        for t in items {
+            if t.host == target_host || t.host.starts_with(target_host) {
+                return .Some(t.clone())
+            }
+        }
+        return .None
+    }
+    for t in items {
+        if t.branch == sp || t.id == sp || t.session_id == sp {
+            return .Some(t.clone())
+        }
+    }
+    for t in items {
+        if t.branch.starts_with(sp) || t.id.starts_with(sp) || t.session_id.starts_with(sp) {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+priv fn ait_sanitize_path_slug(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if ok { out.push_byte(c) } else { out.push_byte('-') }
+    }
+    let res = try { out.to_str()? } catch { std.Malformed { .. } => "project" }
+    if res.len() == 0u64 { "project" } else { res }
+}
+
+priv fn ait_write_exported_session_file(
+    export_home: str,
+    target_harness: str,
+    new_session_id: str,
+    source: ThreadSummary,
+    msgs: [ThreadMessage],
+) -> str needs { std.sys.Fs } {
+    let h = normalize_harness_name(target_harness)
+    let home = export_home.trim()
+    while home.len() > 1u64 && home.ends_with("/") {
+        home = home[0..(home.len() - 1u64)].clone()
+    }
+    let out_path = if h == "claude-code" {
+        let slug = ait_sanitize_path_slug(if source.cwd.len() > 0u64 { source.cwd } else { "default" })
+        "${home}/.claude/projects/${slug}/${new_session_id}.jsonl"
+    } else if h == "codex" {
+        "${home}/.codex/sessions/imported/${new_session_id}.jsonl"
+    } else {
+        "${home}/.${h}/sessions/${new_session_id}.jsonl"
+    }
+    ensure_parent_dir(out_path)
+
+    let buf = std.bytes.Bytes.with_capacity(1024u64)
+    if h == "codex" {
+        buf.push_str("{\"type\":\"session_meta\",\"payload\":{\"id\":")
+        std.json.push_str(mut buf, new_session_id)
+        buf.push_str(",\"cwd\":")
+        std.json.push_str(mut buf, source.cwd)
+        buf.push_str(",\"model\":")
+        std.json.push_str(mut buf, source.model)
+        buf.push_str(",\"git\":{\"branch\":")
+        std.json.push_str(mut buf, source.branch)
+        buf.push_str("}}}\n")
+        for m in msgs {
+            let summary_txt = if m.tool_names.len() > 0u64 {
+                "${m.text_content}\n[tools: ${m.tool_names}]"
+            } else {
+                m.text_content.clone()
+            }
+            buf.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"id\":")
+            std.json.push_str(mut buf, m.id)
+            buf.push_str(",\"role\":")
+            std.json.push_str(mut buf, m.role)
+            buf.push_str(",\"content\":[{\"type\":\"output_text\",\"text\":")
+            std.json.push_str(mut buf, summary_txt)
+            buf.push_str("}]}}\n")
+        }
+    } else if h == "claude-code" {
+        if source.title.len() > 0u64 {
+            buf.push_str("{\"type\":\"summary\",\"summary\":")
+            std.json.push_str(mut buf, source.title)
+            buf.push_str(",\"sessionId\":")
+            std.json.push_str(mut buf, new_session_id)
+            buf.push_str("}\n")
+        }
+        for m in msgs {
+            let summary_txt = if m.tool_names.len() > 0u64 {
+                "${m.text_content}\n[tools: ${m.tool_names}]"
+            } else {
+                m.text_content.clone()
+            }
+            buf.push_str("{\"type\":")
+            std.json.push_str(mut buf, m.role)
+            buf.push_str(",\"uuid\":")
+            std.json.push_str(mut buf, m.id)
+            buf.push_str(",\"sessionId\":")
+            std.json.push_str(mut buf, new_session_id)
+            buf.push_str(",\"cwd\":")
+            std.json.push_str(mut buf, if m.cwd.len() > 0u64 { m.cwd } else { source.cwd })
+            buf.push_str(",\"gitBranch\":")
+            std.json.push_str(mut buf, if m.branch.len() > 0u64 { m.branch } else { source.branch })
+            buf.push_str(",\"message\":{\"role\":")
+            std.json.push_str(mut buf, m.role)
+            buf.push_str(",\"model\":")
+            std.json.push_str(mut buf, if m.model.len() > 0u64 { m.model } else { source.model })
+            buf.push_str(",\"content\":[{\"type\":\"text\",\"text\":")
+            std.json.push_str(mut buf, summary_txt)
+            buf.push_str("}]}}\n")
+        }
+    } else {
+        for m in msgs {
+            let summary_txt = if m.tool_names.len() > 0u64 {
+                "${m.text_content}\n[tools: ${m.tool_names}]"
+            } else {
+                m.text_content.clone()
+            }
+            buf.push_str("{\"session_id\":")
+            std.json.push_str(mut buf, new_session_id)
+            buf.push_str(",\"role\":")
+            std.json.push_str(mut buf, m.role)
+            buf.push_str(",\"cwd\":")
+            std.json.push_str(mut buf, source.cwd)
+            buf.push_str(",\"branch\":")
+            std.json.push_str(mut buf, source.branch)
+            buf.push_str(",\"content\":")
+            std.json.push_str(mut buf, summary_txt)
+            buf.push_str("}\n")
+        }
+    }
+    let content = try { buf.to_str()? } catch { std.Malformed { .. } => "" }
+    let _ = try { std.sys.write_text(out_path, content)? } catch { _ => () }
+    out_path
+}
+
+/// Materializes a thread into a target harness (`--in <HARNESS>`), carrying over turns and
+/// tool summaries into a real session JSONL file under `export_home` and registering the new
+/// thread in `threads.db`. Returns `(exported_thread, exported_file_path)`.
+pub fn threads_export_for_harness(
+    db: SqliteDb,
+    source: ThreadSummary,
+    target_harness: str,
+    export_home: str,
+) -> (ThreadSummary, str) needs { SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs } fails { SqliteError } {
+    let h = normalize_harness_name(target_harness)
+    let msgs = threads_read_messages(db, source.id, 0i64, 10000u64, .None, [])?
+    let new_sid = uuid_v7_hyphenated()
+    let export_path = ait_write_exported_session_file(export_home, h, new_sid, source.clone(), msgs.view_of())
+
+    let new_tid = ""
+    let host = if source.host.len() > 0u64 { source.host.clone() } else { sys_host_user() }
+    for m in msgs {
+        let tools_arr: Vec<str> = []
+        if m.tool_names.len() > 0u64 {
+            for tn in m.tool_names.split(",") {
+                let tr = tn.trim()
+                if tr.len() > 0u64 { tools_arr.push(tr.clone()) }
+            }
+        }
+        let canon = ait_build_canonical_msg_json(
+            "exp_${m.seq}", "", m.role, "",
+            if m.cwd.len() > 0u64 { m.cwd } else { source.cwd },
+            if m.branch.len() > 0u64 { m.branch } else { source.branch },
+            if m.model.len() > 0u64 { m.model } else { source.model },
+            source.provider,
+            source.title,
+            m.text_content,
+            tools_arr.view_of(),
+        )
+        if threads_upsert_message(db, h, new_sid, canon, host)? is .Some(tid) {
+            new_tid = tid
+        }
+    }
+    if new_tid.len() == 0u64 {
+        let canon = ait_build_canonical_msg_json(
+            "exp_0", "", "user", "", source.cwd, source.branch, source.model, source.provider, source.title,
+            if source.title.len() > 0u64 { source.title } else { "(exported thread)" }, [],
+        )
+        new_tid = threads_upsert_message(db, h, new_sid, canon, host)? ?? uuid_v7_compact()
+    }
+    let upd = db.prepare("UPDATE threads SET parent_session = ?1, parent_kind = 'export' WHERE id = ?2")?
+    defer upd.finalize()
+    upd.bind_text(1i32, source.session_id)?
+    upd.bind_text(2i32, new_tid)?
+    let _ = upd.step()?
+
+    let found = threads_find_by_id_or_latest(db, new_tid)?
+    let res_thr = match found {
+        .Some(t) => t,
+        .None => ThreadSummary {
+            id: new_tid,
+            harness: h,
+            session_id: new_sid,
+            title: source.title.clone(),
+            cwd: source.cwd.clone(),
+            branch: source.branch.clone(),
+            host,
+            model: source.model.clone(),
+            provider: source.provider.clone(),
+            parent_session: .Some(source.session_id.clone()),
+            parent_kind: .Some("export"),
+            created_at: source.created_at,
+            updated_at: sys_wall_time_ns(),
+            message_count: msgs.len().to_i64(),
+        },
+    }
+    (res_thr, export_path)
+}
+
+/// Forks a thread (`--fork`) into a new session ID in the same harness without mutating
+/// the original thread, writing a new local session file under `export_home`.
+pub fn threads_fork(
+    db: SqliteDb,
+    source: ThreadSummary,
+    export_home: str,
+) -> (ThreadSummary, str) needs { SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs } fails { SqliteError } {
+    let (forked, path) = threads_export_for_harness(db, source.clone(), source.harness, export_home)?
+    let upd = db.prepare("UPDATE threads SET parent_session = ?1, parent_kind = 'fork' WHERE id = ?2")?
+    defer upd.finalize()
+    upd.bind_text(1i32, source.session_id)?
+    upd.bind_text(2i32, forked.id)?
+    let _ = upd.step()?
+    let updated_thr = ThreadSummary {
+        id: forked.id,
+        harness: forked.harness,
+        session_id: forked.session_id,
+        title: forked.title,
+        cwd: forked.cwd,
+        branch: forked.branch,
+        host: forked.host,
+        model: forked.model,
+        provider: forked.provider,
+        parent_session: .Some(source.session_id.clone()),
+        parent_kind: .Some("fork"),
+        created_at: forked.created_at,
+        updated_at: forked.updated_at,
+        message_count: forked.message_count,
+    }
+    (updated_thr, path)
+}
+
+/// Switches a local thread copy to another branch (`--switch`), backing up the current local
+/// thread messages into `${cfg.data_dir}/thread-backups/` + `thread_branch_backups` before
+/// materializing the target branch session locally.
+pub fn threads_switch_branch(
+    cfg: Config,
+    db: SqliteDb,
+    local_opt: Option<ThreadSummary>,
+    target: ThreadSummary,
+    export_home: str,
+) -> (ThreadSummary, str) needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs } fails { SqliteError } {
+    let backup_path = ""
+    let now_ns = sys_wall_time_ns()
+    if local_opt is .Some(loc) {
+        let loc_msgs = threads_read_messages(db, loc.id, 0i64, 10000u64, .None, [])?
+        let bdir = "${cfg.data_dir}/thread-backups"
+        let bid = uuid_v7_compact()
+        backup_path = "${bdir}/${loc.harness}_${loc.session_id}_${bid}.jsonl"
+        ensure_parent_dir(backup_path)
+        let bbuf = std.bytes.Bytes.with_capacity(512u64)
+        for m in loc_msgs {
+            bbuf.push_str(m.raw_json)
+            bbuf.push_byte('\n')
+        }
+        let bstr = try { bbuf.to_str()? } catch { std.Malformed { .. } => "" }
+        let _ = try { std.sys.write_text(backup_path, bstr)? } catch { _ => () }
+
+        let ins = db.prepare(
+            "INSERT INTO thread_branch_backups(id, source_thread_id, harness, session_id, branch, host, backup_path, created_at)
+             VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+        )?
+        defer ins.finalize()
+        ins.bind_text(1i32, bid)?
+        ins.bind_text(2i32, loc.id)?
+        ins.bind_text(3i32, loc.harness)?
+        ins.bind_text(4i32, loc.session_id)?
+        ins.bind_text(5i32, loc.branch)?
+        ins.bind_text(6i32, loc.host)?
+        ins.bind_text(7i32, backup_path)?
+        ins.bind_i64(8i32, now_ns)?
+        let _ = ins.step()?
+    }
+
+    // Materialize target branch copy into local harness session file
+    let tmsgs = threads_read_messages(db, target.id, 0i64, 10000u64, .None, [])?
+    let _ = ait_write_exported_session_file(export_home, target.harness, target.session_id, target.clone(), tmsgs.view_of())
+
+    let upd = db.prepare("UPDATE threads SET updated_at = ?1 WHERE id = ?2")?
+    defer upd.finalize()
+    upd.bind_i64(1i32, now_ns)?
+    upd.bind_text(2i32, target.id)?
+    let _ = upd.step()?
+    (target.clone(), backup_path)
+}
+
+// ---------- Interactive `pkg/tui` Resume Picker ----------
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ResumePickerMsg {
+    Noop,
+}
+
+pub struct ResumePickerState {
+    pub all_threads: Vec<ThreadSummary>,
+    pub filtered: Vec<ThreadSummary>,
+    pub query: str,
+    pub selected: u64,
+    pub scroll_top: u64,
+    pub filter_mode: str,
+    pub cur_host: str,
+    pub cur_cwd: str,
+    pub cur_ws: Option<str>,
+    pub cur_branch: Option<str>,
+    pub now_ns: i64,
+    pub chosen: Option<ThreadSummary>,
+    pub cancelled: bool,
+}
+
+pub fn ResumePickerState.new(
+    threads: Vec<ThreadSummary>,
+    initial_query: str,
+    filter_mode: str,
+    cur_host: str,
+    cur_cwd: str,
+    cur_ws: Option<str>,
+    cur_branch: Option<str>,
+    now_ns: i64,
+) -> ResumePickerState {
+    let st = ResumePickerState {
+        all_threads: threads.clone(),
+        filtered: [],
+        query: initial_query.clone(),
+        selected: 0u64,
+        scroll_top: 0u64,
+        filter_mode: if filter_mode.len() > 0u64 { filter_mode.clone() } else { "global" },
+        cur_host: cur_host.clone(),
+        cur_cwd: cur_cwd.clone(),
+        cur_ws: cur_ws.clone(),
+        cur_branch: cur_branch.clone(),
+        now_ns,
+        chosen: .None,
+        cancelled: false,
+    }
+    st.refilter()
+    st
+}
+
+pub fn ResumePickerState.refilter(mut s: ResumePickerState) {
+    let scoped = threads_filter_by_mode(
+        s.all_threads.view_of(),
+        s.filter_mode,
+        s.cur_host,
+        s.cur_cwd,
+        s.cur_ws.clone(),
+        s.cur_branch.clone(),
+    )
+    let ql = ait_ascii_lower(s.query.trim())
+    let out: Vec<ThreadSummary> = []
+    if ql.len() == 0u64 {
+        for t in scoped { out.push(t.clone()) }
+    } else {
+        let terms: Vec<str> = []
+        for p in ql.split(" ") {
+            let tr = p.trim()
+            if tr.len() > 0u64 { terms.push(tr.clone()) }
+        }
+        for t in scoped {
+            let hay = ait_ascii_lower("${t.title} ${t.harness} ${t.session_id} ${t.cwd} ${t.branch} ${t.host} ${t.model}")
+            let ok = true
+            for tm in terms {
+                if !hay.contains(tm) { ok = false; break }
+            }
+            if ok { out.push(t.clone()) }
+        }
+    }
+    s.filtered = out
+    if s.filtered.len() == 0u64 {
+        s.selected = 0u64
+        s.scroll_top = 0u64
+    } else if s.selected >= s.filtered.len() {
+        s.selected = s.filtered.len() - 1u64
+    }
+}
+
+priv fn next_resume_filter_mode(cur: str) -> str {
+    let m = ait_ascii_lower(cur)
+    if m == "global" { "host" }
+    else if m == "host" { "workspace" }
+    else if m == "workspace" { "directory" }
+    else if m == "directory" { "branch" }
+    else { "global" }
+}
+
+pub fn draw_resume_picker(s: ResumePickerState, mut v: tui.View<ResumePickerMsg>) {
+    let th = v.theme.clone()
+    let total_rows = v.rows.to_u64()
+    let list_rows: u64 = if total_rows > 5u64 { total_rows - 5u64 } else { 1u64 }
+
+    let root = v.open_col(tui.Box {
+        width: .Fill,
+        height: .Fill,
+        background: th.base,
+    })
+    defer v.end(move root)
+
+    // Header
+    let hdr = v.open_row(tui.Box {
+        width: .Fill,
+        height: tui.Sizing.fixed(1u16),
+        background: th.raised,
+        padding: tui.Insets.x(1u8),
+        gap: 2u8,
+    })
+    v.text("batuin resume", tui.TextOptions { foreground: th.accent.foreground, background: th.raised, bold: true })
+    v.text("[${s.filter_mode}]", tui.TextOptions { foreground: th.title.foreground, background: th.raised })
+    v.text("${s.filtered.len()}/${s.all_threads.len()} threads", tui.TextOptions { foreground: th.quiet.foreground, background: th.raised })
+    v.end(move hdr)
+
+    v.divider(tui.DividerOptions { foreground: th.border })
+
+    // Thread list
+    let list_box = v.open_col(tui.Box { width: .Fill, height: .Fill, clip: true })
+    if s.filtered.len() == 0u64 {
+        v.text("  No matching captured threads", tui.TextOptions { foreground: th.quiet.foreground, italic: true })
+    } else {
+        let top = s.scroll_top
+        if s.selected < top { top = s.selected }
+        if s.selected >= top + list_rows { top = s.selected + 1u64 - list_rows }
+        let end_idx = std.num.min(top + list_rows, s.filtered.len())
+        for idx in top..end_idx {
+            let t = s.filtered[idx]
+            let is_sel = idx == s.selected
+            let bg = if is_sel { th.selected } else { tui.Color.default() }
+            let row_g = v.open_row(tui.Box {
+                width: .Fill,
+                height: tui.Sizing.fixed(1u16),
+                gap: 1u8,
+                background: bg,
+            })
+            v.text(if is_sel { ">" } else { " " }, tui.TextOptions {
+                foreground: if is_sel { th.accent.foreground } else { th.faint.foreground },
+                background: bg,
+                bold: is_sel,
+            })
+            let rel = format_relative_ns(s.now_ns, t.updated_at)
+            v.text(rel, tui.TextOptions { foreground: th.quiet.foreground, background: bg })
+            v.text(t.harness, tui.TextOptions { foreground: th.accent.foreground, background: bg })
+            let title_disp = if t.title.len() > 0u64 { t.title.clone() } else { t.session_id.clone() }
+            let br_tag = if t.branch.len() > 0u64 { " (${t.branch})" } else { "" }
+            v.text_untrusted("${title_disp}${br_tag} [${t.message_count} msgs] ${t.cwd}", tui.TextOptions {
+                foreground: if is_sel { th.title.foreground } else { th.text.foreground },
+                background: bg,
+                width: .Fill,
+            })
+            v.end(move row_g)
+        }
+    }
+    v.end(move list_box)
+
+    // Search prompt
+    let pr = v.open_row(tui.Box {
+        width: .Fill,
+        height: tui.Sizing.fixed(1u16),
+        background: th.sunken,
+        padding: tui.Insets.x(1u8),
+        gap: 1u8,
+    })
+    v.text(">", tui.TextOptions { foreground: th.accent.foreground, background: th.sunken, bold: true })
+    v.text_untrusted(s.query, tui.TextOptions { foreground: th.title.foreground, background: th.sunken, width: .Fill })
+    v.end(move pr)
+
+    // Footer hints
+    let ftr = v.open_row(tui.Box {
+        width: .Fill,
+        height: tui.Sizing.fixed(1u16),
+        background: th.base,
+        padding: tui.Insets.x(1u8),
+    })
+    v.text("Enter:resume  Up/Down/Ctrl+P/N:move  Ctrl+R:filter-mode  Backspace:erase  Esc/Ctrl+C:quit", tui.TextOptions {
+        foreground: th.faint.foreground,
+    })
+    v.end(move ftr)
+}
+
+/// Pure event handler for `ResumePickerState` (unit-testable headless without a real TTY).
+pub fn handle_resume_picker_event(mut s: ResumePickerState, ev: terminal.Event) -> tui.Action {
+    let terminal.Event.Key { code, mods, kind, .. } = ev else {
+        return tui.Action.None
+    }
+    if kind == terminal.KEY_RELEASE { return tui.Action.None }
+    let ctrl = (mods & terminal.MOD_CTRL) != 0u8
+
+    // Esc or Ctrl+C -> cancel
+    if code == terminal.KEY_ESCAPE || (ctrl && (code == 99u32 || code == 67u32)) {
+        s.cancelled = true
+        return tui.Action.Quit
+    }
+    // Enter -> pick selected
+    if code == terminal.KEY_ENTER {
+        if s.filtered.len() > 0u64 && s.selected < s.filtered.len() {
+            s.chosen = .Some(s.filtered[s.selected].clone())
+        }
+        return tui.Action.Quit
+    }
+    // Ctrl+R -> cycle filter mode
+    if ctrl && (code == 114u32 || code == 82u32) {
+        s.filter_mode = next_resume_filter_mode(s.filter_mode)
+        s.selected = 0u64
+        s.scroll_top = 0u64
+        s.refilter()
+        return tui.Action.Redraw
+    }
+    // Up / Ctrl+P / Ctrl+K
+    if code == terminal.KEY_UP || (ctrl && (code == 112u32 || code == 107u32)) {
+        if s.selected > 0u64 {
+            s.selected -= 1u64
+            if s.selected < s.scroll_top { s.scroll_top = s.selected }
+            return tui.Action.Redraw
+        }
+        return tui.Action.None
+    }
+    // Down / Ctrl+N / Ctrl+J
+    if code == terminal.KEY_DOWN || (ctrl && (code == 110u32 || code == 106u32)) {
+        if s.filtered.len() > 0u64 && s.selected + 1u64 < s.filtered.len() {
+            s.selected += 1u64
+            return tui.Action.Redraw
+        }
+        return tui.Action.None
+    }
+    // Backspace
+    if code == terminal.KEY_BACKSPACE {
+        if s.query.len() > 0u64 {
+            s.query = s.query[0..(s.query.len() - 1u64)].clone()
+            s.selected = 0u64
+            s.scroll_top = 0u64
+            s.refilter()
+            return tui.Action.Redraw
+        }
+        return tui.Action.None
+    }
+    // Printable ASCII characters append to filter query
+    if !ctrl && code >= 32u32 && code < 127u32 {
+        let b = std.bytes.Bytes.with_capacity(s.query.len() + 1u64)
+        b.push_str(s.query)
+        b.push_byte(code.to_u8())
+        s.query = try { b.to_str()? } catch { std.Malformed { .. } => s.query.clone() }
+        s.selected = 0u64
+        s.scroll_top = 0u64
+        s.refilter()
+        return tui.Action.Redraw
+    }
+    tui.Action.None
+}
+
+pub fn run_resume_picker(
+    threads: Vec<ThreadSummary>,
+    initial_query: str,
+    filter_mode: str,
+    cur_host: str,
+    cur_cwd: str,
+    cur_ws: Option<str>,
+    cur_branch: Option<str>,
+    inline_height: u64,
+) -> Option<ThreadSummary> needs {
+    SysNative, std.sys.Env, std.sys.Stdio,
+    terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
+} {
+    let state = ResumePickerState.new(
+        threads,
+        initial_query,
+        filter_mode,
+        cur_host,
+        cur_cwd,
+        cur_ws,
+        cur_branch,
+        sys_wall_time_ns(),
+    )
+    let use_inline = inline_height > 0u64 && inline_height < 65535u64
+    let rcfg = tui.RunConfig {
+        alt_screen: !use_inline,
+        inline_rows: if use_inline { inline_height.to_u16() } else { 0u16 },
+        mouse: false,
+        title: "batuin resume",
+    }
+    let rt = tui.Runtime.new<ResumePickerMsg>(80u16, 24u16, ui.tokens.Theme.Dark, terminal.caps_from_env(), rcfg)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<ResumePickerMsg>(16u64)
+    defer std.sync.Channel.release(inbox)
+
+    let _rc = tui.run(
+        mut rt,
+        mut state,
+        rcfg,
+        wake,
+        inbox,
+        { mut s, mut v => draw_resume_picker(s, mut v) },
+        { mut _s, move _msg => tui.Action.None },
+        { mut s, ev, _rx => handle_resume_picker_event(mut s, ev) },
+    )
+    if state.cancelled { .None } else { state.chosen }
+}
+
+pub struct ResumeResolution {
+    pub thread: ThreadSummary,
+    pub target_harness: Option<str>,
+    pub command: str,
+    pub argv: Vec<str>,
+    pub exported_path: Option<str>,
+    pub backup_path: Option<str>,
+    pub sync_attempted: bool,
+}
+
+/// Resolves all `resume` flags (`--in`, `--fork`, `--branch`, `--switch`, `--as-is`, `--filter-mode`)
+/// against `threads.db` and `export_home`. Callable from both CLI and isolated tests.
+pub fn resolve_resume_action(
+    cfg: Config,
+    db: SqliteDb,
+    query_parts: [str],
+    target_harness: Option<str>,
+    fork: bool,
+    as_is: bool,
+    switch_branch: bool,
+    branch_opt: Option<str>,
+    filter_mode: str,
+    cur_host: str,
+    cur_cwd: str,
+    cur_ws: Option<str>,
+    cur_branch: Option<str>,
+    export_home: str,
+    preselected: Option<ThreadSummary>,
+) -> Option<ResumeResolution> needs {
+    SqliteNative, SodiumNative, OpenSslNative, SysNative,
+    std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns,
+} fails { SqliteError } {
+    // Sync catch-up unless `--as-is` is explicitly passed
+    let sync_attempted = false
+    if !as_is && cfg.auto_sync {
+        if read_session_token(cfg) is .Some(tok) {
+            sync_attempted = true
+            let _ = try { sync_pull_records_filtered(cfg, tok, .Some("ai-thread"), false, 100i64)? } catch { _ => 0u64 }
+        }
+    }
+
+    let all_items = threads_list_query(db, .None, .None, .None, false, 1000u64)?
+    let scoped = threads_filter_by_mode(all_items.view_of(), filter_mode, cur_host, cur_cwd, cur_ws.clone(), cur_branch.clone())
+
+    let chosen: Option<ThreadSummary> = preselected.clone()
+    let local_before_switch: Option<ThreadSummary> = .None
+    if switch_branch {
+        local_before_switch = threads_resolve_branch(all_items.view_of(), "this", cur_host, cur_branch.clone())
+    }
+
+    // `--branch <SPEC>` resolution (this / @<host_id> / branch name / prefix)
+    if chosen.is_none() {
+        if branch_opt is .Some(bspec) {
+            chosen = threads_resolve_branch(scoped.view_of(), bspec, cur_host, cur_branch.clone())
+            if chosen.is_none() {
+                chosen = threads_resolve_branch(all_items.view_of(), bspec, cur_host, cur_branch.clone())
+            }
+        }
+    }
+
+    if chosen.is_none() {
+        if query_parts.len() == 0u64 {
+            if scoped.len() > 0u64 { chosen = .Some(scoped[0].clone()) }
+        } else if query_parts.len() == 1u64 {
+            let direct = threads_find_by_id_or_latest(db, query_parts[0])?
+            if direct.is_some() {
+                chosen = direct
+            } else {
+                let cwd_opt: Option<str> = if filter_mode == "directory" { .Some(cur_cwd.clone()) }
+                    else if filter_mode == "workspace" { cur_ws.clone() }
+                    else { .None }
+                let hits = threads_search_query(db, query_parts, .None, cwd_opt, false, [], 5u64)?
+                if hits.len() > 0u64 { chosen = .Some(hits[0].thread.clone()) }
+            }
+        } else {
+            let cwd_opt: Option<str> = if filter_mode == "directory" { .Some(cur_cwd.clone()) }
+                else if filter_mode == "workspace" { cur_ws.clone() }
+                else { .None }
+            let hits = threads_search_query(db, query_parts, .None, cwd_opt, false, [], 5u64)?
+            if hits.len() > 0u64 { chosen = .Some(hits[0].thread.clone()) }
+        }
+    }
+
+    let .Some(thr) = chosen else { return .None }
+    let active_thr = thr
+    let exported_path: Option<str> = .None
+    let backup_path: Option<str> = .None
+    let eff_harness = target_harness.clone()
+    let eff_fork = fork
+
+    // `--switch`: back up local copy and switch to target branch
+    if switch_branch {
+        let (switched, bpath) = threads_switch_branch(cfg, db, local_before_switch, active_thr, export_home)?
+        active_thr = switched
+        if bpath.len() > 0u64 { backup_path = .Some(bpath) }
+    }
+
+    // `--in <HARNESS>`: materialize & export thread to target harness format
+    if target_harness is .Some(th) {
+        let nh = normalize_harness_name(th)
+        if nh.len() > 0u64 && nh != active_thr.harness {
+            let (exported, epath) = threads_export_for_harness(db, active_thr, nh, export_home)?
+            active_thr = exported
+            exported_path = .Some(epath)
+            eff_harness = .Some(active_thr.harness.clone())
+        }
+    }
+
+    // `--fork`: clone thread under a new session ID without mutating original
+    if fork {
+        let (forked, fpath) = threads_fork(db, active_thr, export_home)?
+        active_thr = forked
+        exported_path = .Some(fpath)
+        eff_fork = false // forked session already materialized under new session_id
+    }
+
+    let argv = build_resume_argv(active_thr.clone(), eff_harness.clone(), eff_fork)
+    let cmd_str = build_resume_command(active_thr.clone(), eff_harness.clone(), eff_fork)
+    .Some(ResumeResolution {
+        thread: active_thr,
+        target_harness: eff_harness,
+        command: cmd_str,
+        argv,
+        exported_path,
+        backup_path,
+        sync_attempted,
+    })
+}
+
 /// Entry point for `batuin resume [OPTIONS] [QUERY...]`.
 pub fn cmd_resume(cfg: Config, args: [str]) -> u8 needs {
-    DaemonNative, SqliteNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio,
+    DaemonNative, SqliteNative, SodiumNative, OpenSslNative, SysNative,
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns,
+    terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
 } {
     let start_idx: u64 = if args.len() >= 3u64 && args[1] == "threads" && args[2] == "resume" { 3u64 } else { 2u64 }
     let print_only = false
     let target_harness: Option<str> = .None
     let fork = false
+    let as_is = false
+    let switch_branch = false
+    let branch_opt: Option<str> = .None
     let filter_mode = "global"
+    let inline_height = cfg.inline_height
     let query_parts: Vec<str> = []
 
     let i = start_idx
@@ -678,22 +2399,27 @@ pub fn cmd_resume(cfg: Config, args: [str]) -> u8 needs {
             io_println("Usage: batuin resume [OPTIONS] [QUERY...]")
             io_println("Options:")
             io_println("      --print                 Print the resume command instead of running it")
-            io_println("      --in <HARNESS>          Continue thread in another agent")
-            io_println("      --fork                  Fork thread as a new session")
-            io_println("      --as-is                 Resume local copy without sync")
-            io_println("      --switch                Switch local copy to another branch")
-            io_println("      --branch <BRANCH>       Branch to target")
+            io_println("      --in <HARNESS>          Export & continue thread in another agent")
+            io_println("      --fork                  Fork thread as a new session without mutating original")
+            io_println("      --as-is                 Resume local copy without sync catch-up")
+            io_println("      --switch                Back up local copy and switch to target branch")
+            io_println("      --branch <BRANCH>       Branch to target (this, @<host>, branch, or ID prefix)")
             io_println("      --filter-mode <MODE>    global|host|workspace|directory|branch")
-            io_println("      --inline-height <N>     Height of inline picker")
+            io_println("      --inline-height <N>     Height of interactive inline picker")
             return 0u8
         }
         if a == "--print" { print_only = true; i += 1u64; continue }
         if a == "--fork" { fork = true; i += 1u64; continue }
-        if a == "--as-is" || a == "--switch" { i += 1u64; continue }
+        if a == "--as-is" { as_is = true; i += 1u64; continue }
+        if a == "--switch" { switch_branch = true; i += 1u64; continue }
         if a == "--in" && i + 1u64 < args.len() { target_harness = .Some(args[i + 1u64].clone()); i += 2u64; continue }
-        if a == "--branch" && i + 1u64 < args.len() { i += 2u64; continue }
+        if a == "--branch" && i + 1u64 < args.len() { branch_opt = .Some(args[i + 1u64].clone()); i += 2u64; continue }
         if a == "--filter-mode" && i + 1u64 < args.len() { filter_mode = args[i + 1u64].clone(); i += 2u64; continue }
-        if a == "--inline-height" && i + 1u64 < args.len() { i += 2u64; continue }
+        if a == "--inline-height" && i + 1u64 < args.len() {
+            inline_height = try { std.num.parse_u64(args[i + 1u64])? } catch { _ => cfg.inline_height }
+            i += 2u64
+            continue
+        }
         query_parts.push(a.clone())
         i += 1u64
     }
@@ -707,50 +2433,85 @@ pub fn cmd_resume(cfg: Config, args: [str]) -> u8 needs {
     }
     defer db.close()
 
-    let cwd_filter: Option<str> = if filter_mode == "directory" {
-        .Some(sys_cwd())
-    } else if filter_mode == "workspace" {
-        find_workspace_root(sys_cwd())
-    } else {
-        .None
-    }
+    let cur_host = sys_host_user()
+    let cur_cwd = sys_cwd()
+    let cur_ws = find_workspace_root(cur_cwd)
+    let cur_branch = ait_detect_git_branch(cur_cwd)
+    let export_home = resolve_import_home()
 
-    let chosen: Option<ThreadSummary> = .None
-    if query_parts.len() == 0u64 {
-        let items = try { threads_list_query(db, .None, cwd_filter, .None, false, 1u64)? } catch { _ => [] }
-        if items.len() > 0u64 { chosen = .Some(items[0].clone()) }
-    } else if query_parts.len() == 1u64 {
-        chosen = try { threads_find_by_id_or_latest(db, query_parts[0])? } catch { _ => .None }
-        if chosen.is_none() {
-            let hits = try { threads_search_query(db, query_parts.view_of(), .None, cwd_filter, false, [], 1u64)? } catch { _ => [] }
-            if hits.len() > 0u64 { chosen = .Some(hits[0].thread.clone()) }
+    // Interactive `pkg/tui` picker when on a TTY without `--print` and query is omitted or ambiguous
+    let preselected: Option<ThreadSummary> = .None
+    if !print_only && sys_isatty_stdout() && sys_isatty_stdin() && branch_opt.is_none() {
+        let all_items = try { threads_list_query(db, .None, .None, .None, false, 500u64)? } catch { _ => [] }
+        let need_picker = false
+        if query_parts.len() == 0u64 && all_items.len() > 0u64 {
+            need_picker = true
+        } else if query_parts.len() > 0u64 {
+            let direct: Option<ThreadSummary> = if query_parts.len() == 1u64 {
+                try { threads_find_by_id_or_latest(db, query_parts[0])? } catch { _ => .None }
+            } else {
+                Option<ThreadSummary>.None
+            }
+            if direct.is_none() {
+                let hits = try { threads_search_query(db, query_parts.view_of(), .None, .None, false, [], 5u64)? } catch { _ => [] }
+                if hits.len() > 1u64 { need_picker = true }
+            }
         }
-    } else {
-        let hits = try { threads_search_query(db, query_parts.view_of(), .None, cwd_filter, false, [], 1u64)? } catch { _ => [] }
-        if hits.len() > 0u64 { chosen = .Some(hits[0].thread.clone()) }
+        if need_picker {
+            let qbuf = std.bytes.Bytes.with_capacity(64u64)
+            for k in 0u64..query_parts.len() {
+                if k > 0u64 { qbuf.push_byte(' ') }
+                qbuf.push_str(query_parts[k])
+            }
+            let init_q = try { qbuf.to_str()? } catch { std.Malformed { .. } => "" }
+            let picked = run_resume_picker(
+                all_items,
+                init_q,
+                filter_mode,
+                cur_host,
+                cur_cwd,
+                cur_ws.clone(),
+                cur_branch.clone(),
+                inline_height,
+            )
+            if picked.is_none() { return 0u8 }
+            preselected = picked
+        }
     }
 
-    let .Some(thr) = chosen else {
+    let res_opt = try {
+        resolve_resume_action(
+            cfg, db, query_parts.view_of(), target_harness, fork, as_is, switch_branch, branch_opt,
+            filter_mode, cur_host, cur_cwd, cur_ws, cur_branch, export_home, preselected,
+        )?
+    } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin resume: ${message}")
+            return 1u8
+        },
+    }
+
+    let .Some(res) = res_opt else {
         std.sys.Stdio.eprintln("batuin resume: no matching captured thread found")
         return 1u8
     }
 
-    let cmd_str = build_resume_command(thr, target_harness, fork)
     if print_only || !sys_isatty_stdout() {
-        io_println(cmd_str)
+        io_println(res.command)
         return 0u8
     }
-    let argv = build_resume_argv(thr, target_harness, fork)
-    let packed = daemon_pack_argv_nul(argv.view_of())
-    let cwd_b: [u8] = thr.cwd
+    let packed = daemon_pack_argv_nul(res.argv.view_of())
+    let cwd_b: [u8] = res.thread.cwd
     let rc = DaemonNative.exec_replace(cwd_b, packed.view_of())
-    std.sys.Stdio.eprintln("batuin resume: failed to exec '${cmd_str}' (rc=${rc})")
+    std.sys.Stdio.eprintln("batuin resume: failed to exec '${res.command}' (rc=${rc})")
     1u8
 }
 
-/// Entry point for `batuin threads <list|show|search|push|tail|import|resume|enable>`.
+/// Entry point for `batuin threads <list|show|search|push|tail|import|delete|resume|enable>`.
 pub fn cmd_threads(cfg: Config, args: [str]) -> u8 needs {
-    DaemonNative, SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio,
+    DaemonNative, SqliteNative, SodiumNative, OpenSslNative, SysNative,
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns,
+    terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
 } {
     if args.len() < 3u64 || args[2] == "-h" || args[2] == "--help" {
         io_println("Search, read and resume your coding agents' captured threads\n")
@@ -758,10 +2519,11 @@ pub fn cmd_threads(cfg: Config, args: [str]) -> u8 needs {
         io_println("Commands:")
         io_println("  list     List captured threads, newest first")
         io_println("  show     Show a thread and its messages (ID, prefix, or latest)")
-        io_println("  search   Full-text search across captured threads")
+        io_println("  search   Full-text search across captured threads (FTS5)")
         io_println("  push     Capture NDJSON thread messages from stdin")
         io_println("  tail     Follow threads and messages as they are recorded")
-        io_println("  import   Import local coding-agent threads")
+        io_println("  import   Import local coding-agent threads (~/.claude, ~/.codex, etc.)")
+        io_println("  delete   Soft-delete a thread and append an ai-thread sync tombstone")
         io_println("  resume   Pick a captured thread and resume it")
         io_println("  enable   Enable thread capture in config.toml")
         return 0u8
@@ -1061,6 +2823,16 @@ pub fn cmd_threads(cfg: Config, args: [str]) -> u8 needs {
     }
 
     if sub == "import" {
+        let harness_opt: Option<str> = .None
+        let home_opt: Option<str> = .None
+        let style = "auto"
+        let i: u64 = 3u64
+        while i < args.len() {
+            if args[i] == "--harness" && i + 1u64 < args.len() { harness_opt = .Some(args[i + 1u64].clone()); i += 2u64; continue }
+            if args[i] == "--home" && i + 1u64 < args.len() { home_opt = .Some(args[i + 1u64].clone()); i += 2u64; continue }
+            if args[i] == "--style" && i + 1u64 < args.len() { style = args[i + 1u64].clone(); i += 2u64; continue }
+            i += 1u64
+        }
         let db = try { open_threads_db(tdb_path, false)? } catch {
             SqliteError { message, .. } => {
                 std.sys.Stdio.eprintln("batuin threads import: ${message}")
@@ -1068,7 +2840,68 @@ pub fn cmd_threads(cfg: Config, args: [str]) -> u8 needs {
             },
         }
         defer db.close()
-        io_println("Thread store initialized at ${tdb_path} (use `batuin threads push --harness <H> --session <S>` to ingest agent transcripts)")
+        let import_home = home_opt ?? resolve_import_home()
+        let rep = try { threads_import_from_home(db, import_home, harness_opt, sys_host_user())? } catch {
+            SqliteError { message, .. } => {
+                std.sys.Stdio.eprintln("batuin threads import: ${message}")
+                return 1u8
+            },
+        }
+        if style == "json" || style == "ndjson" {
+            let out = std.bytes.Bytes.with_capacity(192u64)
+            out.push_str("{\"files_scanned\":")
+            out.push_u64(rep.files_scanned)
+            out.push_str(",\"threads_touched\":")
+            out.push_u64(rep.threads_touched)
+            out.push_str(",\"messages_imported\":")
+            out.push_u64(rep.messages_imported)
+            out.push_str(",\"harnesses\":[")
+            for k in 0u64..rep.harnesses_seen.len() {
+                if k > 0u64 { out.push_byte(',') }
+                std.json.push_str(mut out, rep.harnesses_seen[k])
+            }
+            out.push_str("]}")
+            let s = try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+            io_println(s)
+        } else {
+            io_println("Imported ${rep.messages_imported} new message(s) across ${rep.threads_touched} thread(s) from ${rep.files_scanned} file(s)")
+        }
+        return 0u8
+    }
+
+    if sub == "delete" || sub == "rm" {
+        let style = "auto"
+        let target = ""
+        let i: u64 = 3u64
+        while i < args.len() {
+            if args[i] == "--style" && i + 1u64 < args.len() { style = args[i + 1u64].clone(); i += 2u64; continue }
+            if !args[i].starts_with("-") && target.len() == 0u64 { target = args[i].clone() }
+            i += 1u64
+        }
+        if target.len() == 0u64 {
+            std.sys.Stdio.eprintln("usage: batuin threads delete [--style json|ndjson] <ID|prefix|latest>")
+            return 2u8
+        }
+        let del_opt = try { threads_delete_with_tombstone(cfg, target)? } catch {
+            SqliteError { message, .. } => {
+                std.sys.Stdio.eprintln("batuin threads delete: ${message}")
+                return 1u8
+            },
+        }
+        let .Some(thr) = del_opt else {
+            std.sys.Stdio.eprintln("batuin threads delete: thread '${target}' not found")
+            return 1u8
+        }
+        if style == "json" || style == "ndjson" {
+            let out = std.bytes.Bytes.with_capacity(256u64)
+            out.push_str("{\"deleted\":true,\"tombstone_tag\":\"ai-thread\",\"thread\":")
+            ait_push_thread_json(mut out, thr)
+            out.push_byte('}')
+            let s = try { out.to_str()? } catch { std.Malformed { .. } => "{\"deleted\":true}" }
+            io_println(s)
+        } else {
+            io_println("Deleted thread ${thr.id} (${thr.harness}/${thr.session_id}) and recorded ai-thread tombstone")
+        }
         return 0u8
     }
 
@@ -1085,11 +2918,22 @@ pub fn cmd_threads(cfg: Config, args: [str]) -> u8 needs {
 pub fn handle_agent_hook_json(cfg: Config, agent_raw: str, payload: str) -> Option<str> needs {
     SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs,
 } {
-    let agent = normalize_harness_name(agent_raw)
     let root_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(payload)?) } catch { _ => .None }
     let .Some(root) = root_opt else { return .None }
 
+    let raw_a = agent_raw.trim()
+    if raw_a.len() == 0u64 {
+        raw_a = match root.get_view("agent") {
+            .Some(v) => v.as_str() ?? "",
+            .None => match root.get_view("harness") { .Some(v2) => v2.as_str() ?? "", .None => "" },
+        }
+    }
+    let agent = if raw_a.len() > 0u64 { normalize_harness_name(raw_a) } else { "claude-code" }
+
     let ev = match root.get_view("hook_event_name") { .Some(v) => v.as_str() ?? "", .None => "" }
+    if ev.len() == 0u64 {
+        ev = if root.get_view("tool_response").is_some() { "PostToolUse" } else { "PreToolUse" }
+    }
     let tool_name = match root.get_view("tool_name") { .Some(v) => v.as_str() ?? "Bash", .None => "Bash" }
     if tool_name != "Bash" && tool_name != "bash" && tool_name != "shell" && tool_name != "exec" {
         return .None
@@ -1329,16 +3173,36 @@ pub fn generate_claude_hook_settings_json(exe_path: str) -> str {
     merge_claude_hook_settings_json("", exe_path) ?? "{}"
 }
 
+/// Processes a hook JSON payload read from stdin (used by both zero-arg `batuin hook`
+/// and explicit `batuin hook <AGENT>`).
+pub fn handle_hook_stdin_payload(cfg: Config, agent_opt: Option<str>, payload: str) -> Option<str> needs {
+    SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs,
+} {
+    if payload.trim().len() == 0u64 { return .None }
+    handle_agent_hook_json(cfg, agent_opt ?? "", payload)
+}
+
 /// Entry point for `batuin hook [install <AGENT> | <AGENT>]`.
+/// Zero-arg `batuin hook` reads a Claude Code hook JSON payload from stdin when piped,
+/// matching Atuin 18.24.5 `atuin hook` invocation.
 pub fn cmd_hook(cfg: Config, args: [str]) -> u8 needs {
     DaemonNative, SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio,
 } {
-    if args.len() < 3u64 || args[2] == "-h" || args[2] == "--help" {
+    let print_help = (args.len() >= 3u64 && (args[2] == "-h" || args[2] == "--help"))
+        || (args.len() < 3u64 && sys_isatty_stdin())
+    if print_help {
         io_println("Manage AI-agent shell hooks\n")
-        io_println("Usage: batuin hook <install <AGENT> | <AGENT>>\n")
+        io_println("Usage: batuin hook [install <AGENT> | <AGENT>]\n")
         io_println("Commands:")
+        io_println("  (no args)         Read hook JSON payload from stdin (Claude Code default)")
         io_println("  install <AGENT>   Install hooks for an AI agent (e.g. claude-code)")
         io_println("  claude-code       Process Claude Code PreToolUse/PostToolUse JSON hook on stdin")
+        return 0u8
+    }
+
+    if args.len() < 3u64 {
+        let payload = daemon_read_stdin_all(1_048_576u64)
+        let _ = handle_hook_stdin_payload(cfg, .None, payload)
         return 0u8
     }
 
@@ -1376,8 +3240,7 @@ pub fn cmd_hook(cfg: Config, args: [str]) -> u8 needs {
 
     // Runtime hook invocation: reads JSON payload from stdin
     let payload = daemon_read_stdin_all(1_048_576u64)
-    if payload.trim().len() == 0u64 { return 0u8 }
-    let _ = handle_agent_hook_json(cfg, sub, payload)
+    let _ = handle_hook_stdin_payload(cfg, .Some(sub.clone()), payload)
     0u8
 }
 
