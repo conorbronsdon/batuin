@@ -920,6 +920,7 @@ pub fn parse_search_cli_args(cfg: Config, args: [str], now_ns: i64) -> ParsedSea
     let fmt_override: Option<str> = .None
     let tz = cfg.timezone.clone()
     let search_mode = parse_search_mode(cfg.search_mode)
+    let search_mode_explicit = false
     let filter_mode = parse_filter_mode(cfg.filter_mode)
     let filter_mode_explicit = false
     let shell_up_key_binding = false
@@ -1076,11 +1077,13 @@ pub fn parse_search_cli_args(cfg: Config, args: [str], now_ns: i64) -> ParsedSea
             }
             if a == "--search-mode" && i + 1u64 < args.len() {
                 search_mode = parse_search_mode(args[i + 1u64])
+                search_mode_explicit = true
                 i += 2u64
                 continue
             }
             if a.starts_with("--search-mode=") {
                 search_mode = parse_search_mode(a[14..a.len()])
+                search_mode_explicit = true
                 i += 1u64
                 continue
             }
@@ -1141,9 +1144,21 @@ pub fn parse_search_cli_args(cfg: Config, args: [str], now_ns: i64) -> ParsedSea
         i += 1u64
     }
 
-    if shell_up_key_binding && !filter_mode_explicit {
-        if cfg.filter_mode_shell_up_key_binding is .Some(up_fm) {
-            filter_mode = parse_filter_mode(up_fm)
+    if shell_up_key_binding {
+        if !filter_mode_explicit {
+            if cfg.filter_mode_shell_up_key_binding is .Some(up_fm) {
+                filter_mode = parse_filter_mode(up_fm)
+            }
+        }
+        if !search_mode_explicit {
+            if cfg.search_mode_shell_up_key_binding is .Some(up_sm) {
+                search_mode = up_sm
+            }
+        }
+        if inline_height_override.is_none() {
+            if cfg.inline_height_shell_up_key_binding is .Some(up_h) {
+                inline_height_override = .Some(up_h)
+            }
         }
     }
 

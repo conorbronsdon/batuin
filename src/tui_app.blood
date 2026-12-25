@@ -2332,6 +2332,10 @@ pub fn run_interactive_search_filtered(
     state.show_help = cfg.show_help
     state.show_tabs = cfg.show_tabs
     state.max_preview_height = cfg.max_preview_height
+    state.show_numeric_shortcuts = cfg.show_numeric_shortcuts
+    state.ctrl_n_shortcuts = cfg.ctrl_n_shortcuts
+    state.scroll_context_lines = cfg.scroll_context_lines
+    state.syntax_highlight = cfg.ui_syntax_highlight
 
     // Headless per-keystroke latency benchmark hook (prints ONLY numeric timings, never history text)
     if bench_mode.is_some() {
@@ -2386,6 +2390,21 @@ pub fn run_interactive_search_filtered(
     // Match Atuin 18.24.5's terminal-native transparent theme (zero painted background, native fg/border)
     rt.set_ground_follow(false)
     rt.set_theme(tui.Theme {})
+    let cursor_spec = match keymap_mode {
+        KeymapMode.Emacs => cfg.keymap_cursor_emacs,
+        KeymapMode.VimInsert => cfg.keymap_cursor_vim_insert,
+        KeymapMode.VimNormal => cfg.keymap_cursor_vim_normal,
+    }
+    let cshape = match cursor_spec {
+        "blink-block" => terminal.CursorShape.BlockBlink,
+        "steady-block" => terminal.CursorShape.Block,
+        "blink-underline" => terminal.CursorShape.UnderlineBlink,
+        "steady-underline" => terminal.CursorShape.Underline,
+        "blink-bar" => terminal.CursorShape.BarBlink,
+        "steady-bar" => terminal.CursorShape.Bar,
+        _ => terminal.CursorShape.Default,
+    }
+    rt.set_cursor_shape(cshape)
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let inbox = std.sync.Channel.new<TuiMsg>(16u64)
