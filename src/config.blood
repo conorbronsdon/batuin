@@ -144,7 +144,7 @@ pub fn Config.default_with_dirs(config_dir: str, data_dir: str) -> Config {
         search_mode: "fuzzy",
         filter_mode: "global",
         inline_height: 40u64,
-        style: "auto",
+        style: "compact",
         invert: false,
         show_preview: true,
         history_format: "{time}\t{command}\t{duration}",

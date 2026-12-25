@@ -295,12 +295,15 @@ priv fn stats_decimal_width(n: u64) -> u64 {
 /// and `Total commands:` / `Unique commands:` summary lines.
 pub fn format_stats_table(cfg: Config, table: HistoryTable, top_count: u64, ngram_size: u64) -> str {
     let counts = Map.new<str, u64>()
+    let raw_unique = Map.new<str, u8>()
     let counted_total: u64 = 0u64
     let total = table.rows
 
     if ngram_size <= 1u64 {
         for i in 0u64..total {
-            if stats_command_key(cfg, table.cmd_str(i)) is .Some(key) {
+            let raw_cmd = table.cmd_str(i)
+            if stats_command_key(cfg, raw_cmd) is .Some(key) {
+                raw_unique.insert(raw_cmd.clone(), 1u8)
                 counted_total += 1u64
                 let cur = counts.lookup(key) ?? 0u64
                 counts.insert(move key, cur + 1u64)
@@ -312,7 +315,9 @@ pub fn format_stats_table(cfg: Config, table: HistoryTable, top_count: u64, ngra
         let i: u64 = total
         while i > 0u64 {
             i -= 1u64
-            if stats_command_key(cfg, table.cmd_str(i)) is .Some(key) {
+            let raw_cmd = table.cmd_str(i)
+            if stats_command_key(cfg, raw_cmd) is .Some(key) {
+                raw_unique.insert(raw_cmd.clone(), 1u8)
                 counted_total += 1u64
                 norm_cmds.push(move key)
             }
@@ -391,7 +396,7 @@ pub fn format_stats_table(cfg: Config, table: HistoryTable, top_count: u64, ngra
     out.push_u64(counted_total)
     out.push_byte('\n')
     out.push_str("Unique commands:  ")
-    out.push_u64(counts.len())
+    out.push_u64(raw_unique.len())
     out.push_byte('\n')
     try { out.to_str()? } catch { std.Malformed { .. } => "" }
 }

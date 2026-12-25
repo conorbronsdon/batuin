@@ -380,7 +380,7 @@ test "track2_stats: Unicode ▮ bar, common_subcommands, common_prefix, ignored_
         assert !out.contains("\t")
         assert !out.contains("ls")
         assert out.contains("Total commands:   4\n")
-        assert out.contains("Unique commands:  3\n")
+        assert out.contains("Unique commands:  4\n")
 
         // Verify ngram_size = 2 works cleanly with normalized keys
         let out_ng = format_stats_table(cfg, tbl, 10u64, 2u64)

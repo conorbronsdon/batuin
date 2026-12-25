@@ -203,26 +203,53 @@ priv fn is_full_tui_style(s: BatuinTuiState, total_rows: u64) -> bool {
     total_rows >= 14u64
 }
 
+/// Splits a command into display preview lines (respecting explicit `\n` and wrapping at `width`).
+priv fn build_preview_lines(raw_cmd: str, width: u64, max_lines: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if max_lines == 0u64 { return out }
+    let w = if width > 2u64 { width } else { 20u64 }
+    let raw_lines = raw_cmd.split("\n")
+    for li in 0u64..raw_lines.len() {
+        if out.len() >= max_lines { break }
+        let ln = raw_lines[li]
+        let lb: [u8] = ln
+        let llen = lb.len()
+        if llen == 0u64 {
+            out.push("")
+            continue
+        }
+        let off: u64 = 0u64
+        while off < llen && out.len() < max_lines {
+            let end_p = if off + w < llen { off + w } else { llen }
+            while end_p < llen && (lb[end_p] & 0xc0u8) == 0x80u8 { end_p -= 1u64 }
+            if end_p <= off { end_p = next_utf8_boundary(ln, off) }
+            out.push(ln[off..end_p].clone())
+            off = end_p
+        }
+    }
+    out
+}
+
 /// Computes preview height (0 when hidden or unnecessary, up to `max_preview_height`) matching Atuin 18.24.5.
 priv fn compute_tui_preview_rows(s: BatuinTuiState, total_rows: u64, cols: u64) -> u64 {
     if !s.show_preview || s.max_preview_height == 0u64 { return 0u64 }
     if s.hits.len() == 0u64 || s.selected >= s.hits.len() { return 0u64 }
     let full_style = is_full_tui_style(s, total_rows)
-    let (cmd_flat, _) = flatten_cmd_with_carets(s.table.cmd_str(s.hits[s.selected].row))
+    let raw_cmd = s.table.cmd_str(s.hits[s.selected].row)
+    let has_nl = raw_cmd.contains("\n")
+    let (cmd_flat, _) = flatten_cmd_with_carets(raw_cmd)
     let cmd_cols = ui.tokens.str_width_with(cmd_flat, ui.tokens.WidthMethod.Unicode)
     let inner_w = if full_style && cols > 4u64 { cols - 4u64 } else if cols > 2u64 { cols - 2u64 } else { 40u64 }
-    // Compact mode always shows 1-line preview bar; full/auto expands preview when command overflows list column width
     let cmd_col_w = if inner_w > 19u64 { inner_w - 19u64 } else { 20u64 }
     if full_style {
-        if cmd_cols <= cmd_col_w { return 0u64 }
-        let lines = (cmd_cols + inner_w - 1u64) / inner_w
-        let capped = if lines > s.max_preview_height { s.max_preview_height } else { lines }
-        if capped < 1u64 { 1u64 } else { capped }
+        if !has_nl && cmd_cols <= cmd_col_w { return 0u64 }
+        let lines = build_preview_lines(raw_cmd, inner_w, s.max_preview_height).len()
+        if lines < 1u64 { 1u64 } else { lines }
     } else {
         if total_rows < 7u64 { return 0u64 }
-        let lines = if cmd_cols > inner_w { (cmd_cols + inner_w - 1u64) / inner_w } else { 1u64 }
-        let capped = if lines > s.max_preview_height { s.max_preview_height } else { lines }
-        if capped > 2u64 { 2u64 } else { capped }
+        let cap = if s.max_preview_height > 4u64 { 4u64 } else { s.max_preview_height }
+        let lines = build_preview_lines(raw_cmd, inner_w, cap).len()
+        if lines < 1u64 { 1u64 } else { lines }
     }
 }
 
@@ -1070,9 +1097,9 @@ priv fn draw_atuin_inspector_view(s: BatuinTuiState, mut v: tui.View<TuiMsg>, co
 
     // Sub-tabs line (`  [r] Runs │ [s] Session │ [t] Stats`)
     let st_active = tui.Style { foreground: c_white, background: bg, bold: true, reverse: true }
-    let st_inactive = tui.Style { foreground: c_gray, background: bg }
+    let st_inactive = tui.Style { foreground: c_norm, background: bg }
     let st_row = v.open_row(tui.Box { width: .Fill, height: tui.Sizing.fixed(1u16), background: bg, padding: tui.Insets.x(2u8) })
-    let st_rg = v.open_rich(tui.TextOptions { foreground: c_gray, background: bg, width: .Fill })
+    let st_rg = v.open_rich(tui.TextOptions { foreground: c_norm, background: bg, width: .Fill })
     v.span("[r] Runs", if s.inspect_tab == InspectTab.Runs { st_active } else { st_inactive })
     v.span(" │ ", st_inactive)
     v.span("[s] Session", if s.inspect_tab == InspectTab.Session { st_active } else { st_inactive })
@@ -1192,18 +1219,22 @@ priv fn draw_atuin_inspector_view(s: BatuinTuiState, mut v: tui.View<TuiMsg>, co
 
     // header_h + subtabs(1) + cmd(1) + runs_borders(2) + selected_box(5) + footer(1)
     let fixed_other = header_h + 10u64
-    let runs_inner_h = if total_rows > fixed_other { total_rows - fixed_other } else { 2u64 }
-    let data_rows = if runs_inner_h > 1u64 { runs_inner_h - 1u64 } else { 1u64 }
+    let runs_inner_h = if total_rows > fixed_other { total_rows - fixed_other } else { 3u64 }
+    let has_hdr_gap = runs_inner_h > 2u64
+    let data_rows = if has_hdr_gap { runs_inner_h - 2u64 } else if runs_inner_h > 1u64 { runs_inner_h - 1u64 } else { 1u64 }
 
     draw_titled_top_border(mut v, box_title, cols, c_gray, bg)
 
-    // Table header (bold palette(8))
+    // Table header (bold palette(8)) + blank separator line matching Atuin 18.24.5
     let hdr_line = if is_session {
         "  ${pad_right_fixed("Time", 20u64)}${pad_right_fixed("Exit", 9u64)}${pad_right_fixed("Duration", 9u64)}Command"
     } else {
         "  ${pad_right_fixed("Time", 20u64)}${pad_right_fixed("Exit", 9u64)}${pad_right_fixed("Duration", 9u64)}${pad_right_fixed("User@Host", 23u64)}Directory"
     }
     draw_framed_plain_line(mut v, pad_right_display(hdr_line, inner_w), c_gray, bg, c_gray, true, false, false)
+    if has_hdr_gap {
+        draw_framed_plain_line(mut v, "", c_norm, bg, c_gray, false, false, false)
+    }
 
     // Compute visible window in table
     let n_entries = entries.len()
@@ -1441,30 +1472,23 @@ pub fn draw_batuin_tui(s: BatuinTuiState, mut v: tui.View<TuiMsg>) {
         draw_atuin_prompt(s, mut v, !full_style, inner_cols)
     }
 
-    // Auto-expanding command preview below prompt bar (when command overflows or compact mode)
+    // Auto-expanding command preview below prompt bar (renders genuine multiline commands like Atuin 18.24.5)
     if pv_rows > 0u64 && s.hits.len() > 0u64 && s.selected < s.hits.len() {
         if full_style {
             v.divider(tui.DividerOptions { foreground: c_norm })
         }
-        let (full_cmd, _) = flatten_cmd_with_carets(s.table.cmd_str(s.hits[s.selected].row))
+        let raw_cmd = s.table.cmd_str(s.hits[s.selected].row)
         let pv_w = if inner_cols > 2u64 { inner_cols } else { 40u64 }
-        let fb: [u8] = full_cmd
-        let flen = fb.len()
-        let off: u64 = 0u64
-        for _ln in 0u64..pv_rows {
-            if off >= flen { break }
-            let end_p = if off + pv_w < flen { off + pv_w } else { flen }
-            while end_p < flen && (fb[end_p] & 0xc0u8) == 0x80u8 { end_p -= 1u64 }
-            if end_p <= off { end_p = next_utf8_boundary(full_cmd, off) }
+        let pv_lines = build_preview_lines(raw_cmd, pv_w, pv_rows)
+        for li in 0u64..pv_lines.len() {
             let pv_row = v.open_row(tui.Box {
                 width: .Fill,
                 height: tui.Sizing.fixed(1u16),
                 background: bg,
                 padding: if !full_style { tui.Insets.x(1u8) } else { tui.Insets.x(0u8) },
             })
-            v.text_untrusted(full_cmd[off..end_p], tui.TextOptions { foreground: c_norm, background: bg, width: .Fill })
+            v.text_untrusted(pv_lines[li], tui.TextOptions { foreground: c_gray, background: bg, width: .Fill })
             v.end(move pv_row)
-            off = end_p
         }
     }
 
