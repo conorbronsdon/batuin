@@ -121,7 +121,7 @@ pub fn BatuinTuiState.new(
         last_query_us: 0u64,
         show_preview,
         invert: false,
-        style: "compact",
+        style: "auto",
         exit_mode: exit_mode.clone(),
         initial_query: initial_query.clone(),
         outcome: TuiOutcome.Cancel,
@@ -159,13 +159,49 @@ pub fn BatuinTuiState.set_enter_accept(mut s: BatuinTuiState, enter_accept: bool
     s.enter_accept = enter_accept
 }
 
+/// Resolves whether the rounded full-border layout is active for `total_rows`.
+priv fn is_full_tui_style(s: BatuinTuiState, total_rows: u64) -> bool {
+    if s.style == "compact" { return false }
+    if s.style == "full" { return total_rows >= 10u64 }
+    // `auto`: full rounded border whenever terminal has room (matches Atuin 18.24.5)
+    total_rows >= 14u64
+}
+
+/// Computes preview height (0 when hidden or unnecessary, up to `max_preview_height`) matching Atuin 18.24.5.
+priv fn compute_tui_preview_rows(s: BatuinTuiState, total_rows: u64, cols: u64) -> u64 {
+    if !s.show_preview || s.max_preview_height == 0u64 { return 0u64 }
+    if s.hits.len() == 0u64 || s.selected >= s.hits.len() { return 0u64 }
+    let full_style = is_full_tui_style(s, total_rows)
+    let cmd = single_line_cmd(s.table.cmd_str(s.hits[s.selected].row))
+    let inner_w = if cols > 4u64 { cols - 4u64 } else { 40u64 }
+    // Compact mode always shows 1-line preview bar; full/auto expands preview when command overflows list column width
+    let cmd_col_w = if inner_w > 22u64 { inner_w - 22u64 } else { 20u64 }
+    if full_style {
+        if cmd.len() <= cmd_col_w { return 0u64 }
+        let lines = (cmd.len() + inner_w - 1u64) / inner_w
+        let capped = if lines > s.max_preview_height { s.max_preview_height } else { lines }
+        if capped < 1u64 { 1u64 } else { capped }
+    } else {
+        if total_rows < 7u64 { return 0u64 }
+        let lines = if cmd.len() > inner_w { (cmd.len() + inner_w - 1u64) / inner_w } else { 1u64 }
+        let capped = if lines > s.max_preview_height { s.max_preview_height } else { lines }
+        if capped > 2u64 { 2u64 } else { capped }
+    }
+}
+
 /// Computes the exact number of visible history list rows for a terminal height `total_rows`.
 pub fn compute_tui_list_rows(s: BatuinTuiState, total_rows: u64) -> u64 {
-    let full_style = s.style == "full" || (s.style == "auto" && total_rows >= 18u64)
-    let border_overhead: u64 = if full_style && total_rows >= 10u64 { 2u64 } else { 0u64 }
+    let full_style = is_full_tui_style(s, total_rows)
     let help_h: u64 = if s.show_help { 1u64 } else { 0u64 }
-    let preview_h: u64 = if s.show_preview && s.max_preview_height > 0u64 && total_rows >= 8u64 + help_h + border_overhead { 2u64 } else { 0u64 }
-    let chrome: u64 = 3u64 + help_h + preview_h + border_overhead
+    let tabs_h: u64 = if s.show_tabs { 1u64 } else { 0u64 }
+    let pv_lines = compute_tui_preview_rows(s, total_rows, 100u64)
+    let chrome: u64 = if full_style {
+        // header(help_h) + tabs(tabs_h) + top/bot border(2) + divider(1) + prompt(1) + (pv_lines > 0 ? 1+pv_lines : 0)
+        help_h + tabs_h + 4u64 + (if pv_lines > 0u64 { 1u64 + pv_lines } else { 0u64 })
+    } else {
+        // header(help_h) + tabs(tabs_h) + prompt(1) + pv_lines
+        help_h + tabs_h + 1u64 + pv_lines
+    }
     if total_rows > chrome { total_rows - chrome } else { 1u64 }
 }
 
@@ -320,310 +356,617 @@ priv fn single_line_cmd(cmd: str) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => cmd.clone() }
 }
 
-/// Draws a single-line command with matched characters highlighted using `pkg/fuzzy` match indices.
-priv fn draw_highlighted_cmd(
+priv fn pad_left_fixed(s: str, width: u64) -> str {
+    let n = s.len()
+    if n >= width { return s[0..width].clone() }
+    let out = std.bytes.Bytes.with_capacity(width)
+    for _i in 0u64..(width - n) { out.push_byte(' ') }
+    out.push_str(s)
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn center_fixed(s: str, width: u64) -> str {
+    let n = s.len()
+    if n >= width { return s[0..width].clone() }
+    let total_pad = width - n
+    let left_pad = total_pad / 2u64
+    let right_pad = total_pad - left_pad
+    let out = std.bytes.Bytes.with_capacity(width)
+    for _i in 0u64..left_pad { out.push_byte(' ') }
+    out.push_str(s)
+    for _i in 0u64..right_pad { out.push_byte(' ') }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn filter_mode_upper(m: FilterMode) -> str {
+    match m {
+        FilterMode.Global => "GLOBAL",
+        FilterMode.Host => "HOST",
+        FilterMode.Session => "SESSION",
+        FilterMode.Directory => "DIRECTORY",
+        FilterMode.Workspace => "WORKSPACE",
+    }
+}
+
+priv fn format_filter_badge(m: FilterMode) -> str {
+    "[${center_fixed(filter_mode_upper(m), 16u64)}]"
+}
+
+priv fn repeat_str(unit: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(unit.len() * count)
+    for _i in 0u64..count { out.push_str(unit) }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+/// Truncates a long command with middle ellipsis `…` matching Atuin 18.24.5 when it exceeds `max_cols`.
+priv fn middle_truncate_cmd(cmd: str, max_cols: u64) -> str {
+    if max_cols < 8u64 || cmd.len() <= max_cols { return cmd.clone() }
+    let b: [u8] = cmd
+    let left_len = (max_cols - 1u64) / 2u64
+    let right_len = max_cols - 1u64 - left_len
+    let l_end = left_len
+    while l_end > 0u64 && (b[l_end] & 0xc0u8) == 0x80u8 { l_end -= 1u64 }
+    let r_start = b.len() - right_len
+    while r_start < b.len() && (b[r_start] & 0xc0u8) == 0x80u8 { r_start += 1u64 }
+    "${cmd[0..l_end]}…${cmd[r_start..b.len()]}"
+}
+
+/// Renders one command cell matching Atuin 18.24.5 palette:
+/// - Selected row: bold red (`Color.palette(1)`)
+/// - Unselected row: first token bright green (`Color.palette(10)`), `-flags` cyan (`Color.palette(6)`), args default fg
+/// - Matched fuzzy characters: bold underlined bright yellow/red accent
+priv fn draw_atuin_cmd(
     mut v: tui.View<TuiMsg>,
     cmd_one: str,
     query: str,
     mode: SearchMode,
-    normal_fg: tui.Color,
-    highlight_fg: tui.Color,
-    row_bg: tui.Color,
     is_sel: bool,
+    max_cols: u64,
 ) {
+    let disp = middle_truncate_cmd(cmd_one, max_cols)
+    let bg = tui.Color.default()
+    let c_sel_red = tui.Color.palette(1u8)
+    let c_exe_green = tui.Color.palette(10u8)
+    let c_flag_cyan = tui.Color.palette(6u8)
+    let c_norm = tui.Color.default()
+    let c_match = tui.Color.palette(11u8)
+
     let q = query.trim()
-    if q.len() == 0u64 || cmd_one.len() == 0u64 {
-        v.text_untrusted(cmd_one, tui.TextOptions {
-            foreground: normal_fg,
-            background: row_bg,
-            width: .Fill,
-            bold: is_sel,
-        })
-        return
+    let positions: Vec<u64> = if q.len() > 0u64 && disp.len() > 0u64 {
+        let eng = SearchEngine.new()
+        compute_match_positions(mut eng, q, mode, disp)
+    } else {
+        []
     }
-    let eng = SearchEngine.new()
-    let positions = compute_match_positions(mut eng, q, mode, cmd_one)
-    if positions.len() == 0u64 {
-        v.text_untrusted(cmd_one, tui.TextOptions {
-            foreground: normal_fg,
-            background: row_bg,
-            width: .Fill,
-            bold: is_sel,
-        })
+
+    if is_sel {
+        if positions.len() == 0u64 {
+            v.text_untrusted(disp, tui.TextOptions {
+                foreground: c_sel_red,
+                background: bg,
+                width: .Fill,
+                bold: true,
+            })
+            return
+        }
+        let cb: [u8] = disp
+        let n = cb.len()
+        let norm_style = tui.Style { foreground: c_sel_red, background: bg, bold: true }
+        let hi_style = tui.Style { foreground: c_match, background: bg, bold: true, underline: true }
+        let rg = v.open_rich(tui.TextOptions { foreground: c_sel_red, background: bg, width: .Fill, bold: true })
+        let cur: u64 = 0u64
+        let pi: u64 = 0u64
+        let plen = positions.len()
+        while cur < n {
+            if pi < plen && positions[pi] == cur {
+                let run_start = cur
+                while pi < plen && positions[pi] == cur {
+                    let next_c = next_utf8_boundary(disp, cur)
+                    while pi < plen && positions[pi] < next_c { pi += 1u64 }
+                    cur = next_c
+                }
+                v.span(disp[run_start..cur], hi_style)
+            } else {
+                let next_hit = if pi < plen { positions[pi] } else { n }
+                if next_hit > n { next_hit = n }
+                if next_hit > cur {
+                    while next_hit < n && (cb[next_hit] & 0xc0u8) == 0x80u8 { next_hit += 1u64 }
+                    v.span(disp[cur..next_hit], norm_style)
+                    cur = next_hit
+                } else {
+                    let next_c = next_utf8_boundary(disp, cur)
+                    v.span(disp[cur..next_c], norm_style)
+                    cur = next_c
+                }
+            }
+        }
+        v.end_rich(move rg)
         return
     }
 
-    let cb: [u8] = cmd_one
+    // Unselected row: Atuin 18.24.5 command syntax highlighting (executable=bright green, flags=cyan, args=default)
+    let cb: [u8] = disp
     let n = cb.len()
-    let norm_style = tui.Style { foreground: normal_fg, background: row_bg, bold: is_sel }
-    let hi_style = tui.Style { foreground: highlight_fg, background: row_bg, bold: true, underline: true }
-
-    let rg = v.open_rich(tui.TextOptions {
-        foreground: normal_fg,
-        background: row_bg,
-        width: .Fill,
-        bold: is_sel,
-    })
-    let cur: u64 = 0u64
+    let rg = v.open_rich(tui.TextOptions { foreground: c_norm, background: bg, width: .Fill })
+    let pos: u64 = 0u64
+    let is_first_tok = true
     let pi: u64 = 0u64
     let plen = positions.len()
-    while cur < n {
-        if pi < plen && positions[pi] == cur {
-            // Collect contiguous matched run (advancing to full UTF-8 scalar boundary)
-            let run_start = cur
-            while pi < plen && positions[pi] == cur {
-                let next_c = next_utf8_boundary(cmd_one, cur)
-                while pi < plen && positions[pi] < next_c { pi += 1u64 }
-                cur = next_c
-            }
-            v.span(cmd_one[run_start..cur], hi_style)
+    while pos < n {
+        // Preserve spaces
+        if cb[pos] == ' ' {
+            let sp_start = pos
+            while pos < n && cb[pos] == ' ' { pos += 1u64 }
+            v.span(disp[sp_start..pos], tui.Style { foreground: c_norm, background: bg })
+            continue
+        }
+        let tok_start = pos
+        while pos < n && cb[pos] != ' ' { pos += 1u64 }
+        let tok_end = pos
+        let tok_fg = if is_first_tok {
+            c_exe_green
+        } else if cb[tok_start] == '-' {
+            c_flag_cyan
         } else {
-            let next_hit = if pi < plen { positions[pi] } else { n }
-            if next_hit > n { next_hit = n }
-            // Align stop to valid UTF-8 boundary
-            if next_hit > cur {
-                while next_hit < n && (cb[next_hit] & 0xc0u8) == 0x80u8 { next_hit += 1u64 }
-                v.span(cmd_one[cur..next_hit], norm_style)
-                cur = next_hit
-            } else {
-                let next_c = next_utf8_boundary(cmd_one, cur)
-                v.span(cmd_one[cur..next_c], norm_style)
-                cur = next_c
+            c_norm
+        }
+        is_first_tok = false
+        // Reset executable token after pipe / semicolon / && / ||
+        if tok_end - tok_start == 1u64 && (cb[tok_start] == '|' || cb[tok_start] == ';') {
+            is_first_tok = true
+        } else if tok_end - tok_start == 2u64 && ((cb[tok_start] == '&' && cb[tok_start + 1u64] == '&') || (cb[tok_start] == '|' && cb[tok_start + 1u64] == '|')) {
+            is_first_tok = true
+        }
+        // Advance match pointer to tok_start
+        while pi < plen && positions[pi] < tok_start { pi += 1u64 }
+        if pi < plen && positions[pi] < tok_end {
+            let cur = tok_start
+            let st_norm = tui.Style { foreground: tok_fg, background: bg }
+            let st_hi = tui.Style { foreground: c_match, background: bg, bold: true, underline: true }
+            while cur < tok_end {
+                if pi < plen && positions[pi] == cur {
+                    let rs = cur
+                    while pi < plen && positions[pi] == cur && cur < tok_end {
+                        let nc = next_utf8_boundary(disp, cur)
+                        while pi < plen && positions[pi] < nc { pi += 1u64 }
+                        cur = if nc <= tok_end { nc } else { tok_end }
+                    }
+                    v.span(disp[rs..cur], st_hi)
+                } else {
+                    let nh = if pi < plen && positions[pi] < tok_end { positions[pi] } else { tok_end }
+                    while nh < tok_end && (cb[nh] & 0xc0u8) == 0x80u8 { nh += 1u64 }
+                    if nh > cur {
+                        v.span(disp[cur..nh], st_norm)
+                        cur = nh
+                    } else {
+                        let nc = next_utf8_boundary(disp, cur)
+                        let stop = if nc <= tok_end { nc } else { tok_end }
+                        v.span(disp[cur..stop], st_norm)
+                        cur = stop
+                    }
+                }
             }
+        } else {
+            v.span(disp[tok_start..tok_end], tui.Style { foreground: tok_fg, background: bg })
         }
     }
     v.end_rich(move rg)
 }
 
-priv fn draw_prompt_bar(s: BatuinTuiState, mut v: tui.View<TuiMsg>, th: tui.Theme) {
+/// Top (or bottom when inverted) Atuin 18.24.5 header bar:
+/// ` Batuin v0.1.0      <esc>: exit, <tab>: edit, <enter>: run/edit, <ctrl-o>: inspect    history count: N`
+priv fn draw_atuin_header(s: BatuinTuiState, mut v: tui.View<TuiMsg>, cols: u64) {
+    let c_gray = tui.Color.palette(8u8)
+    let c_warn = tui.Color.palette(3u8)
+    let bg = tui.Color.default()
+    let hdr = v.open_row(tui.Box {
+        width: .Fill,
+        height: tui.Sizing.fixed(1u16),
+        background: bg,
+        padding: tui.Insets.x(1u8),
+    })
+    let title = "Batuin v0.1.0"
+    let count_txt = if s.status_msg.len() > 0u64 {
+        "${s.status_msg}  history count: ${s.table.rows}"
+    } else {
+        "history count: ${s.table.rows}"
+    }
+    v.text(title, tui.TextOptions { foreground: tui.Color.default(), background: bg, bold: true })
+    if s.keymap_mode != KeymapMode.Emacs {
+        v.text(" [${keymap_mode_badge(s.keymap_mode)}]", tui.TextOptions { foreground: c_warn, background: bg, bold: true })
+    }
+    if s.show_help && cols >= 62u64 {
+        let enter_act = if s.enter_accept { "run" } else { "edit" }
+        let rg = v.open_rich(tui.TextOptions { foreground: c_gray, background: bg, width: .Fill })
+        let st_key = tui.Style { foreground: c_gray, background: bg, bold: true }
+        let st_txt = tui.Style { foreground: c_gray, background: bg }
+        v.span("   ", st_txt)
+        v.span("<esc>", st_key)
+        v.span(": exit, ", st_txt)
+        v.span("<tab>", st_key)
+        v.span(": edit, ", st_txt)
+        v.span("<enter>", st_key)
+        v.span(": ${enter_act}, ", st_txt)
+        v.span("<ctrl-o>", st_key)
+        v.span(": inspect", st_txt)
+        v.end_rich(move rg)
+    } else {
+        v.text(" ", tui.TextOptions { foreground: c_gray, background: bg, width: .Fill })
+    }
+    v.text(count_txt, tui.TextOptions { foreground: c_gray, background: bg })
+    v.end(move hdr)
+}
+
+/// Atuin 18.24.5 tabs line: `  Search │ Inspect`
+priv fn draw_atuin_tabs(s: BatuinTuiState, mut v: tui.View<TuiMsg>) {
+    let bg = tui.Color.default()
+    let c_active = tui.Color.palette(15u8)
+    let c_inactive = tui.Color.default()
+    let row = v.open_row(tui.Box {
+        width: .Fill,
+        height: tui.Sizing.fixed(1u16),
+        background: bg,
+        padding: tui.Insets.x(2u8),
+    })
+    let rg = v.open_rich(tui.TextOptions { foreground: c_inactive, background: bg, width: .Fill })
+    if !s.show_inspector {
+        v.span("Search", tui.Style { foreground: c_active, background: bg, bold: true })
+        v.span(" │ ", tui.Style { foreground: c_inactive, background: bg })
+        v.span("Inspect", tui.Style { foreground: c_inactive, background: bg })
+    } else {
+        v.span("Search", tui.Style { foreground: c_inactive, background: bg })
+        v.span(" │ ", tui.Style { foreground: c_inactive, background: bg })
+        v.span("Inspect", tui.Style { foreground: c_active, background: bg, bold: true })
+    }
+    v.end_rich(move rg)
+    v.end(move row)
+}
+
+/// Atuin 18.24.5 search prompt row: `[     GLOBAL     ] <query>`
+priv fn draw_atuin_prompt(s: BatuinTuiState, mut v: tui.View<TuiMsg>, padded: bool) {
+    let bg = tui.Color.default()
+    let c_norm = tui.Color.default()
+    let c_gray = tui.Color.palette(8u8)
     let prompt_g = v.open_row(tui.Box {
         width: .Fill,
         height: tui.Sizing.fixed(1u16),
-        gap: 1u8,
-        background: th.raised,
-        padding: tui.Insets.x(1u8),
+        background: bg,
+        padding: if padded { tui.Insets.x(1u8) } else { tui.Insets.x(0u8) },
     })
-    let prompt_glyph = match s.keymap_mode {
-        KeymapMode.VimNormal => ":",
-        _ => ">",
-    }
-    v.text(prompt_glyph, tui.TextOptions { foreground: th.accent.foreground, background: th.raised, bold: true })
+    let badge = format_filter_badge(s.filter_mode)
     let qb: [u8] = s.query
     let cpos = if s.cursor > qb.len() { qb.len() } else { s.cursor }
     let before = s.query[0..cpos]
     let after = s.query[cpos..qb.len()]
-    let cursor_ch = if s.keymap_mode == KeymapMode.VimNormal { "|" } else { "_" }
-    v.text_untrusted("${before}${cursor_ch}${after}", tui.TextOptions {
-        foreground: th.title.foreground,
-        background: th.raised,
-        width: .Fill,
-    })
+    let cursor_ch = if s.keymap_mode == KeymapMode.VimNormal { "│" } else { "" }
+    let rg = v.open_rich(tui.TextOptions { foreground: c_norm, background: bg, width: .Fill })
+    v.span(badge, tui.Style { foreground: c_norm, background: bg })
+    v.span(" ", tui.Style { foreground: c_norm, background: bg })
+    if before.len() > 0u64 {
+        v.span(before, tui.Style { foreground: c_norm, background: bg })
+    }
+    if cursor_ch.len() > 0u64 {
+        v.span(cursor_ch, tui.Style { foreground: c_gray, background: bg, bold: true })
+    }
+    if after.len() > 0u64 {
+        v.span(after, tui.Style { foreground: c_norm, background: bg })
+    }
+    v.end_rich(move rg)
     v.end(move prompt_g)
 }
 
-priv fn draw_header_bar(s: BatuinTuiState, mut v: tui.View<TuiMsg>, th: tui.Theme) {
-    let hdr = v.open_row(tui.Box {
+/// Renders one Atuin 18.24.5 history row:
+/// `  > 450us    1s ago echo hello world`
+/// `  1   1ms    2s ago ls -la /tmp`
+priv fn draw_atuin_history_row(
+    s: BatuinTuiState,
+    mut v: tui.View<TuiMsg>,
+    hit: SearchHit,
+    is_sel: bool,
+    dist_from_sel: u64,
+    cmd_max_cols: u64,
+    padded: bool,
+) {
+    let bg = tui.Color.default()
+    let c_green = tui.Color.palette(2u8)
+    let c_red = tui.Color.palette(1u8)
+    let c_blue = tui.Color.palette(4u8)
+    let c_norm = tui.Color.default()
+
+    let row_g = v.open_row(tui.Box {
         width: .Fill,
         height: tui.Sizing.fixed(1u16),
-        gap: 1u8,
-        align: .Center,
-        background: th.raised,
-        padding: tui.Insets.x(1u8),
+        background: bg,
+        padding: if padded { tui.Insets.x(1u8) } else { tui.Insets.x(0u8) },
     })
-    v.text("batuin", tui.TextOptions { foreground: th.accent.foreground, bold: true })
-    v.badge(filter_mode_name(s.filter_mode), tui.Style { foreground: th.base, background: th.accent.foreground, bold: true })
-    v.badge(search_mode_name(s.search_mode), tui.Style { foreground: th.title.foreground, background: th.sunken })
-    if s.keymap_mode != KeymapMode.Emacs {
-        v.badge(keymap_mode_badge(s.keymap_mode), tui.Style { foreground: th.base, background: th.warn.foreground, bold: true })
-    }
-    v.text("${s.hits.len()}/${s.table.rows}", tui.TextOptions { foreground: th.quiet.foreground })
-    v.text(format_us_ms(s.last_query_us), tui.TextOptions { foreground: th.faint.foreground })
-    if s.status_msg.len() > 0u64 {
-        v.text(s.status_msg, tui.TextOptions { foreground: th.warn.foreground })
-    }
-    v.end(move hdr)
+
+    // Marker column (3 chars): ` > ` for selected, ` 1 `..` 9 ` for nearby Alt+1..9 shortcuts, `   ` otherwise
+    let marker = if is_sel { " > " }
+        else if dist_from_sel >= 1u64 && dist_from_sel <= 9u64 { " ${dist_from_sel} " }
+        else { "   " }
+    v.text(marker, tui.TextOptions { foreground: c_norm, background: bg })
+
+    // Duration column (5 chars right-aligned), green if exit==0, red if non-zero (matches Atuin 18.24.5!)
+    let dur_raw = format_duration_ns(s.table.duration(hit.row))
+    let dur_s = pad_left_fixed(dur_raw, 5u64)
+    let exit_c = s.table.exit_code(hit.row)
+    let dur_fg = if exit_c == 0i64 { c_green } else { c_red }
+    v.text(dur_s, tui.TextOptions { foreground: dur_fg, background: bg })
+
+    // Relative time column (10 chars right-aligned with leading space, blue `Color.palette(4)`!)
+    let rel_raw = format_relative_ns(s.now_ns, s.table.timestamp(hit.row))
+    let rel_s = "${pad_left_fixed(rel_raw, 10u64)} "
+    v.text(rel_s, tui.TextOptions { foreground: c_blue, background: bg })
+
+    // Command column with Atuin 18.24.5 syntax + selected bold-red + fuzzy match highlighting
+    let cmd_one = single_line_cmd(s.table.cmd_str(hit.row))
+    draw_atuin_cmd(mut v, cmd_one, s.query, s.search_mode, is_sel, cmd_max_cols)
+    v.end(move row_g)
 }
 
-priv fn draw_inspector_overlay(s: BatuinTuiState, mut v: tui.View<TuiMsg>, th: tui.Theme) {
-    if !s.show_inspector || s.hits.len() == 0u64 || s.selected >= s.hits.len() { return }
-    let row_i = s.hits[s.selected].row
+/// Full-pane Atuin 18.24.5 `Inspect` view (`Ctrl+O`), matching:
+/// `  [r] Runs │ [s] Session │ [t] Stats`
+/// ` cmd: <command>`
+/// ` ╭ Runs ───...───╮`
+/// ` ╭ Selected run ─...─╮`
+/// ` <enter>: output, <↑/↓>: select, <tab>: edit, <esc>: search, <r/s/t>: views, <ctrl-d>: delete`
+priv fn draw_atuin_inspector_view(s: BatuinTuiState, mut v: tui.View<TuiMsg>, cols: u64) {
+    let bg = tui.Color.default()
+    let c_gray = tui.Color.palette(8u8)
+    let c_white = tui.Color.palette(15u8)
+    let c_norm = tui.Color.default()
+    let c_green = tui.Color.palette(2u8)
+    let c_red = tui.Color.palette(1u8)
 
-    let cmd = s.table.cmd_str(row_i)
+    if s.hits.len() == 0u64 || s.selected >= s.hits.len() { return }
+    let row_i = s.hits[s.selected].row
+    let cmd = single_line_cmd(s.table.cmd_str(row_i))
     let cwd = s.table.cwd_str(row_i)
     let host = s.table.host_str(row_i)
-    let sess = s.table.session_str(row_i)
     let ts_ns = s.table.timestamp(row_i)
     let dur_ns = s.table.duration(row_i)
     let exit_c = s.table.exit_code(row_i)
-    let author_str = "-"
-    let shell_str = "-"
+    let shell_str = "—"
+    let author_str = ""
     let intent_str = ""
-
     if s.inspector_entry is .Some(ent) {
+        if ent.shell is .Some(sh) { if sh.len() > 0u64 { shell_str = sh.clone() } }
         if ent.author is .Some(a) { author_str = a.clone() }
-        if ent.shell is .Some(sh) { shell_str = sh.clone() }
         if ent.intent is .Some(it) { intent_str = it.clone() }
     }
-
-    let ov = v.open_overlay("inspector", tui.Overlay {
-        background: th.raised,
-        border_color: th.accent.foreground,
-        border: tui.Border.Rounded,
-        padding: tui.Insets.xy(2u8, 1u8),
-        width: tui.Sizing.percent(84u8),
-        height: tui.Sizing.hug(),
-        anchor: tui.Anchor.Center,
-        backdrop: true,
-        gap: 0u8,
-    })
-    defer v.end(move ov)
-
-    v.text("Command Inspector", tui.TextOptions { foreground: th.accent.foreground, background: th.raised, bold: true })
-    v.divider(tui.DividerOptions { foreground: th.border })
-    v.text_untrusted("Command:   ${single_line_cmd(cmd)}", tui.TextOptions { foreground: th.title.foreground, background: th.raised, bold: true, width: .Fill })
-    v.text_untrusted("Directory: ${cwd}", tui.TextOptions { foreground: th.text.foreground, background: th.raised, width: .Fill })
-    v.text_untrusted("Host:      ${host}", tui.TextOptions { foreground: th.text.foreground, background: th.raised, width: .Fill })
-    v.text_untrusted("Session:   ${sess}", tui.TextOptions { foreground: th.quiet.foreground, background: th.raised, width: .Fill })
     let ts_fmt = format_timestamp_ns(ts_ns, s.tz_offset_secs)
-    let rel_fmt = format_relative_ns(s.now_ns, ts_ns)
-    v.text_untrusted("Time:      ${ts_fmt} (${rel_fmt})", tui.TextOptions { foreground: th.text.foreground, background: th.raised, width: .Fill })
-    v.text_untrusted("Duration:  ${format_duration_ns(dur_ns)}   Exit: ${exit_c}", tui.TextOptions { foreground: th.text.foreground, background: th.raised, width: .Fill })
-    v.text_untrusted("Author:    ${author_str}   Shell: ${shell_str}", tui.TextOptions { foreground: th.quiet.foreground, background: th.raised, width: .Fill })
-    if intent_str.len() > 0u64 {
-        v.text_untrusted("Intent:    ${single_line_cmd(intent_str)}", tui.TextOptions { foreground: th.quiet.foreground, background: th.raised, width: .Fill })
+    let dur_fmt = format_duration_ns(dur_ns)
+    let exit_fg = if exit_c == 0i64 { c_green } else { c_red }
+
+    // Sub-tabs line
+    let st_row = v.open_row(tui.Box { width: .Fill, height: tui.Sizing.fixed(1u16), background: bg, padding: tui.Insets.x(2u8) })
+    let st_rg = v.open_rich(tui.TextOptions { foreground: c_norm, background: bg, width: .Fill })
+    v.span("[r] Runs", tui.Style { foreground: c_white, background: bg, bold: true })
+    v.span(" │ [s] Session │ [t] Stats", tui.Style { foreground: c_gray, background: bg })
+    v.end_rich(move st_rg)
+    v.end(move st_row)
+
+    // cmd line
+    let cmd_row = v.open_row(tui.Box { width: .Fill, height: tui.Sizing.fixed(1u16), background: bg, padding: tui.Insets.x(1u8) })
+    v.text_untrusted("cmd: ${cmd}", tui.TextOptions { foreground: c_norm, background: bg, bold: true, width: .Fill })
+    v.end(move cmd_row)
+
+    // Runs rounded box (fills remaining space)
+    let runs_wrap = v.open_col(tui.Box {
+        width: .Fill,
+        height: .Fill,
+        background: bg,
+        padding: tui.Insets.x(1u8),
+    })
+    let runs_box = v.open_col(tui.Box {
+        width: .Fill,
+        height: .Fill,
+        background: bg,
+        border: tui.Border.Rounded,
+        border_color: c_norm,
+        padding: tui.Insets.x(1u8),
+    })
+    v.text("Runs", tui.TextOptions { foreground: c_white, background: bg, bold: true })
+    let hdr_line = "  ${pad_right_fixed("Time", 20u64)}${pad_right_fixed("Exit", 9u64)}${pad_right_fixed("Duration", 9u64)}${pad_right_fixed("User@Host", 23u64)}Directory"
+    v.text(hdr_line, tui.TextOptions { foreground: c_gray, background: bg, width: .Fill })
+    let run_line = "› ${pad_right_fixed(ts_fmt, 20u64)}${pad_right_fixed("${exit_c}", 9u64)}${pad_right_fixed(dur_fmt, 9u64)}${pad_right_fixed(host, 23u64)}${cwd}"
+    v.text_untrusted(run_line, tui.TextOptions { foreground: c_white, background: bg, bold: true, width: .Fill })
+    v.end(move runs_box)
+    v.end(move runs_wrap)
+
+    // Selected run rounded box
+    let sel_wrap = v.open_col(tui.Box {
+        width: .Fill,
+        height: tui.Sizing.fixed(5u16),
+        background: bg,
+        padding: tui.Insets.x(1u8),
+    })
+    let sel_box = v.open_col(tui.Box {
+        width: .Fill,
+        height: .Fill,
+        background: bg,
+        border: tui.Border.Rounded,
+        border_color: c_norm,
+        padding: tui.Insets.x(1u8),
+    })
+    let r1 = v.open_rich(tui.TextOptions { foreground: c_norm, background: bg, width: .Fill })
+    v.span("When  ", tui.Style { foreground: c_gray, background: bg })
+    v.span("${ts_fmt}   ", tui.Style { foreground: c_norm, background: bg })
+    v.span("Exit  ", tui.Style { foreground: c_gray, background: bg })
+    v.span("${exit_c}   ", tui.Style { foreground: exit_fg, background: bg, bold: true })
+    v.span("Took  ", tui.Style { foreground: c_gray, background: bg })
+    v.span(dur_fmt, tui.Style { foreground: c_norm, background: bg })
+    v.end_rich(move r1)
+
+    let r2 = v.open_rich(tui.TextOptions { foreground: c_norm, background: bg, width: .Fill })
+    v.span("Host  ", tui.Style { foreground: c_gray, background: bg })
+    v.span("${host}   ", tui.Style { foreground: c_norm, background: bg })
+    v.span("Shell  ", tui.Style { foreground: c_gray, background: bg })
+    v.span(shell_str, tui.Style { foreground: c_norm, background: bg })
+    if author_str.len() > 0u64 {
+        v.span("   Author  ", tui.Style { foreground: c_gray, background: bg })
+        v.span(author_str, tui.Style { foreground: c_norm, background: bg })
     }
-    v.divider(tui.DividerOptions { foreground: th.border })
-    v.text("Ctrl+O/Esc:close  Ctrl+Y:copy  Enter:run  Tab:edit", tui.TextOptions { foreground: th.faint.foreground, background: th.raised })
+    v.end_rich(move r2)
+
+    let r3 = v.open_rich(tui.TextOptions { foreground: c_norm, background: bg, width: .Fill })
+    v.span("Cwd   ", tui.Style { foreground: c_gray, background: bg })
+    v.span(cwd, tui.Style { foreground: c_norm, background: bg })
+    if intent_str.len() > 0u64 && cols >= 80u64 {
+        v.span("   Intent  ", tui.Style { foreground: c_gray, background: bg })
+        v.span(single_line_cmd(intent_str), tui.Style { foreground: c_norm, background: bg })
+    }
+    v.end_rich(move r3)
+    v.end(move sel_box)
+    v.end(move sel_wrap)
+
+    // Footer help line
+    let ftr = v.open_row(tui.Box { width: .Fill, height: tui.Sizing.fixed(1u16), background: bg, padding: tui.Insets.x(1u8) })
+    v.text("<enter>: run, <↑/↓>: select, <tab>: edit, <esc>: search, <r/s/t>: views, <ctrl-d>: delete", tui.TextOptions { foreground: c_gray, background: bg })
+    v.end(move ftr)
 }
 
-/// Renders one frame of the interactive history search TUI into `v`.
+/// Renders one frame of the interactive history search TUI matching Atuin 18.24.5 visually
+/// across `auto`, `full`, `compact`, `invert`, and `Inspect` (`Ctrl+O`) views.
 pub fn draw_batuin_tui(s: BatuinTuiState, mut v: tui.View<TuiMsg>) {
-    let th = v.theme.clone()
+    let bg = tui.Color.default()
+    let c_norm = tui.Color.default()
+    let c_gray = tui.Color.palette(8u8)
     let total_rows = v.rows.to_u64()
-    let full_style = s.style == "full" || (s.style == "auto" && total_rows >= 18u64)
-    let border_overhead: u64 = if full_style && total_rows >= 10u64 { 2u64 } else { 0u64 }
-    let help_h: u64 = if s.show_help { 1u64 } else { 0u64 }
-    let preview_h: u64 = if s.show_preview && s.max_preview_height > 0u64 && total_rows >= 8u64 + help_h + border_overhead { 2u64 } else { 0u64 }
-    let list_rows: u64 = compute_tui_list_rows(s, total_rows)
+    let total_cols = v.cols.to_u64()
+    let full_style = is_full_tui_style(s, total_rows)
+    let pv_rows = compute_tui_preview_rows(s, total_rows, total_cols)
+    let list_rows = compute_tui_list_rows(s, total_rows)
+    let inner_cols = if full_style && total_cols > 4u64 { total_cols - 4u64 } else if total_cols > 2u64 { total_cols - 2u64 } else { 40u64 }
+    let cmd_max_cols = if inner_cols > 21u64 { inner_cols - 21u64 } else { 20u64 }
 
     let root = v.open_col(tui.Box {
         width: .Fill,
         height: .Fill,
-        background: th.base,
-        border: if border_overhead > 0u64 { tui.Border.Rounded } else { tui.Border.None },
-        border_color: th.border,
+        background: bg,
     })
     defer v.end(move root)
 
-    // Inverted layout places the search prompt at the top
-    if s.invert {
-        draw_prompt_bar(s, mut v, th.clone())
+    // Inspector tab view (Ctrl+O)
+    if s.show_inspector && s.hits.len() > 0u64 && s.selected < s.hits.len() {
+        draw_atuin_header(s, mut v, total_cols)
+        if s.show_tabs { draw_atuin_tabs(s, mut v) }
+        draw_atuin_inspector_view(s, mut v, total_cols)
+        return
     }
 
-    // 1. Header bar
-    draw_header_bar(s, mut v, th.clone())
+    // Normal (`invert=false`) puts header + tabs at top; Inverted (`invert=true`) puts them at bottom!
+    if !s.invert {
+        draw_atuin_header(s, mut v, total_cols)
+        if s.show_tabs { draw_atuin_tabs(s, mut v) }
+    }
 
-    // 2. Divider
-    v.divider(tui.DividerOptions { foreground: th.border })
+    // Main framed container (`auto`/`full`) or borderless (`compact`)
+    let frame_outer = v.open_col(tui.Box {
+        width: .Fill,
+        height: .Fill,
+        background: bg,
+        padding: if full_style { tui.Insets.x(1u8) } else { tui.Insets.x(0u8) },
+    })
+    let frame_inner = v.open_col(tui.Box {
+        width: .Fill,
+        height: .Fill,
+        background: bg,
+        border: if full_style { tui.Border.Rounded } else { tui.Border.None },
+        border_color: c_norm,
+    })
 
-    // 3. Virtualized result list (O(list_rows) work per frame)
-    let list_box = v.open_col(tui.Box { width: .Fill, height: .Fill, clip: true })
+    // Inverted (`invert=true`): prompt at TOP of box, divider, then list growing downward (`>` at top, `1, 2, 3...` below)
+    if s.invert {
+        draw_atuin_prompt(s, mut v, !full_style)
+        if full_style {
+            v.divider(tui.DividerOptions { foreground: c_norm })
+        }
+    }
+
+    // Virtualized result list
+    let list_box = v.open_col(tui.Box { width: .Fill, height: .Fill, background: bg, clip: true })
     if s.hits.len() == 0u64 {
-        v.text("  No matching history entries", tui.TextOptions { foreground: th.quiet.foreground, italic: true })
+        v.text("   No matching history entries", tui.TextOptions { foreground: c_gray, background: bg, italic: true })
     } else {
         let top = s.scroll_top
         if s.selected < top { top = s.selected }
         if s.selected >= top + list_rows { top = s.selected + 1u64 - list_rows }
         let end_idx = std.num.min(top + list_rows, s.hits.len())
-        for idx in top..end_idx {
-            let hit = s.hits[idx]
-            let is_sel = idx == s.selected
-            let row_bg = if is_sel { th.selected } else { tui.Color.default() }
-            let row_g = v.open_row(tui.Box {
-                width: .Fill,
-                height: tui.Sizing.fixed(1u16),
-                gap: 1u8,
-                background: row_bg,
-            })
-            let vis_slot = idx - top
-            let marker = if is_sel { ">" }
-                else if vis_slot < 9u64 { "${vis_slot + 1u64}" }
-                else { " " }
-            let marker_fg = if is_sel { th.accent.foreground } else { th.faint.foreground }
-            v.text(marker, tui.TextOptions { foreground: marker_fg, background: row_bg, bold: is_sel })
-
-            let rel = pad_right_fixed(format_relative_ns(s.now_ns, s.table.timestamp(hit.row)), 8u64)
-            v.text(rel, tui.TextOptions { foreground: th.quiet.foreground, background: row_bg })
-
-            let dur = pad_right_fixed(format_duration_ns(s.table.duration(hit.row)), 6u64)
-            v.text(dur, tui.TextOptions { foreground: th.faint.foreground, background: row_bg })
-
-            let exit_c = s.table.exit_code(hit.row)
-            let exit_s = if exit_c == 0i64 { " ok " } else { " ${exit_c} " }
-            let exit_fg = if exit_c == 0i64 { th.ok.foreground } else { th.danger.foreground }
-            v.text(exit_s, tui.TextOptions { foreground: exit_fg, background: row_bg })
-
-            let cmd_one = single_line_cmd(s.table.cmd_str(hit.row))
-            let cmd_fg = if is_sel { th.title.foreground } else { th.text.foreground }
-            draw_highlighted_cmd(mut v, cmd_one, s.query, s.search_mode, cmd_fg, th.accent.foreground, row_bg, is_sel)
-            v.end(move row_g)
+        let shown = end_idx - top
+        if !s.invert {
+            // Normal Atuin layout: pad empty rows at top so newest (`>` selected) sits right above the prompt bar!
+            if list_rows > shown {
+                let empty_top = list_rows - shown
+                for _e in 0u64..empty_top {
+                    v.text(" ", tui.TextOptions { background: bg })
+                }
+            }
+            // Render from oldest visible down to newest visible (reverse order)
+            let k = shown
+            while k > 0u64 {
+                k -= 1u64
+                let idx = top + k
+                let hit = s.hits[idx]
+                let is_sel = idx == s.selected
+                let dist = if idx >= s.selected { idx - s.selected } else { s.selected - idx }
+                draw_atuin_history_row(s, mut v, hit, is_sel, dist, cmd_max_cols, !full_style)
+            }
+        } else {
+            // Inverted Atuin layout: newest (`>` selected) at top right below prompt bar, older below
+            for idx in top..end_idx {
+                let hit = s.hits[idx]
+                let is_sel = idx == s.selected
+                let dist = if idx >= s.selected { idx - s.selected } else { s.selected - idx }
+                draw_atuin_history_row(s, mut v, hit, is_sel, dist, cmd_max_cols, !full_style)
+            }
         }
     }
     v.end(move list_box)
 
-    // 4. Optional preview pane
-    if preview_h > 0u64 {
-        let pv = v.open_col(tui.Box {
-            width: .Fill,
-            height: tui.Sizing.fixed(2u16),
-            background: th.sunken,
-            padding: tui.Insets.x(1u8),
-        })
-        if s.hits.len() > 0u64 && s.selected < s.hits.len() {
-            let row_i = s.hits[s.selected].row
-            let ts_str = format_timestamp_ns(s.table.timestamp(row_i), s.tz_offset_secs)
-            let cwd_s = s.table.cwd_str(row_i)
-            let dur_s = format_duration_ns(s.table.duration(row_i))
-            let exit_c = s.table.exit_code(row_i)
-            v.text_untrusted("${ts_str} | ${dur_s} | exit:${exit_c} | ${cwd_s}", tui.TextOptions {
-                foreground: th.quiet.foreground,
-                background: th.sunken,
-                width: .Fill,
-            })
-            v.text_untrusted(single_line_cmd(s.table.cmd_str(row_i)), tui.TextOptions {
-                foreground: th.text.foreground,
-                background: th.sunken,
-                width: .Fill,
-            })
-        } else {
-            v.text(" ", tui.TextOptions { background: th.sunken })
-            v.text(" ", tui.TextOptions { background: th.sunken })
-        }
-        v.end(move pv)
-    }
-
-    // 5. Search input prompt (at bottom unless inverted)
+    // Normal (`invert=false`): divider + prompt bar at bottom of box
     if !s.invert {
-        draw_prompt_bar(s, mut v, th.clone())
+        if full_style {
+            v.divider(tui.DividerOptions { foreground: c_norm })
+        }
+        draw_atuin_prompt(s, mut v, !full_style)
     }
 
-    // 6. Footer key hints
-    if s.show_help {
-        let ftr = v.open_row(tui.Box {
-            width: .Fill,
-            height: tui.Sizing.fixed(1u16),
-            background: th.base,
-            padding: tui.Insets.x(1u8),
-        })
-        let enter_hint = if s.enter_accept { "Enter:run" } else { "Enter:edit" }
-        v.text("${enter_hint} Tab:edit Alt+1-9:quick Ctrl+O:info Ctrl+Y:copy Ctrl+R:filter Ctrl+S:mode Ctrl+D:del Esc:quit", tui.TextOptions {
-            foreground: th.faint.foreground,
-        })
-        v.end(move ftr)
+    // Auto-expanding command preview below prompt bar (when command overflows or compact mode)
+    if pv_rows > 0u64 && s.hits.len() > 0u64 && s.selected < s.hits.len() {
+        if full_style {
+            v.divider(tui.DividerOptions { foreground: c_norm })
+        }
+        let full_cmd = single_line_cmd(s.table.cmd_str(s.hits[s.selected].row))
+        let pv_w = if inner_cols > 2u64 { inner_cols } else { 40u64 }
+        let fb: [u8] = full_cmd
+        let flen = fb.len()
+        let off: u64 = 0u64
+        for _ln in 0u64..pv_rows {
+            if off >= flen { break }
+            let end_p = if off + pv_w < flen { off + pv_w } else { flen }
+            while end_p < flen && (fb[end_p] & 0xc0u8) == 0x80u8 { end_p -= 1u64 }
+            if end_p <= off { end_p = next_utf8_boundary(full_cmd, off) }
+            let pv_row = v.open_row(tui.Box {
+                width: .Fill,
+                height: tui.Sizing.fixed(1u16),
+                background: bg,
+                padding: if !full_style { tui.Insets.x(1u8) } else { tui.Insets.x(0u8) },
+            })
+            v.text_untrusted(full_cmd[off..end_p], tui.TextOptions { foreground: c_norm, background: bg, width: .Fill })
+            v.end(move pv_row)
+            off = end_p
+        }
     }
 
-    // 7. Inspector overlay (Ctrl+O)
-    draw_inspector_overlay(s, mut v, th)
+    v.end(move frame_inner)
+    v.end(move frame_outer)
+
+    // Inverted (`invert=true`) places tabs + header at the bottom below the box
+    if s.invert {
+        if s.show_tabs { draw_atuin_tabs(s, mut v) }
+        draw_atuin_header(s, mut v, total_cols)
+    }
 }
 
 priv fn tui_delete_selected(mut s: BatuinTuiState) -> tui.Action {
@@ -706,10 +1049,10 @@ pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action
         return tui.Action.Redraw
     }
 
-    // Alt+1..9 -> quick-run visible row 1..9
+    // Alt+1..9 -> quick-run hit at distance 1..9 from current selection (matches Atuin 18.24.5 `1..9` labels!)
     if alt && !ctrl && code >= 49u32 && code <= 57u32 {
-        let slot = (code - 49u32).to_u64()
-        let target = s.scroll_top + slot
+        let offset = (code - 48u32).to_u64()
+        let target = s.selected + offset
         if target < s.hits.len() {
             let cmd = s.table.cmd_str(s.hits[target].row)
             s.outcome = TuiOutcome.Execute { cmd }
@@ -788,47 +1131,37 @@ pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action
     }
 
     // Navigation: Up / Ctrl+P / Ctrl+K
+    // Normal (`invert=false`) lists newest at bottom and older above, so Up moves toward older (selected+1)
+    // and Down moves toward newer (selected-1), matching Atuin 18.24.5!
+    // Inverted (`invert=true`) lists newest at top and older below, so Down moves toward older (selected+1).
     if code == terminal.KEY_UP || (ctrl && (code == 112u32 || code == 107u32)) {
-        if s.selected > 0u64 {
-            s.selected -= 1u64
-            s.sync_scroll()
-            return tui.Action.Redraw
+        if !s.invert {
+            if s.hits.len() > 0u64 && s.selected + 1u64 < s.hits.len() {
+                s.selected += 1u64
+                s.sync_scroll()
+                return tui.Action.Redraw
+            }
+            return tui.Action.None
+        } else {
+            if s.selected > 0u64 {
+                s.selected -= 1u64
+                s.sync_scroll()
+                return tui.Action.Redraw
+            }
+            return tui.Action.None
         }
-        return tui.Action.None
     }
 
     // Navigation: Down / Ctrl+N / Ctrl+J
     if code == terminal.KEY_DOWN || (ctrl && (code == 110u32 || code == 106u32)) {
-        if s.hits.len() > 0u64 && s.selected + 1u64 < s.hits.len() {
-            s.selected += 1u64
-            s.sync_scroll()
-            return tui.Action.Redraw
-        }
-        return tui.Action.None
-    }
-
-    // Page Up / Page Down
-    if code == terminal.KEY_PAGE_UP {
-        let step = if s.visible_rows > 0u64 { s.visible_rows } else { 10u64 }
-        if s.selected >= step { s.selected -= step } else { s.selected = 0u64 }
-        s.sync_scroll()
-        return tui.Action.Redraw
-    }
-    if code == terminal.KEY_PAGE_DOWN {
-        if s.hits.len() > 0u64 {
-            let step = if s.visible_rows > 0u64 { s.visible_rows } else { 10u64 }
-            let next = s.selected + step
-            s.selected = if next < s.hits.len() { next } else { s.hits.len() - 1u64 }
-            s.sync_scroll()
-            return tui.Action.Redraw
-        }
-        return tui.Action.None
-    }
-
-    // Vim-Normal mode keybindings
-    if s.keymap_mode == KeymapMode.VimNormal && !ctrl && !alt {
-        // j -> down
-        if code == 106u32 {
+        if !s.invert {
+            if s.selected > 0u64 {
+                s.selected -= 1u64
+                s.sync_scroll()
+                return tui.Action.Redraw
+            }
+            return tui.Action.None
+        } else {
             if s.hits.len() > 0u64 && s.selected + 1u64 < s.hits.len() {
                 s.selected += 1u64
                 s.sync_scroll()
@@ -836,14 +1169,79 @@ pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action
             }
             return tui.Action.None
         }
-        // k -> up
-        if code == 107u32 {
-            if s.selected > 0u64 {
-                s.selected -= 1u64
+    }
+
+    // Page Up / Page Down
+    if code == terminal.KEY_PAGE_UP {
+        let step = if s.visible_rows > 0u64 { s.visible_rows } else { 10u64 }
+        if !s.invert {
+            if s.hits.len() > 0u64 {
+                let next = s.selected + step
+                s.selected = if next < s.hits.len() { next } else { s.hits.len() - 1u64 }
                 s.sync_scroll()
                 return tui.Action.Redraw
             }
             return tui.Action.None
+        } else {
+            if s.selected >= step { s.selected -= step } else { s.selected = 0u64 }
+            s.sync_scroll()
+            return tui.Action.Redraw
+        }
+    }
+    if code == terminal.KEY_PAGE_DOWN {
+        let step = if s.visible_rows > 0u64 { s.visible_rows } else { 10u64 }
+        if !s.invert {
+            if s.selected >= step { s.selected -= step } else { s.selected = 0u64 }
+            s.sync_scroll()
+            return tui.Action.Redraw
+        } else {
+            if s.hits.len() > 0u64 {
+                let next = s.selected + step
+                s.selected = if next < s.hits.len() { next } else { s.hits.len() - 1u64 }
+                s.sync_scroll()
+                return tui.Action.Redraw
+            }
+            return tui.Action.None
+        }
+    }
+
+    // Vim-Normal mode keybindings
+    if s.keymap_mode == KeymapMode.VimNormal && !ctrl && !alt {
+        // j -> visually down
+        if code == 106u32 {
+            if !s.invert {
+                if s.selected > 0u64 {
+                    s.selected -= 1u64
+                    s.sync_scroll()
+                    return tui.Action.Redraw
+                }
+                return tui.Action.None
+            } else {
+                if s.hits.len() > 0u64 && s.selected + 1u64 < s.hits.len() {
+                    s.selected += 1u64
+                    s.sync_scroll()
+                    return tui.Action.Redraw
+                }
+                return tui.Action.None
+            }
+        }
+        // k -> visually up
+        if code == 107u32 {
+            if !s.invert {
+                if s.hits.len() > 0u64 && s.selected + 1u64 < s.hits.len() {
+                    s.selected += 1u64
+                    s.sync_scroll()
+                    return tui.Action.Redraw
+                }
+                return tui.Action.None
+            } else {
+                if s.selected > 0u64 {
+                    s.selected -= 1u64
+                    s.sync_scroll()
+                    return tui.Action.Redraw
+                }
+                return tui.Action.None
+            }
         }
         // g / Home -> first hit
         if code == 103u32 || code == terminal.KEY_HOME {

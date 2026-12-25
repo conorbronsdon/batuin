@@ -161,7 +161,10 @@ test "cli_tui: TUI vim modes, Alt+1..9, Ctrl+O inspector, Ctrl+Y copy, invert & 
 
         let app = tui.TestApp.new<TuiMsg>(100u16, 22u16)
         let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert app.contains("Batuin v0.1.0")
         assert app.contains("VIM-I")
+        assert app.contains("Search")
+        assert app.contains("GLOBAL")
         assert app.contains("blood test --show-output")
         assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
 
@@ -170,15 +173,16 @@ test "cli_tui: TUI vim modes, Alt+1..9, Ctrl+O inspector, Ctrl+Y copy, invert & 
         assert a1 == tui.Action.Redraw
         assert st.keymap_mode == KeymapMode.VimNormal
 
-        // 'j' in VimNormal moves selection down to index 1 ("docker compose up")
+        // 'j' in VimNormal with invert=true moves selection down to index 1 ("docker compose up")
         let _ = handle_tui_event(mut st, terminal.Event.Key { code: 106u32, mods: 0u8, kind: terminal.KEY_PRESS })
         assert st.selected == 1u64
 
-        // Ctrl+O toggles inspector overlay
+        // Ctrl+O toggles Atuin-style full-pane Inspect view
         let _ = handle_tui_event(mut st, terminal.Event.Key { code: 111u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
         assert st.show_inspector
         let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
-        assert app.contains("Command Inspector")
+        assert app.contains("[r] Runs")
+        assert app.contains("cmd: docker compose up")
 
         // Esc closes inspector without quitting
         let a_close = handle_tui_event(mut st, terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS })
@@ -189,8 +193,8 @@ test "cli_tui: TUI vim modes, Alt+1..9, Ctrl+O inspector, Ctrl+Y copy, invert & 
         let _ = handle_tui_event(mut st, terminal.Event.Key { code: 121u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
         assert st.last_copied == "docker compose up"
 
-        // Alt+3 quick-runs 3rd visible hit ("git status")
-        let a_quick = handle_tui_event(mut st, terminal.Event.Key { code: 51u32, mods: terminal.MOD_ALT, kind: terminal.KEY_PRESS })
+        // Alt+1 while selected=1 quick-runs hit index 1+1 = 2 ("git status") matching Atuin's `1..9` labels
+        let a_quick = handle_tui_event(mut st, terminal.Event.Key { code: 49u32, mods: terminal.MOD_ALT, kind: terminal.KEY_PRESS })
         assert a_quick == tui.Action.Quit
         match st.outcome {
             TuiOutcome.Execute { cmd } => assert cmd == "git status",
@@ -584,37 +588,39 @@ test "cli_tui: TUI scroll_top tracking (normal & inverted), Alt+1..9 on scrolled
                 base_ts + 30_000_000_000i64, 0i64, true, "return-original",
             )
             st.configure(KeymapMode.VimNormal, inv, "compact", db_path)
-            // Resize terminal to 11 rows -> compact + preview(2) + chrome(4) => visible_rows = 5
-            let _ = handle_tui_event(mut st, terminal.Event.Resize { cols: 80u32, rows: 11u32, width: 0u32, height: 0u32, inband: false })
+            // Resize terminal to 9 rows -> compact: header(1) + tabs(1) + prompt(1) + preview(1) = 4 chrome => visible_rows = 5
+            let _ = handle_tui_event(mut st, terminal.Event.Resize { cols: 80u32, rows: 9u32, width: 0u32, height: 0u32, inband: false })
             assert st.visible_rows == 5u64
             assert st.scroll_top == 0u64
 
-            // Move down 7 times -> selected = 7, scroll_top MUST advance to 3 so selected in [3, 8)
+            // Move toward older 7 times (KEY_UP in normal bottom-up layout, KEY_DOWN in inverted top-down layout)
+            let older_key = if inv { terminal.KEY_DOWN } else { terminal.KEY_UP }
+            let older_page = if inv { terminal.KEY_PAGE_DOWN } else { terminal.KEY_PAGE_UP }
             for _k in 0u64..7u64 {
-                let _ = handle_tui_event(mut st, terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0u8, kind: terminal.KEY_PRESS })
+                let _ = handle_tui_event(mut st, terminal.Event.Key { code: older_key, mods: 0u8, kind: terminal.KEY_PRESS })
             }
             assert st.selected == 7u64
             assert st.scroll_top == 3u64
             assert st.selected >= st.scroll_top && st.selected < st.scroll_top + st.visible_rows
 
-            // PageDown -> selected = 12, scroll_top = 8
-            let _ = handle_tui_event(mut st, terminal.Event.Key { code: terminal.KEY_PAGE_DOWN, mods: 0u8, kind: terminal.KEY_PRESS })
+            // Page toward older -> selected = 12, scroll_top = 8
+            let _ = handle_tui_event(mut st, terminal.Event.Key { code: older_page, mods: 0u8, kind: terminal.KEY_PRESS })
             assert st.selected == 12u64
             assert st.scroll_top == 8u64
 
-            // Vim 'G' (End) -> selected = 19, scroll_top = 15
-            let _ = handle_tui_event(mut st, terminal.Event.Key { code: 71u32, mods: 0u8, kind: terminal.KEY_PRESS })
-            assert st.selected == 19u64
-            assert st.scroll_top == 15u64
-
-            // Alt+2 while scrolled to scroll_top=15 selects hit index 15+1 = 16 -> "echo cmd_3"
-            let expected_cmd = st.table.cmd_str(st.hits[16u64].row)
+            // Alt+2 while selected=12 selects hit index 12+2 = 14 (matching Atuin's relative `1..9` labels!)
+            let expected_cmd = st.table.cmd_str(st.hits[14u64].row)
             let act_alt = handle_tui_event(mut st, terminal.Event.Key { code: 50u32, mods: terminal.MOD_ALT, kind: terminal.KEY_PRESS })
             assert act_alt == tui.Action.Quit
             match st.outcome {
                 TuiOutcome.Execute { cmd } => assert cmd == expected_cmd,
                 _ => assert false,
             }
+
+            // Vim 'G' (End) -> selected = 19, scroll_top = 15
+            let _ = handle_tui_event(mut st, terminal.Event.Key { code: 71u32, mods: 0u8, kind: terminal.KEY_PRESS })
+            assert st.selected == 19u64
+            assert st.scroll_top == 15u64
 
             // Vim 'g' (Home) -> resets selected=0, scroll_top=0
             let _ = handle_tui_event(mut st, terminal.Event.Key { code: 103u32, mods: 0u8, kind: terminal.KEY_PRESS })

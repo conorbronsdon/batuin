@@ -154,7 +154,7 @@ pub fn load_config_from_dirs(home: str, config_dir: str, data_dir: str) -> Confi
         search_mode: "fuzzy",
         filter_mode: "global",
         inline_height: 40u64,
-        style: "compact",
+        style: "auto",
         invert: false,
         show_preview: true,
         history_format: "{time}\t{command}\t{duration}",

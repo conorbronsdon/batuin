@@ -307,8 +307,10 @@ test "tui: render, type query, filter cycle, mode cycle, enter/tab/delete, zero 
 
         let app = tui.TestApp.new<TuiMsg>(100u16, 20u16)
         let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
-        assert app.contains("batuin")
+        assert app.contains("Batuin v0.1.0")
         assert app.contains("GLOBAL")
+        assert app.contains("Search")
+        assert app.contains("Inspect")
         assert app.contains("kubectl get pods -A")
 
         let lints = tui.lint_layout(app.rt.view.decl, app.rt.laid)
