@@ -1,28 +1,51 @@
-/// Shell history importers (`batuin import zsh|bash|fish|auto`).
+/// Shell history importers (`batuin import <source>`) covering all 12 Atuin 18.24.5 sources:
+/// `auto`, `zsh`, `zsh-hist-db`, `bash`, `fish`, `nu`, `nu-hist-db`, `xonsh`, `xonsh-sqlite`,
+/// `powershell`, `replxx`, `resh`.
+/// Pure MIT clean-room implementation.
 namespace batuin
 
 priv fn import_default_histfile(shell: str) -> str needs { std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let xdg_data = std.sys.Env.var("XDG_DATA_HOME") ?? "${home}/.local/share"
+    let xdg_cfg = std.sys.Env.var("XDG_CONFIG_HOME") ?? "${home}/.config"
+
     if shell == "zsh" {
-        if std.sys.Env.var("HISTFILE") is .Some(hf) {
-            if hf.len() > 0u64 { return hf }
-        }
+        if std.sys.Env.var("HISTFILE") is .Some(hf) { if hf.len() > 0u64 { return hf } }
         return "${home}/.zsh_history"
     }
+    if shell == "zsh-hist-db" {
+        if std.sys.Env.var("HISTDB_FILE") is .Some(hf) { if hf.len() > 0u64 { return hf } }
+        return "${home}/.histdb/zsh-history.db"
+    }
     if shell == "bash" {
-        if std.sys.Env.var("HISTFILE") is .Some(hf) {
-            if hf.len() > 0u64 { return hf }
-        }
+        if std.sys.Env.var("HISTFILE") is .Some(hf) { if hf.len() > 0u64 { return hf } }
         return "${home}/.bash_history"
     }
     if shell == "fish" {
-        if std.sys.Env.var("HISTFILE") is .Some(hf) {
-            if hf.len() > 0u64 { return hf }
-        }
-        if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
-            if xdg.len() > 0u64 { return "${xdg}/fish/fish_history" }
-        }
-        return "${home}/.local/share/fish/fish_history"
+        if std.sys.Env.var("HISTFILE") is .Some(hf) { if hf.len() > 0u64 { return hf } }
+        return "${xdg_data}/fish/fish_history"
+    }
+    if shell == "nu" {
+        return "${xdg_cfg}/nushell/history.txt"
+    }
+    if shell == "nu-hist-db" {
+        return "${xdg_cfg}/nushell/history.sqlite3"
+    }
+    if shell == "xonsh" {
+        return "${xdg_data}/xonsh"
+    }
+    if shell == "xonsh-sqlite" {
+        return "${xdg_data}/xonsh/xonsh-history.sqlite"
+    }
+    if shell == "powershell" {
+        return "${xdg_data}/powershell/PSReadLine/ConsoleHost_history.txt"
+    }
+    if shell == "replxx" {
+        if std.sys.Env.var("HISTFILE") is .Some(hf) { if hf.len() > 0u64 { return hf } }
+        return "${xdg_data}/replxx/history"
+    }
+    if shell == "resh" {
+        return "${home}/.resh_history.json"
     }
     "${home}/.bash_history"
 }
@@ -70,6 +93,36 @@ priv fn make_imported_entry(
     }
 }
 
+priv fn make_imported_entry_full(
+    cmd: str,
+    ts_ns: i64,
+    dur_ns: i64,
+    exit_code: i64,
+    cwd: str,
+    session: str,
+    hostname: str,
+    shell_name: str,
+    user: str,
+) -> HistoryEntry needs { SysNative, SodiumNative } {
+    HistoryEntry {
+        id: uuid_v7_compact(),
+        timestamp: ts_ns,
+        duration: dur_ns,
+        exit: exit_code,
+        command: cmd.clone(),
+        cwd: if cwd.len() > 0u64 { cwd.clone() } else { "unknown" },
+        session: session.clone(),
+        hostname: hostname.clone(),
+        deleted_at: .None,
+        author: .Some(user.clone()),
+        intent: .None,
+        shell: .Some(shell_name.clone()),
+        author_kind: .None,
+    }
+}
+
+// ---------- 1. Zsh ----------
+
 pub fn parse_zsh_history(
     raw_bytes: [u8],
     hostname: str,
@@ -105,7 +158,6 @@ pub fn parse_zsh_history(
         let dur_ns: i64 = -1i64
         let cmd = full.clone()
 
-        // Extended zsh format: `: <unix_secs>:<duration_secs>;<command>`
         if full.starts_with(": ") {
             let semi_opt: Option<u64> = try { .Some(full.find(";")?) } catch { std.NotFound { .. } => .None }
             if semi_opt is .Some(semi) {
@@ -132,6 +184,48 @@ pub fn parse_zsh_history(
     }
     out
 }
+
+// ---------- 2. Zsh histdb (SQLite) ----------
+
+pub fn parse_zsh_histdb_sqlite(
+    path: str,
+    hostname: str,
+    user: str,
+) -> Vec<HistoryEntry> needs { SqliteNative, SysNative, SodiumNative } fails { SqliteError } {
+    let sdb = SqliteDb.open(path, true, false)?
+    defer sdb.close()
+    let stmt = sdb.prepare(
+        "SELECT h.start_time, h.duration, h.exit_status, c.argv, p.dir, p.host
+         FROM history h
+         JOIN commands c ON h.command_id = c.id
+         JOIN places p ON h.place_id = p.id
+         ORDER BY h.start_time ASC"
+    )?
+    defer stmt.finalize()
+    let session = uuid_v7_compact()
+    let out: Vec<HistoryEntry> = []
+    let seq: i64 = 0i64
+    while stmt.step()? {
+        let start_s = stmt.col_i64(0i32)
+        let dur_s = if stmt.col_is_null(1i32) { -1i64 } else { stmt.col_i64(1i32) }
+        let exit_c = if stmt.col_is_null(2i32) { 0i64 } else { stmt.col_i64(2i32) }
+        let cmd = stmt.col_text(3i32).trim()
+        if cmd.len() == 0u64 { continue }
+        let cwd = stmt.col_text(4i32)
+        let host_raw = stmt.col_text(5i32)
+        let eff_host = if host_raw.len() > 0u64 {
+            if host_raw.contains(":") { host_raw } else { "${host_raw}:${user}" }
+        } else {
+            hostname.clone()
+        }
+        let dur_ns = if dur_s >= 0i64 { dur_s * 1_000_000_000i64 } else { -1i64 }
+        out.push(make_imported_entry_full(cmd, start_s * 1_000_000_000i64 + seq, dur_ns, exit_c, cwd, session, eff_host, "zsh", user))
+        seq += 1i64
+    }
+    out
+}
+
+// ---------- 3. Bash ----------
 
 pub fn parse_bash_history(
     text: str,
@@ -168,6 +262,8 @@ pub fn parse_bash_history(
     }
     out
 }
+
+// ---------- 4. Fish ----------
 
 pub fn parse_fish_history(
     text: str,
@@ -209,11 +305,311 @@ pub fn parse_fish_history(
     out
 }
 
+// ---------- 5. Nushell plaintext (`history.txt`) ----------
+
+pub fn parse_nu_history(
+    text: str,
+    hostname: str,
+    user: str,
+    now_ns: i64,
+) -> Vec<HistoryEntry> needs { SysNative, SodiumNative } {
+    let lines = text.lines()
+    let session = uuid_v7_compact()
+    let out: Vec<HistoryEntry> = []
+    let n = lines.len()
+    let seq: i64 = 0i64
+    for line in lines {
+        let unescaped = line.replace("<\\n>", "\n").trim()
+        if unescaped.len() == 0u64 { continue }
+        let ts_ns = now_ns - (n.to_i64() - seq) * 1_000_000i64
+        out.push(make_imported_entry(unescaped, ts_ns, -1i64, session, hostname, "nu", user))
+        seq += 1i64
+    }
+    out
+}
+
+// ---------- 6. Nushell SQLite (`history.sqlite3`) ----------
+
+pub fn parse_nu_histdb_sqlite(
+    path: str,
+    hostname: str,
+    user: str,
+    now_ns: i64,
+) -> Vec<HistoryEntry> needs { SqliteNative, SysNative, SodiumNative } fails { SqliteError } {
+    let sdb = SqliteDb.open(path, true, false)?
+    defer sdb.close()
+    let stmt = sdb.prepare(
+        "SELECT command_line, start_timestamp, cwd, duration_ms, exit_status, hostname, session_id
+         FROM history ORDER BY id ASC"
+    )?
+    defer stmt.finalize()
+    let fallback_session = uuid_v7_compact()
+    let out: Vec<HistoryEntry> = []
+    let seq: i64 = 0i64
+    while stmt.step()? {
+        let cmd = stmt.col_text(0i32).trim()
+        if cmd.len() == 0u64 { continue }
+        let ts_ns = if stmt.col_is_null(1i32) {
+            now_ns - 1_000_000i64 + seq
+        } else {
+            let v = stmt.col_i64(1i32)
+            // Nushell stores milliseconds since epoch
+            if v < 10_000_000_000i64 { v * 1_000_000_000i64 + seq }
+            else if v < 10_000_000_000_000i64 { v * 1_000_000i64 + seq }
+            else { v + seq }
+        }
+        let cwd = if stmt.col_is_null(2i32) { "unknown" } else { stmt.col_text(2i32) }
+        let dur_ns = if stmt.col_is_null(3i32) { -1i64 } else { stmt.col_i64(3i32) * 1_000_000i64 }
+        let exit_c = if stmt.col_is_null(4i32) { 0i64 } else { stmt.col_i64(4i32) }
+        let h_raw = if stmt.col_is_null(5i32) { "" } else { stmt.col_text(5i32) }
+        let eff_host = if h_raw.len() > 0u64 {
+            if h_raw.contains(":") { h_raw } else { "${h_raw}:${user}" }
+        } else { hostname.clone() }
+        let sess_raw = if stmt.col_is_null(6i32) { "" } else { stmt.col_text(6i32) }
+        let eff_sess = if sess_raw.len() > 0u64 { sess_raw } else { fallback_session.clone() }
+        out.push(make_imported_entry_full(cmd, ts_ns, dur_ns, exit_c, cwd, eff_sess, eff_host, "nu", user))
+        seq += 1i64
+    }
+    out
+}
+
+// ---------- 7. Xonsh JSON (`xonsh-*.json`) ----------
+
+priv fn json_num_to_i64_ns(v: view std.json.Value) -> Option<i64> {
+    if v.as_i64() is .Some(iv) {
+        return .Some(iv * 1_000_000_000i64)
+    }
+    if v.as_f64() is .Some(fv) {
+        return .Some((fv * 1_000_000_000.0).to_i64())
+    }
+    .None
+}
+
+priv fn parse_xonsh_cmds_list(
+    cmds_view: view std.json.Value,
+    hostname: str,
+    user: str,
+    now_ns: i64,
+) -> Vec<HistoryEntry> needs { SysNative, SodiumNative } {
+    let session = uuid_v7_compact()
+    let out: Vec<HistoryEntry> = []
+    let std.json.Value.List { items } = cmds_view else { return out }
+
+    let seq: i64 = 0i64
+    for idx in 0u64..items.len() {
+        let item = items.get(idx)
+        let cmd = match item.get_view("inp") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+        if cmd.len() == 0u64 { continue }
+        let exit_c: i64 = match item.get_view("rtn") {
+            .Some(v) => v.as_i64() ?? 0i64,
+            .None => 0i64,
+        }
+        let ts_ns = now_ns - 1_000_000i64 + seq
+        let dur_ns: i64 = -1i64
+        if item.get_view("ts") is .Some(ts_val) {
+            if ts_val is std.json.Value.List { items: ts_list } {
+                if ts_list.len() >= 1u64 {
+                    if json_num_to_i64_ns(ts_list.get(0u64)) is .Some(t0) {
+                        ts_ns = t0 + seq
+                        if ts_list.len() >= 2u64 {
+                            if json_num_to_i64_ns(ts_list.get(1u64)) is .Some(t1) {
+                                dur_ns = if t1 >= t0 { t1 - t0 } else { 0i64 }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out.push(make_imported_entry_full(cmd, ts_ns, dur_ns, exit_c, "unknown", session, hostname, "xonsh", user))
+        seq += 1i64
+    }
+    out
+}
+
+pub fn parse_xonsh_json(
+    text: str,
+    hostname: str,
+    user: str,
+    now_ns: i64,
+) -> Vec<HistoryEntry> needs { SysNative, SodiumNative } {
+    let root_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(text)?) } catch { _ => .None }
+    let .Some(root) = root_opt else { return [] }
+
+    // Support both `{ "data": { "cmds": [...] } }` and top-level `{ "cmds": [...] }`
+    if root.get_view("data") is .Some(dv) {
+        if dv.get_view("cmds") is .Some(cv) {
+            return parse_xonsh_cmds_list(cv, hostname, user, now_ns)
+        }
+    }
+    if root.get_view("cmds") is .Some(cv) {
+        return parse_xonsh_cmds_list(cv, hostname, user, now_ns)
+    }
+    []
+}
+
+// ---------- 8. Xonsh SQLite (`xonsh-history.sqlite`) ----------
+
+pub fn parse_xonsh_sqlite(
+    path: str,
+    hostname: str,
+    user: str,
+) -> Vec<HistoryEntry> needs { SqliteNative, SysNative, SodiumNative } fails { SqliteError } {
+    let sdb = SqliteDb.open(path, true, false)?
+    defer sdb.close()
+    // Cast floating timestamps to nanoseconds in SQLite so we read clean i64 via col_i64
+    let stmt = sdb.prepare(
+        "SELECT inp, CAST(tsb * 1000000000 AS INTEGER), CAST((tse - tsb) * 1000000000 AS INTEGER), rtn, cwd
+         FROM xonsh_history ORDER BY tsb ASC"
+    )?
+    defer stmt.finalize()
+    let session = uuid_v7_compact()
+    let out: Vec<HistoryEntry> = []
+    let seq: i64 = 0i64
+    while stmt.step()? {
+        let cmd = stmt.col_text(0i32).trim()
+        if cmd.len() == 0u64 { continue }
+        let ts_ns = stmt.col_i64(1i32) + seq
+        let dur_ns = if stmt.col_is_null(2i32) { -1i64 } else {
+            let d = stmt.col_i64(2i32)
+            if d < 0i64 { 0i64 } else { d }
+        }
+        let exit_c = if stmt.col_is_null(3i32) { 0i64 } else { stmt.col_i64(3i32) }
+        let cwd = if stmt.col_is_null(4i32) { "unknown" } else { stmt.col_text(4i32) }
+        out.push(make_imported_entry_full(cmd, ts_ns, dur_ns, exit_c, cwd, session, hostname, "xonsh", user))
+        seq += 1i64
+    }
+    out
+}
+
+// ---------- 9. PowerShell (`ConsoleHost_history.txt`) ----------
+
+pub fn parse_powershell_history(
+    text: str,
+    hostname: str,
+    user: str,
+    now_ns: i64,
+) -> Vec<HistoryEntry> needs { SysNative, SodiumNative } {
+    let lines = text.lines()
+    let session = uuid_v7_compact()
+    let out: Vec<HistoryEntry> = []
+    let n = lines.len()
+    let i: u64 = 0u64
+    let seq: i64 = 0i64
+    while i < n {
+        let line = lines[i]
+        i += 1u64
+        if line.trim().len() == 0u64 { continue }
+        let acc = std.bytes.Bytes.with_capacity(line.len() + 32u64)
+        acc.push_str(line)
+        // PSReadLine multiline commands end continued lines with backtick (`)
+        while acc.len() > 0u64 && acc.view_of()[acc.len() - 1u64] == '`' && i < n {
+            let next_line = lines[i]
+            i += 1u64
+            acc.push_byte('\n')
+            acc.push_str(next_line)
+        }
+        let cmd = try { acc.to_str()? } catch { std.Malformed { .. } => continue }
+        let trimmed = cmd.trim()
+        if trimmed.len() == 0u64 { continue }
+        let ts_ns = now_ns - (n.to_i64() - seq) * 1_000_000i64
+        out.push(make_imported_entry(trimmed, ts_ns, -1i64, session, hostname, "powershell", user))
+        seq += 1i64
+    }
+    out
+}
+
+// ---------- 10. Replxx ----------
+
+pub fn parse_replxx_history(
+    text: str,
+    hostname: str,
+    user: str,
+    now_ns: i64,
+) -> Vec<HistoryEntry> needs { SysNative, SodiumNative } {
+    let lines = text.lines()
+    let session = uuid_v7_compact()
+    let out: Vec<HistoryEntry> = []
+    let n = lines.len()
+    let pending_ts: Option<i64> = .None
+    let seq: i64 = 0i64
+
+    for line in lines {
+        if line.starts_with("### ") {
+            let ts_str = line[4..line.len()].trim()
+            // Replxx timestamps look like `2024-05-01 12:34:56.789` -> parse first 19 chars
+            let head19 = if ts_str.len() >= 19u64 { ts_str[0..19].clone() } else { ts_str.clone() }
+            pending_ts = parse_time_filter_ns(head19, now_ns, 0i64)
+            continue
+        }
+        let trimmed = line.trim()
+        if trimmed.len() == 0u64 { continue }
+        let ts_ns = match pending_ts {
+            .Some(v) => v + seq,
+            .None => now_ns - (n.to_i64() - seq) * 1_000_000i64,
+        }
+        pending_ts = .None
+        out.push(make_imported_entry(trimmed, ts_ns, -1i64, session, hostname, "replxx", user))
+        seq += 1i64
+    }
+    out
+}
+
+// ---------- 11. Resh (JSONL `~/.resh_history.json`) ----------
+
+pub fn parse_resh_history(
+    text: str,
+    hostname: str,
+    user: str,
+    now_ns: i64,
+) -> Vec<HistoryEntry> needs { SysNative, SodiumNative } {
+    let lines = text.lines()
+    let fallback_session = uuid_v7_compact()
+    let out: Vec<HistoryEntry> = []
+    let seq: i64 = 0i64
+
+    for line in lines {
+        let t = line.trim()
+        if t.len() == 0u64 { continue }
+        let obj_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(t)?) } catch { _ => .None }
+        let .Some(obj) = obj_opt else { continue }
+        let cmd = match obj.get_view("cmdLine") { .Some(v) => (v.as_str() ?? "").trim(), .None => "" }
+        if cmd.len() == 0u64 { continue }
+        let ts_ns = match obj.get_view("time") {
+            .Some(v) => json_num_to_i64_ns(v) ?? (now_ns - 1_000_000i64),
+            .None => now_ns - 1_000_000i64,
+        }
+        let dur_ns = match obj.get_view("duration") {
+            .Some(v) => json_num_to_i64_ns(v) ?? -1i64,
+            .None => -1i64,
+        }
+        let exit_c: i64 = match obj.get_view("exitCode") {
+            .Some(v) => v.as_i64() ?? 0i64,
+            .None => 0i64,
+        }
+        let cwd = match obj.get_view("pwd") { .Some(v) => v.as_str() ?? "unknown", .None => "unknown" }
+        let h_raw = match obj.get_view("host") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let eff_host = if h_raw.len() > 0u64 {
+            if h_raw.contains(":") { h_raw.clone() } else { "${h_raw}:${user}" }
+        } else { hostname.clone() }
+        let sess_raw = match obj.get_view("sessionId") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let eff_sess = if sess_raw.len() > 0u64 { sess_raw.clone() } else { fallback_session.clone() }
+
+        out.push(make_imported_entry_full(cmd, ts_ns + seq, dur_ns, exit_c, cwd, eff_sess, eff_host, "resh", user))
+        seq += 1i64
+    }
+    out
+}
+
+// ---------- Dispatcher (`batuin import <source>`) ----------
+
 pub fn run_import(cfg: Config, shell_arg: str, file_override: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, SqliteNative, SysNative, SodiumNative } {
     let shell = if shell_arg == "auto" {
         let env_sh = std.sys.Env.var("SHELL") ?? "bash"
         if env_sh.ends_with("zsh") { "zsh" }
         else if env_sh.ends_with("fish") { "fish" }
+        else if env_sh.ends_with("nu") { "nu" }
+        else if env_sh.ends_with("xonsh") { "xonsh" }
+        else if env_sh.ends_with("pwsh") || env_sh.ends_with("powershell") { "powershell" }
         else { "bash" }
     } else {
         shell_arg
@@ -224,27 +620,80 @@ pub fn run_import(cfg: Config, shell_arg: str, file_override: Option<str>) -> u8
         .None => import_default_histfile(shell),
     }
 
-    let raw_bytes: Vec<u8> = try {
-        std.sys.Fs.read(path)?
-    } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("batuin import: cannot read '${path}'")
-            return 1u8
-        },
-    }
-
     let hostname = sys_host_user()
     let user = sys_username()
     let now_ns = sys_wall_time_ns()
 
-    let entries: Vec<HistoryEntry> = if shell == "zsh" {
-        parse_zsh_history(raw_bytes.view_of(), hostname, user, now_ns)
-    } else if shell == "fish" {
-        let txt = try { std.text.from_utf8_slice(raw_bytes.view_of())? } catch { std.Malformed { .. } => "" }
-        parse_fish_history(txt, hostname, user, now_ns)
+    let entries: Vec<HistoryEntry> = []
+
+    if shell == "zsh-hist-db" {
+        entries = try { parse_zsh_histdb_sqlite(path, hostname, user)? } catch {
+            SqliteError { message, .. } => {
+                std.sys.Stdio.eprintln("batuin import zsh-hist-db: ${message}")
+                return 1u8
+            },
+        }
+    } else if shell == "nu-hist-db" {
+        entries = try { parse_nu_histdb_sqlite(path, hostname, user, now_ns)? } catch {
+            SqliteError { message, .. } => {
+                std.sys.Stdio.eprintln("batuin import nu-hist-db: ${message}")
+                return 1u8
+            },
+        }
+    } else if shell == "xonsh-sqlite" {
+        entries = try { parse_xonsh_sqlite(path, hostname, user)? } catch {
+            SqliteError { message, .. } => {
+                std.sys.Stdio.eprintln("batuin import xonsh-sqlite: ${message}")
+                return 1u8
+            },
+        }
+    } else if shell == "xonsh" {
+        // Support either a single JSON file or a directory containing `xonsh-*.json`
+        let dir_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(path)?) } catch { _ => .None }
+        if dir_opt is .Some(dir_entries) {
+            for ent in dir_entries {
+                let fname = ent.name
+                if fname.starts_with("xonsh-") && fname.ends_with(".json") {
+                    let fpath = "${path}/${fname}"
+                    let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text(fpath)?) } catch { _ => .None }
+                    if txt_opt is .Some(txt) {
+                        let part = parse_xonsh_json(txt, hostname, user, now_ns)
+                        for e in part { entries.push(e.clone()) }
+                    }
+                }
+            }
+        } else {
+            let txt = try { std.sys.Fs.read_text(path)? } catch {
+                _ => {
+                    std.sys.Stdio.eprintln("batuin import xonsh: cannot read '${path}'")
+                    return 1u8
+                },
+            }
+            entries = parse_xonsh_json(txt, hostname, user, now_ns)
+        }
+    } else if shell == "zsh" || shell == "bash" || shell == "fish" || shell == "nu" || shell == "powershell" || shell == "replxx" || shell == "resh" {
+        let raw_bytes: Vec<u8> = try {
+            std.sys.Fs.read(path)?
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("batuin import: cannot read '${path}'")
+                return 1u8
+            },
+        }
+        if shell == "zsh" {
+            entries = parse_zsh_history(raw_bytes.view_of(), hostname, user, now_ns)
+        } else {
+            let txt = try { std.text.from_utf8_slice(raw_bytes.view_of())? } catch { std.Malformed { .. } => "" }
+            if shell == "fish" { entries = parse_fish_history(txt, hostname, user, now_ns) }
+            else if shell == "bash" { entries = parse_bash_history(txt, hostname, user, now_ns) }
+            else if shell == "nu" { entries = parse_nu_history(txt, hostname, user, now_ns) }
+            else if shell == "powershell" { entries = parse_powershell_history(txt, hostname, user, now_ns) }
+            else if shell == "replxx" { entries = parse_replxx_history(txt, hostname, user, now_ns) }
+            else if shell == "resh" { entries = parse_resh_history(txt, hostname, user, now_ns) }
+        }
     } else {
-        let txt = try { std.text.from_utf8_slice(raw_bytes.view_of())? } catch { std.Malformed { .. } => "" }
-        parse_bash_history(txt, hostname, user, now_ns)
+        std.sys.Stdio.eprintln("batuin import: unsupported source '${shell}' (supported: auto, zsh, zsh-hist-db, bash, fish, nu, nu-hist-db, xonsh, xonsh-sqlite, powershell, replxx, resh)")
+        return 2u8
     }
 
     let db = try { open_history_db(cfg.db_path, false)? } catch {
@@ -263,4 +712,24 @@ pub fn run_import(cfg: Config, shell_arg: str, file_override: Option<str>) -> u8
     }
     let _ = try { std.sys.Stdio.write_out("Imported ${inserted} commands from ${shell} (${entries.len()} parsed)\n")? } catch { std.sys.IoError { .. } => () }
     0u8
+}
+
+/// CLI entry point for `batuin import <source> [--file PATH]`.
+pub fn cmd_import_entry(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 3u64 {
+        std.sys.Stdio.eprintln("usage: batuin import <auto|zsh|zsh-hist-db|bash|fish|nu|nu-hist-db|xonsh|xonsh-sqlite|powershell|replxx|resh> [--file PATH]")
+        return 2u8
+    }
+    let shell = args[2]
+    let file_opt: Option<str> = .None
+    let i: u64 = 3u64
+    while i < args.len() {
+        if (args[i] == "--file" || args[i] == "-f") && i + 1u64 < args.len() {
+            file_opt = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+    run_import(cfg, shell, file_opt)
 }
