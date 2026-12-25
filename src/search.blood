@@ -1,0 +1,463 @@
+/// High-performance history search engine over flat `HistoryTable` + `pkg/fuzzy`.
+/// Pure MIT clean-room implementation: zero copyleft code.
+namespace batuin
+
+@derive(std.Eq, std.Show, Copy)
+pub enum SearchMode {
+    Fuzzy,
+    Prefix,
+    Fulltext,
+    Skim,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum FilterMode {
+    Global,
+    Host,
+    Session,
+    Directory,
+    Workspace,
+}
+
+@derive(Copy)
+pub struct SearchHit {
+    pub row: u64,
+    pub score: i64,
+}
+
+pub fn parse_search_mode(s: str) -> SearchMode {
+    if s == "prefix" { SearchMode.Prefix }
+    else if s == "fulltext" { SearchMode.Fulltext }
+    else if s == "skim" { SearchMode.Skim }
+    else { SearchMode.Fuzzy }
+}
+
+pub fn search_mode_name(m: SearchMode) -> str {
+    match m {
+        SearchMode.Fuzzy => "fuzzy",
+        SearchMode.Prefix => "prefix",
+        SearchMode.Fulltext => "fulltext",
+        SearchMode.Skim => "skim",
+    }
+}
+
+pub fn next_search_mode(m: SearchMode) -> SearchMode {
+    match m {
+        SearchMode.Fuzzy => SearchMode.Prefix,
+        SearchMode.Prefix => SearchMode.Fulltext,
+        SearchMode.Fulltext => SearchMode.Skim,
+        SearchMode.Skim => SearchMode.Fuzzy,
+    }
+}
+
+pub fn parse_filter_mode(s: str) -> FilterMode {
+    if s == "host" { FilterMode.Host }
+    else if s == "session" || s == "session-preload" { FilterMode.Session }
+    else if s == "directory" { FilterMode.Directory }
+    else if s == "workspace" { FilterMode.Workspace }
+    else { FilterMode.Global }
+}
+
+pub fn filter_mode_name(m: FilterMode) -> str {
+    match m {
+        FilterMode.Global => "GLOBAL",
+        FilterMode.Host => "HOST",
+        FilterMode.Session => "SESSION",
+        FilterMode.Directory => "DIRECTORY",
+        FilterMode.Workspace => "WORKSPACE",
+    }
+}
+
+pub fn next_filter_mode(m: FilterMode, has_workspace: bool) -> FilterMode {
+    match m {
+        FilterMode.Global => FilterMode.Host,
+        FilterMode.Host => FilterMode.Session,
+        FilterMode.Session => FilterMode.Directory,
+        FilterMode.Directory => if has_workspace { FilterMode.Workspace } else { FilterMode.Global },
+        FilterMode.Workspace => FilterMode.Global,
+    }
+}
+
+/// Finds the enclosing Git repository root (workspace root) for `cwd`, if any.
+pub fn find_workspace_root(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let cur = cwd.clone()
+    let depth: u64 = 0u64
+    while cur.len() > 0u64 && depth < 64u64 {
+        let git_path = if cur == "/" { "/.git" } else { "${cur}/.git" }
+        let ex = try { std.sys.Fs.exists(git_path)? } catch { std.sys.IoError { .. } => false }
+        if ex { return .Some(cur) }
+        if cur == "/" { break }
+        let p_opt: Option<str> = try { .Some(std.path.parent(cur)?) } catch { std.NotFound { .. } => .None }
+        let .Some(p) = p_opt else { break }
+        if p == cur { break }
+        cur = p
+        depth += 1u64
+    }
+    .None
+}
+
+@inline
+priv fn ascii_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn has_ascii_upper(s: [u8]) -> bool {
+    for i in 0u64..s.len() {
+        let b = s[i]
+        if b >= 'A' && b <= 'Z' { return true }
+    }
+    false
+}
+
+/// Smart-case prefix check (allocation-free).
+priv fn bytes_starts_with_smart(hay: [u8], needle: [u8], sensitive: bool) -> bool {
+    let nlen = needle.len()
+    if nlen == 0u64 { return true }
+    if hay.len() < nlen { return false }
+    if sensitive {
+        for i in 0u64..nlen {
+            if hay[i] != needle[i] { return false }
+        }
+        return true
+    }
+    for i in 0u64..nlen {
+        if ascii_lower(hay[i]) != ascii_lower(needle[i]) { return false }
+    }
+    true
+}
+
+/// Smart-case substring search (allocation-free). Returns match byte offset or None.
+priv fn bytes_contains_smart(hay: [u8], needle: [u8], sensitive: bool) -> Option<u64> {
+    let nlen = needle.len()
+    let hlen = hay.len()
+    if nlen == 0u64 { return .Some(0u64) }
+    if hlen < nlen { return .None }
+    let limit = hlen - nlen
+    let first = if sensitive { needle[0] } else { ascii_lower(needle[0]) }
+    let i: u64 = 0u64
+    while i <= limit {
+        let b = if sensitive { hay[i] } else { ascii_lower(hay[i]) }
+        if b == first {
+            let ok: bool = true
+            let j: u64 = 1u64
+            while j < nlen {
+                let hb = if sensitive { hay[i + j] } else { ascii_lower(hay[i + j]) }
+                let nb = if sensitive { needle[j] } else { ascii_lower(needle[j]) }
+                if hb != nb {
+                    ok = false
+                    break
+                }
+                j += 1u64
+            }
+            if ok { return .Some(i) }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Reusable search scratchpad so interactive TUI keystrokes allocate almost zero memory.
+pub struct SearchEngine {
+    pub matcher: fuzzy.Matcher,
+}
+
+pub fn SearchEngine.new() -> SearchEngine {
+    SearchEngine { matcher: fuzzy.Matcher.new(fuzzy.CaseMode.Smart) }
+}
+
+priv fn score_term_on_bytes(
+    mut m: fuzzy.Matcher,
+    term: fuzzy.Term,
+    hay: [u8],
+    sensitive: bool,
+) -> Option<i64> {
+    let tb: [u8] = term.text
+    if tb.len() == 0u64 { return .Some(0i64) }
+    match term.kind {
+        fuzzy.TermKind.Fuzzy => m.score_only(tb, hay),
+        fuzzy.TermKind.Prefix => {
+            if bytes_starts_with_smart(hay, tb, sensitive) {
+                .Some(1000i64 + (tb.len().to_i64() * 16i64))
+            } else {
+                .None
+            }
+        },
+        fuzzy.TermKind.Suffix => {
+            if hay.len() < tb.len() { return .None }
+            let off = hay.len() - tb.len()
+            if bytes_starts_with_smart(hay[off..hay.len()], tb, sensitive) {
+                .Some(900i64 + (tb.len().to_i64() * 16i64))
+            } else {
+                .None
+            }
+        },
+        fuzzy.TermKind.Whole => {
+            if hay.len() == tb.len() && bytes_starts_with_smart(hay, tb, sensitive) {
+                .Some(2000i64 + (tb.len().to_i64() * 16i64))
+            } else {
+                .None
+            }
+        },
+        fuzzy.TermKind.Exact => {
+            if bytes_contains_smart(hay, tb, sensitive) is .Some(pos) {
+                let bonus: i64 = if pos == 0u64 { 200i64 } else { 0i64 }
+                .Some(600i64 + bonus + (tb.len().to_i64() * 16i64) - (pos.to_i64() / 4i64))
+            } else {
+                .None
+            }
+        },
+        fuzzy.TermKind.Boundary => {
+            if bytes_contains_smart(hay, tb, sensitive) is .Some(pos) {
+                .Some(700i64 + (tb.len().to_i64() * 16i64) - (pos.to_i64() / 4i64))
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+priv fn hit_better(a: SearchHit, b: SearchHit) -> bool {
+    if a.score != b.score { return a.score > b.score }
+    a.row < b.row
+}
+
+priv fn sift_down_worst(mut heap: Vec<SearchHit>, start: u64) {
+    let n = heap.len()
+    let i = start
+    while true {
+        let left = i * 2u64 + 1u64
+        if left >= n { break }
+        let right = left + 1u64
+        // Min-heap of best elements: parent is WORST of the top-K
+        let worst = left
+        if right < n && hit_better(heap[left], heap[right]) {
+            worst = right
+        }
+        if hit_better(heap[worst], heap[i]) { break }
+        let tmp = heap[i]
+        heap[i] = heap[worst]
+        heap[worst] = tmp
+        i = worst
+    }
+}
+
+priv fn sift_up_worst(mut heap: Vec<SearchHit>, start: u64) {
+    let i = start
+    while i > 0u64 {
+        let parent = (i - 1u64) / 2u64
+        if hit_better(heap[parent], heap[i]) {
+            let tmp = heap[parent]
+            heap[parent] = heap[i]
+            heap[i] = tmp
+            i = parent
+        } else {
+            break
+        }
+    }
+}
+
+/// Evaluates `query` against all rows in `table` (which is ordered newest-first).
+/// Optionally filters by `filter_mode` and `(host_filter, session_filter, cwd_filter, workspace_root)`.
+/// When `limit > 0`, maintains an O(N log K) bounded top-K heap for sub-16ms latency on huge DBs.
+pub fn SearchEngine.search_table(
+    mut eng: SearchEngine,
+    table: HistoryTable,
+    query: str,
+    mode: SearchMode,
+    filter_mode: FilterMode,
+    host_filter: str,
+    session_filter: str,
+    cwd_filter: str,
+    workspace_root: str,
+    limit: u64,
+) -> Vec<SearchHit> {
+    let nrows = table.rows
+    if nrows == 0u64 { return [] }
+
+    let q_trimmed = query.trim()
+    let qb: [u8] = q_trimmed
+    let has_query = qb.len() > 0u64
+    let sensitive = has_ascii_upper(qb)
+
+    let host_b: [u8] = host_filter
+    let sess_b: [u8] = session_filter
+    let cwd_b: [u8] = cwd_filter
+    let ws_b: [u8] = workspace_root
+
+    let terms: Vec<fuzzy.Term> = if has_query && (mode == SearchMode.Fuzzy || mode == SearchMode.Skim) {
+        fuzzy.parse_terms(q_trimmed, fuzzy.QueryMode.Fuzzy)
+    } else {
+        []
+    }
+    let single_fuzzy_fast = terms.len() == 1u64 && !terms[0].negate && (terms[0].kind is fuzzy.TermKind.Fuzzy)
+    let single_needle: [u8] = if single_fuzzy_fast { terms[0].text } else { qb }
+
+    let use_topk = has_query && limit > 0u64 && (mode == SearchMode.Fuzzy || mode == SearchMode.Skim)
+    let init_cap = if limit > 0u64 && limit < 4096u64 { limit } else { 256u64 }
+    let hits: Vec<SearchHit> = Vec.with_capacity(init_cap)
+
+    for i in 0u64..nrows {
+        // 1. Scope filter (zero-allocation byte comparison)
+        let scope_ok: bool = match filter_mode {
+            FilterMode.Global => true,
+            FilterMode.Host => {
+                if host_b.len() == 0u64 { true }
+                else {
+                    let hb = table.host_bytes(i)
+                    hb.len() == host_b.len() && bytes_starts_with_smart(hb, host_b, false)
+                }
+            },
+            FilterMode.Session => {
+                if sess_b.len() == 0u64 { true }
+                else { std.bytes.eq(table.session_bytes(i), sess_b) }
+            },
+            FilterMode.Directory => {
+                if cwd_b.len() == 0u64 { true }
+                else { std.bytes.eq(table.cwd_bytes(i), cwd_b) }
+            },
+            FilterMode.Workspace => {
+                if ws_b.len() == 0u64 { true }
+                else {
+                    let cb = table.cwd_bytes(i)
+                    if cb.len() < ws_b.len() { false }
+                    else if !std.bytes.eq(cb[0..ws_b.len()], ws_b) { false }
+                    else { cb.len() == ws_b.len() || cb[ws_b.len()] == '/' }
+                }
+            },
+        }
+        if !scope_ok { continue }
+
+        // 2. Empty query: already ordered by timestamp DESC!
+        if !has_query {
+            hits.push(SearchHit { row: i, score: 0i64 })
+            if limit > 0u64 && hits.len() >= limit { break }
+            continue
+        }
+
+        let cmd = table.cmd_bytes(i)
+        let score_opt: Option<i64> = match mode {
+            SearchMode.Prefix => {
+                if bytes_starts_with_smart(cmd, qb, sensitive) { .Some(0i64) } else { .None }
+            },
+            SearchMode.Fulltext => {
+                if bytes_contains_smart(cmd, qb, sensitive).is_some() { .Some(0i64) } else { .None }
+            },
+            SearchMode.Fuzzy => {
+                if single_fuzzy_fast {
+                    eng.matcher.score_only(single_needle, cmd)
+                } else {
+                    let total: i64 = 0i64
+                    let ok: bool = true
+                    for t in terms {
+                        let ts = score_term_on_bytes(mut eng.matcher, t, cmd, has_ascii_upper(t.text))
+                        if t.negate {
+                            if ts.is_some() { ok = false; break }
+                        } else {
+                            if ts is .Some(sc) { total += sc } else { ok = false; break }
+                        }
+                    }
+                    if ok { .Some(total) } else { .None }
+                }
+            },
+            SearchMode.Skim => {
+                // Skim mode: multi-term extended query with exact/prefix/fuzzy scoring
+                let total: i64 = 0i64
+                let ok: bool = true
+                for t in terms {
+                    let ts = score_term_on_bytes(mut eng.matcher, t, cmd, has_ascii_upper(t.text))
+                    if t.negate {
+                        if ts.is_some() { ok = false; break }
+                    } else {
+                        if ts is .Some(sc) { total += sc } else { ok = false; break }
+                    }
+                }
+                if ok { .Some(total) } else { .None }
+            },
+        }
+
+        let .Some(raw_score) = score_opt else { continue }
+
+        if !use_topk {
+            hits.push(SearchHit { row: i, score: raw_score })
+            if (mode == SearchMode.Prefix || mode == SearchMode.Fulltext) && limit > 0u64 && hits.len() >= limit {
+                break
+            }
+        } else {
+            let h = SearchHit { row: i, score: raw_score }
+            if hits.len() < limit {
+                hits.push(h)
+                sift_up_worst(mut hits, hits.len() - 1u64)
+            } else if hit_better(h, hits[0]) {
+                hits[0] = h
+                sift_down_worst(mut hits, 0u64)
+            }
+        }
+    }
+
+    if has_query && (mode == SearchMode.Fuzzy || mode == SearchMode.Skim) {
+        hits.sort_by({ a, b =>
+            if a.score > b.score { std.Ordering.Less }
+            else if a.score < b.score { std.Ordering.Greater }
+            else if a.row < b.row { std.Ordering.Less }
+            else if a.row > b.row { std.Ordering.Greater }
+            else { std.Ordering.Equal }
+        })
+    }
+    hits
+}
+
+/// Formats a history entry according to Atuin's `--format` template:
+/// `{command}`, `{directory}`, `{duration}`, `{user}`, `{host}`, `{exit}`, `{time}`, `{relativetime}`, `{session}`, `{uuid}`
+pub fn format_history_template(
+    fmt: str,
+    id: str,
+    ts_ns: i64,
+    dur_ns: i64,
+    exit_code: i64,
+    command: str,
+    cwd: str,
+    session: str,
+    hostname: str,
+    tz_offset_secs: i64,
+    now_ns: i64,
+) -> str {
+    let host_part = hostname.clone()
+    let user_part = ""
+    let colon_opt: Option<u64> = try { .Some(hostname.find(":")?) } catch { std.NotFound { .. } => .None }
+    if colon_opt is .Some(pos) {
+        host_part = hostname[0..pos].clone()
+        user_part = hostname[(pos + 1u64)..hostname.len()].clone()
+    }
+
+    let out = std.bytes.Bytes.with_capacity(fmt.len() + command.len() + 64u64)
+    let fb: [u8] = fmt
+    let n = fb.len()
+    let i: u64 = 0u64
+    while i < n {
+        if fb[i] == '{' {
+            let close: Option<u64> = .None
+            let j = i + 1u64
+            while j < n {
+                if fb[j] == '}' { close = .Some(j); break }
+                if fb[j] == '{' { break }
+                j += 1u64
+            }
+            if close is .Some(end_i) {
+                let key = fmt[(i + 1u64)..end_i]
+                if key == "command" { out.push_str(command); i = end_i + 1u64; continue }
+                if key == "directory" { out.push_str(cwd); i = end_i + 1u64; continue }
+                if key == "duration" { out.push_str(format_duration_ns(dur_ns)); i = end_i + 1u64; continue }
+                if key == "exit" { out.push_i64(exit_code); i = end_i + 1u64; continue }
+                if key == "time" { out.push_str(format_timestamp_ns(ts_ns, tz_offset_secs)); i = end_i + 1u64; continue }
+                if key == "relativetime" { out.push_str(format_relative_ns(now_ns, ts_ns)); i = end_i + 1u64; continue }
+                if key == "host" { out.push_str(host_part); i = end_i + 1u64; continue }
+                if key == "user" { out.push_str(user_part); i = end_i + 1u64; continue }
+                if key == "session" { out.push_str(session); i = end_i + 1u64; continue }
+                if key == "uuid" { out.push_str(id); i = end_i + 1u64; continue }
+            }
+        }
+        out.push_byte(fb[i])
+        i += 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => command.clone() }
+}

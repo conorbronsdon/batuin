@@ -1,0 +1,987 @@
+/// Atuin Sync v2 client, record store engine, and account/key CLI operations.
+/// - Crypto: 100% `libsodium` C FFI (`crypto_ffi.blood` + `record_codec.blood`)
+/// - HTTPS TLS: 100% OpenSSL 3.x C FFI (`OpenSslTls` layer via `http.HttpStream`)
+/// - ZERO usage of Blood's unaudited `std.crypto`, `pkg/tls`, or `pkg/jwt`.
+namespace batuin
+
+pub struct SyncError {
+    pub message: str,
+}
+
+pub struct HttpReply {
+    pub status: u16,
+    pub body: str,
+}
+
+pub struct RemoteHostTag {
+    pub host: str,
+    pub tag: str,
+    pub max_idx: i64,
+}
+
+priv fn trim_trailing_slash(url: str) -> str {
+    let s = url.trim()
+    while s.len() > 0u64 && s.ends_with("/") {
+        s = s[0..(s.len() - 1u64)].clone()
+    }
+    s
+}
+
+priv fn url_encode_component(s: str) -> str {
+    let bytes: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 16u64)
+    let hex: [u8; 16] = ['0','1','2','3','4','5','6','7','8','9','A','B','C','D','E','F']
+    for i in 0u64..bytes.len() {
+        let b = bytes[i]
+        let safe = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+            || b == '-' || b == '_' || b == '.' || b == '~'
+        if safe {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex[(b >> 4u8).to_u64() & 15u64])
+            out.push_byte(hex[b.to_u64() & 15u64])
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn json_escape_into(mut out: std.bytes.Bytes, s: str) {
+    std.json.push_str(mut out, s)
+}
+
+/// Performs one HTTP/1.1 request over `http.HttpStream` with our OpenSSL 3.x `OpenSslTls` layer.
+pub fn sync_http_request(
+    method: http.Method,
+    url: str,
+    token_opt: Option<str>,
+    json_body_opt: Option<str>,
+) -> HttpReply needs { OpenSslNative, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { SyncError } {
+    let req = http.ClientRequest.new(method, url)
+    req = try { req.with_header("User-Agent", "batuin/0.1.0")? } catch {
+        _ => fail SyncError { message: "failed to set User-Agent header" },
+    }
+    req = try { req.with_header("Atuin-Version", "18.24.5")? } catch {
+        _ => fail SyncError { message: "failed to set Atuin-Version header" },
+    }
+    if token_opt is .Some(tok) {
+        if tok.len() > 0u64 {
+            req = try { req.with_header("Authorization", "Token ${tok}")? } catch {
+                _ => fail SyncError { message: "failed to set Authorization header" },
+            }
+        }
+    }
+    if json_body_opt is .Some(body_str) {
+        req = req.with_json_body(body_str)
+    }
+
+    let allow_http = url.starts_with("http://")
+    let scfg = http.StreamConfig {
+        allow_http,
+        allow_private_ips: true,
+        max_body_bytes: Option.Some(67_108_864u64),
+    }
+
+    let cap = http.TlsIssuer.next()
+    provide {
+        OpenSslTls(cap),
+        http.DnsLookup,
+    } {
+        let stream = try {
+            http.HttpStream.open(req, scfg)?
+        } catch {
+            e => fail SyncError { message: "http open failed: ${e}" },
+        }
+        defer http.HttpStream.close(move stream)
+        let status = stream.status()
+        let body = try {
+            stream.read_all_text()?
+        } catch {
+            e => fail SyncError { message: "http read body failed: ${e}" },
+        }
+        HttpReply { status, body }
+    }
+}
+
+// ---------- Session token & key storage ----------
+
+pub fn read_session_token(cfg: Config) -> Option<str> needs { SqliteNative, std.sys.Fs } {
+    let meta_opt: Option<SqliteDb> = try { .Some(open_meta_db(cfg.meta_store_path, true)?) } catch { _ => .None }
+    if meta_opt is .Some(mdb) {
+        defer mdb.close()
+        let tok: Option<str> = try { meta_get(mdb, "session")? } catch { _ => .None }
+        if tok is .Some(t) {
+            let tr = t.trim()
+            if tr.len() > 0u64 { return .Some(tr) }
+        }
+    }
+    let file_opt: Option<str> = try { .Some(std.sys.Fs.read_text(cfg.session_path)?) } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if file_opt is .Some(t) {
+        let tr = t.trim()
+        if tr.len() > 0u64 { return .Some(tr) }
+    }
+    .None
+}
+
+pub fn write_session_token(cfg: Config, token: str) needs { SqliteNative, SysNative, std.sys.Fs } fails { SyncError } {
+    ensure_parent_dir(cfg.meta_store_path)
+    let mdb = try { open_meta_db(cfg.meta_store_path, false)? } catch {
+        SqliteError { message, .. } => fail SyncError { message: "open meta.db failed: ${message}" },
+    }
+    defer mdb.close()
+    try { meta_set(mdb, "session", token)? } catch {
+        SqliteError { message, .. } => fail SyncError { message: "write session to meta.db failed: ${message}" },
+    }
+    ensure_parent_dir(cfg.session_path)
+    let _ = try { std.sys.write_text(cfg.session_path, token)? } catch { std.sys.IoError { .. } => () }
+    sys_chmod_0600(cfg.session_path)
+}
+
+pub fn clear_session_token(cfg: Config) needs { SqliteNative, std.sys.Fs } {
+    let meta_opt: Option<SqliteDb> = try { .Some(open_meta_db(cfg.meta_store_path, false)?) } catch { _ => .None }
+    if meta_opt is .Some(mdb) {
+        defer mdb.close()
+        let _ = try { meta_delete(mdb, "session")? } catch { _ => () }
+    }
+    let _ = try { std.sys.Fs.remove(cfg.session_path)? } catch { std.sys.IoError { .. } => () }
+}
+
+// ---------- Wire JSON codecs ----------
+
+pub fn encode_wire_records_json(recs: [WireRecord]) -> str {
+    let out = std.bytes.Bytes.with_capacity(recs.len() * 512u64 + 16u64)
+    out.push_byte('[')
+    for i in 0u64..recs.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let r = recs[i]
+        out.push_str("{\"id\":")
+        json_escape_into(mut out, r.id)
+        out.push_str(",\"idx\":")
+        out.push_i64(r.idx)
+        out.push_str(",\"host\":{\"id\":")
+        json_escape_into(mut out, r.host)
+        out.push_str(",\"name\":\"\"},\"timestamp\":")
+        out.push_i64(r.timestamp)
+        out.push_str(",\"version\":")
+        json_escape_into(mut out, r.version)
+        out.push_str(",\"tag\":")
+        json_escape_into(mut out, r.tag)
+        out.push_str(",\"data\":{\"data\":")
+        json_escape_into(mut out, r.data_token)
+        out.push_str(",\"content_encryption_key\":")
+        json_escape_into(mut out, r.cek_json)
+        out.push_str("}}")
+    }
+    out.push_byte(']')
+    try { out.to_str()? } catch { std.Malformed { .. } => "[]" }
+}
+
+pub fn parse_remote_status_json(text: str) -> Vec<RemoteHostTag> fails { SyncError } {
+    let root = try { std.json.Value.parse(text)? } catch {
+        _ => fail SyncError { message: "invalid status JSON from sync server" },
+    }
+    let out: Vec<RemoteHostTag> = []
+    let hosts_opt = root.get_view("hosts")
+    let .Some(hosts_val) = hosts_opt else { return out }
+    match hosts_val {
+        std.json.Value.Object { keys: host_keys, values: host_vals } => {
+            let nh = std.num.min(host_keys.len(), host_vals.len())
+            for hi in 0u64..nh {
+                let hname = host_keys.get(hi)
+                let hval = host_vals.get(hi)
+                match hval {
+                    std.json.Value.Object { keys: tag_keys, values: tag_vals } => {
+                        let nt = std.num.min(tag_keys.len(), tag_vals.len())
+                        for ti in 0u64..nt {
+                            let tname = tag_keys.get(ti)
+                            let tval = tag_vals.get(ti)
+                            let idx = tval.as_i64() ?? -1i64
+                            if idx >= 0i64 {
+                                out.push(RemoteHostTag {
+                                    host: hname.clone(),
+                                    tag: tname.clone(),
+                                    max_idx: idx,
+                                })
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+pub fn parse_wire_records_json(text: str) -> Vec<WireRecord> fails { SyncError } {
+    let root = try { std.json.Value.parse(text)? } catch {
+        _ => fail SyncError { message: "invalid record list JSON from sync server" },
+    }
+    let out: Vec<WireRecord> = []
+    match root {
+        std.json.Value.List { items } => {
+            for i in 0u64..items.len() {
+                let item = items.get(i)
+                let id = match item.get_view("id") { .Some(v) => v.as_str() ?? "", .None => "" }
+                let idx = match item.get_view("idx") { .Some(v) => v.as_i64() ?? 0i64, .None => 0i64 }
+                let timestamp = match item.get_view("timestamp") { .Some(v) => v.as_i64() ?? 0i64, .None => 0i64 }
+                let version = match item.get_view("version") { .Some(v) => v.as_str() ?? "v2", .None => "v2" }
+                let tag = match item.get_view("tag") { .Some(v) => v.as_str() ?? "", .None => "" }
+
+                // `host` may be either `{"id":"...","name":""}` (Sync v2) or plain string `"..."`
+                let host = match item.get_view("host") {
+                    .Some(hv) => {
+                        if hv.as_str() is .Some(hs) {
+                            hs
+                        } else {
+                            match hv.get_view("id") { .Some(iv) => iv.as_str() ?? "", .None => "" }
+                        }
+                    },
+                    .None => "",
+                }
+
+                let data_token = ""
+                let cek_json = ""
+                if item.get_view("data") is .Some(dv) {
+                    if dv.as_str() is .Some(ds) {
+                        data_token = ds
+                    } else {
+                        data_token = match dv.get_view("data") { .Some(v) => v.as_str() ?? "", .None => "" }
+                        cek_json = match dv.get_view("content_encryption_key") { .Some(v) => v.as_str() ?? "", .None => "" }
+                    }
+                }
+                if cek_json.len() == 0u64 {
+                    if item.get_view("cek") is .Some(cv) {
+                        cek_json = cv.as_str() ?? ""
+                    }
+                }
+                if id.len() > 0u64 && host.len() > 0u64 && tag.len() > 0u64 {
+                    out.push(WireRecord {
+                        id,
+                        idx,
+                        host,
+                        tag,
+                        timestamp,
+                        version,
+                        data_token,
+                        cek_json,
+                    })
+                }
+            }
+        },
+        _ => fail SyncError { message: "expected JSON array of records" },
+    }
+    out
+}
+
+// ---------- Local record store append helpers ----------
+
+pub fn store_append_history_create(cfg: Config, entry: HistoryEntry) needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs } fails { SyncError } {
+    let key = try { load_or_create_key(cfg.key_path)? } catch {
+        CryptoError { message } => fail SyncError { message },
+    }
+    let host_id = try { resolve_host_id_fast(cfg)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+
+    ensure_parent_dir(cfg.record_store_path)
+    let rdb = try { open_records_db(cfg.record_store_path, false)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    defer rdb.close()
+
+    let next_idx = try { store_next_idx(rdb, host_id, "history")? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    let mp = try { encode_history_create_msgpack(entry)? } catch {
+        CryptoError { message } => fail SyncError { message },
+    }
+    let rec_id = uuid_v7_hyphenated()
+    let ts_ns = sys_wall_time_ns()
+    let rec = try {
+        encrypt_store_record(rec_id, next_idx, host_id, "history", ts_ns, "v2", mp.view_of(), key[0..32])?
+    } catch {
+        CryptoError { message } => fail SyncError { message },
+    }
+    try { store_insert_record(rdb, rec)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+}
+
+pub fn store_append_history_delete(cfg: Config, history_id: str) needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs } fails { SyncError } {
+    let key = try { load_or_create_key(cfg.key_path)? } catch {
+        CryptoError { message } => fail SyncError { message },
+    }
+    let host_id = try { resolve_host_id_fast(cfg)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+
+    ensure_parent_dir(cfg.record_store_path)
+    let rdb = try { open_records_db(cfg.record_store_path, false)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    defer rdb.close()
+
+    let next_idx = try { store_next_idx(rdb, host_id, "history")? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    let mp = try { encode_history_delete_msgpack(history_id)? } catch {
+        CryptoError { message } => fail SyncError { message },
+    }
+    let rec_id = uuid_v7_hyphenated()
+    let ts_ns = sys_wall_time_ns()
+    let rec = try {
+        encrypt_store_record(rec_id, next_idx, host_id, "history", ts_ns, "v2", mp.view_of(), key[0..32])?
+    } catch {
+        CryptoError { message } => fail SyncError { message },
+    }
+    try { store_insert_record(rdb, rec)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+}
+
+// ---------- CLI subcommands: key, register, login, logout, status ----------
+
+pub fn run_key(cfg: Config, as_base64: bool, as_paserk: bool) -> u8 needs { SodiumNative, SysNative, std.sys.Fs, std.sys.Stdio } {
+    let key = try { load_or_create_key(cfg.key_path)? } catch {
+        CryptoError { message } => {
+            std.sys.Stdio.eprintln("batuin key: ${message}")
+            return 1u8
+        },
+    }
+    if as_paserk {
+        let s = try { key_to_paserk_local(key[0..32])? } catch {
+            CryptoError { message } => {
+                std.sys.Stdio.eprintln("batuin key: ${message}")
+                return 1u8
+            },
+        }
+        io_println(s)
+        return 0u8
+    }
+    if as_base64 {
+        let s = try { key_to_atuin_base64(key[0..32])? } catch {
+            CryptoError { message } => {
+                std.sys.Stdio.eprintln("batuin key: ${message}")
+                return 1u8
+            },
+        }
+        io_println(s)
+        return 0u8
+    }
+    let phrase = try { key_to_bip39(key[0..32])? } catch {
+        CryptoError { message } => {
+            std.sys.Stdio.eprintln("batuin key: ${message}")
+            return 1u8
+        },
+    }
+    io_println(phrase)
+    0u8
+}
+
+pub fn run_register(cfg: Config, username: str, email: str, password: str) -> u8
+    needs { OpenSslNative, SodiumNative, SqliteNative, SysNative, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+{
+    if username.len() == 0u64 || email.len() == 0u64 || password.len() == 0u64 {
+        std.sys.Stdio.eprintln("usage: batuin register -u <username> -e <email> -p <password>")
+        return 2u8
+    }
+    let _key = try { load_or_create_key(cfg.key_path)? } catch {
+        CryptoError { message } => {
+            std.sys.Stdio.eprintln("batuin register: ${message}")
+            return 1u8
+        },
+    }
+    let base = trim_trailing_slash(cfg.sync_address)
+    let payload = std.bytes.Bytes.with_capacity(128u64)
+    payload.push_str("{\"email\":")
+    json_escape_into(mut payload, email)
+    payload.push_str(",\"username\":")
+    json_escape_into(mut payload, username)
+    payload.push_str(",\"password\":")
+    json_escape_into(mut payload, password)
+    payload.push_byte('}')
+    let body_str = try { payload.to_str()? } catch { std.Malformed { .. } => "{}" }
+
+    let reply = try {
+        sync_http_request(http.Method.Post, "${base}/register", .None, .Some(body_str))?
+    } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin register: ${message}")
+            return 1u8
+        },
+    }
+    if reply.status < 200u16 || reply.status >= 300u16 {
+        std.sys.Stdio.eprintln("batuin register: server returned HTTP ${reply.status}: ${reply.body}")
+        return 1u8
+    }
+    let tok_opt: Option<str> = try {
+        let v = std.json.Value.parse(reply.body)?
+        match v.get_view("session") { .Some(sv) => sv.as_str(), .None => .None }
+    } catch { _ => .None }
+    let .Some(tok) = tok_opt else {
+        std.sys.Stdio.eprintln("batuin register: missing session token in response")
+        return 1u8
+    }
+    try { write_session_token(cfg, tok)? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin register: ${message}")
+            return 1u8
+        },
+    }
+    io_println("Registered as ${username}")
+    0u8
+}
+
+pub fn run_login(cfg: Config, username: str, password: str, key_input: str) -> u8
+    needs { OpenSslNative, SodiumNative, SqliteNative, SysNative, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+{
+    if username.len() == 0u64 || password.len() == 0u64 {
+        std.sys.Stdio.eprintln("usage: batuin login -u <username> -p <password> [-k <key>]")
+        return 2u8
+    }
+    if key_input.len() > 0u64 {
+        let decoded = try { key_decode_any(key_input)? } catch {
+            CryptoError { message } => {
+                std.sys.Stdio.eprintln("batuin login: invalid key: ${message}")
+                return 1u8
+            },
+        }
+        let encoded = try { key_to_atuin_base64(decoded[0..32])? } catch {
+            CryptoError { message } => {
+                std.sys.Stdio.eprintln("batuin login: ${message}")
+                return 1u8
+            },
+        }
+        ensure_parent_dir(cfg.key_path)
+        try { std.sys.write_text(cfg.key_path, encoded)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("batuin login: failed to write key file")
+                return 1u8
+            },
+        }
+        sys_chmod_0600(cfg.key_path)
+    } else {
+        let _ = try { load_or_create_key(cfg.key_path)? } catch {
+            CryptoError { message } => {
+                std.sys.Stdio.eprintln("batuin login: ${message}")
+                return 1u8
+            },
+        }
+    }
+
+    let base = trim_trailing_slash(cfg.sync_address)
+    let payload = std.bytes.Bytes.with_capacity(128u64)
+    payload.push_str("{\"username\":")
+    json_escape_into(mut payload, username)
+    payload.push_str(",\"password\":")
+    json_escape_into(mut payload, password)
+    payload.push_byte('}')
+    let body_str = try { payload.to_str()? } catch { std.Malformed { .. } => "{}" }
+
+    let reply = try {
+        sync_http_request(http.Method.Post, "${base}/login", .None, .Some(body_str))?
+    } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin login: ${message}")
+            return 1u8
+        },
+    }
+    if reply.status < 200u16 || reply.status >= 300u16 {
+        std.sys.Stdio.eprintln("batuin login: server returned HTTP ${reply.status}: ${reply.body}")
+        return 1u8
+    }
+    let tok_opt: Option<str> = try {
+        let v = std.json.Value.parse(reply.body)?
+        match v.get_view("session") { .Some(sv) => sv.as_str(), .None => .None }
+    } catch { _ => .None }
+    let .Some(tok) = tok_opt else {
+        std.sys.Stdio.eprintln("batuin login: missing session token in response")
+        return 1u8
+    }
+    try { write_session_token(cfg, tok)? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin login: ${message}")
+            return 1u8
+        },
+    }
+    io_println("Logged in as ${username}")
+    0u8
+}
+
+pub fn run_logout(cfg: Config) -> u8 needs { SqliteNative, std.sys.Fs, std.sys.Stdio } {
+    clear_session_token(cfg)
+    io_println("Logged out")
+    0u8
+}
+
+pub fn run_status(cfg: Config) -> u8
+    needs { OpenSslNative, SqliteNative, SysNative, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+{
+    let hcount: i64 = 0i64
+    let hdb_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, true)?) } catch { _ => .None }
+    if hdb_opt is .Some(hdb) {
+        defer hdb.close()
+        hcount = try { history_count(hdb)? } catch { _ => 0i64 }
+    }
+    let tok_opt = read_session_token(cfg)
+    io_println("[Local]")
+    io_println("History count: ${hcount}")
+    io_println("Database: ${cfg.db_path}")
+    io_println("Record store: ${cfg.record_store_path}")
+    io_println("[Sync]")
+    io_println("Sync address: ${cfg.sync_address}")
+    if tok_opt is .Some(tok) {
+        let base = trim_trailing_slash(cfg.sync_address)
+        let rep_opt: Option<HttpReply> = try {
+            .Some(sync_http_request(http.Method.Get, "${base}/api/v0/me", .Some(tok), .None)?)
+        } catch { _ => .None }
+        if rep_opt is .Some(rep) {
+            if rep.status >= 200u16 && rep.status < 300u16 {
+                let uname: str = try {
+                    let v = std.json.Value.parse(rep.body)?
+                    match v.get_view("username") { .Some(uv) => uv.as_str() ?? "authenticated", .None => "authenticated" }
+                } catch { _ => "authenticated" }
+                io_println("Logged in: yes (${uname})")
+            } else {
+                io_println("Logged in: token present (server HTTP ${rep.status})")
+            }
+        } else {
+            io_println("Logged in: yes (offline)")
+        }
+    } else {
+        io_println("Logged in: no")
+    }
+    0u8
+}
+
+// ---------- Store commands & Sync v2 ----------
+
+pub fn run_history_init_store(cfg: Config) -> u8 needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs, std.sys.Stdio } {
+    let key = try { load_or_create_key(cfg.key_path)? } catch {
+        CryptoError { message } => {
+            std.sys.Stdio.eprintln("batuin history init-store: ${message}")
+            return 1u8
+        },
+    }
+    let hdb = try { open_history_db(cfg.db_path, true)? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin history init-store: ${message}")
+            return 1u8
+        },
+    }
+    defer hdb.close()
+
+    ensure_parent_dir(cfg.meta_store_path)
+    let mdb = try { open_meta_db(cfg.meta_store_path, false)? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin history init-store: ${message}")
+            return 1u8
+        },
+    }
+    defer mdb.close()
+    let host_id = try { get_or_create_host_id(mdb, cfg)? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin history init-store: ${message}")
+            return 1u8
+        },
+    }
+
+    ensure_parent_dir(cfg.record_store_path)
+    let rdb = try { open_records_db(cfg.record_store_path, false)? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin history init-store: ${message}")
+            return 1u8
+        },
+    }
+    defer rdb.close()
+
+    let next_idx = try { store_next_idx(rdb, host_id, "history")? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin history init-store: ${message}")
+            return 1u8
+        },
+    }
+
+    let stmt = try {
+        hdb.prepare(
+            "SELECT id, timestamp, duration, exit, command, cwd, session, hostname, deleted_at, author, intent, shell, author_kind
+             FROM history WHERE deleted_at IS NULL ORDER BY timestamp ASC"
+        )?
+    } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin history init-store: ${message}")
+            return 1u8
+        },
+    }
+    defer stmt.finalize()
+
+    let batch: Vec<StoreRecord> = []
+    let count: u64 = 0u64
+    let ts_now = sys_wall_time_ns()
+    while true {
+        let has_row = try { stmt.step()? } catch { _ => false }
+        if !has_row { break }
+        let entry = HistoryEntry {
+            id: stmt.col_text(0i32),
+            timestamp: stmt.col_i64(1i32),
+            duration: stmt.col_i64(2i32),
+            exit: stmt.col_i64(3i32),
+            command: stmt.col_text(4i32),
+            cwd: stmt.col_text(5i32),
+            session: stmt.col_text(6i32),
+            hostname: stmt.col_text(7i32),
+            deleted_at: stmt.col_opt_i64(8i32),
+            author: stmt.col_opt_text(9i32),
+            intent: stmt.col_opt_text(10i32),
+            shell: stmt.col_opt_text(11i32),
+            author_kind: stmt.col_opt_i64(12i32),
+        }
+        let mp = try { encode_history_create_msgpack(entry)? } catch { _ => continue }
+        let rec_id = uuid_v7_hyphenated()
+        let rec = try {
+            encrypt_store_record(rec_id, next_idx, host_id, "history", ts_now, "v2", mp.view_of(), key[0..32])?
+        } catch { _ => continue }
+        batch.push(rec)
+        next_idx += 1i64
+        count += 1u64
+        if batch.len() >= 500u64 {
+            let _ = try { store_insert_batch(rdb, batch.view_of())? } catch { _ => 0u64 }
+            batch.clear()
+        }
+    }
+    if batch.len() > 0u64 {
+        let _ = try { store_insert_batch(rdb, batch.view_of())? } catch { _ => 0u64 }
+    }
+    io_println("Initialized record store with ${count} history entries")
+    0u8
+}
+
+pub fn run_store_status(cfg: Config) -> u8 needs { SqliteNative, std.sys.Fs, std.sys.Stdio } {
+    let rdb = try { open_records_db(cfg.record_store_path, false)? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin store status: ${message}")
+            return 1u8
+        },
+    }
+    defer rdb.close()
+    let rows = try { store_status(rdb)? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin store status: ${message}")
+            return 1u8
+        },
+    }
+    if rows.len() == 0u64 {
+        io_println("Store is empty.")
+        return 0u8
+    }
+    for r in rows {
+        io_println("host: ${r.host}  tag: ${r.tag}  max_idx: ${r.max_idx}  count: ${r.count}")
+        if r.first_id.len() > 0u64 {
+            io_println("  first: ${r.first_id}  last: ${r.last_id}")
+        }
+    }
+    0u8
+}
+
+pub fn run_store_verify(cfg: Config) -> u8 needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs, std.sys.Stdio } {
+    let key = try { load_or_create_key(cfg.key_path)? } catch {
+        CryptoError { message } => {
+            std.sys.Stdio.eprintln("batuin store verify: ${message}")
+            return 1u8
+        },
+    }
+    let rdb = try { open_records_db(cfg.record_store_path, false)? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin store verify: ${message}")
+            return 1u8
+        },
+    }
+    defer rdb.close()
+
+    let recs = try { store_load_all(rdb, .None)? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin store verify: ${message}")
+            return 1u8
+        },
+    }
+    let ok_count: u64 = 0u64
+    let fail_count: u64 = 0u64
+    for r in recs {
+        let pt_res: Option<Vec<u8>> = try { .Some(decrypt_store_record(r, key[0..32])?) } catch {
+            CryptoError { message } => {
+                std.sys.Stdio.eprintln("VERIFY FAIL [${r.id}] (${r.tag}/${r.idx}): ${message}")
+                fail_count += 1u64
+                .None
+            },
+        }
+        if pt_res is .Some(pt) {
+            if r.tag == "history" {
+                let ev_ok = try {
+                    let _ = decode_history_event_msgpack(pt.view_of())?
+                    true
+                } catch {
+                    CryptoError { message } => {
+                        std.sys.Stdio.eprintln("DECODE FAIL [${r.id}]: ${message}")
+                        fail_count += 1u64
+                        false
+                    },
+                }
+                if ev_ok { ok_count += 1u64 }
+            } else {
+                ok_count += 1u64
+            }
+        }
+    }
+    io_println("Verified ${ok_count}/${recs.len()} records (${fail_count} failed)")
+    if fail_count > 0u64 { 1u8 } else { 0u8 }
+}
+
+pub fn run_store_rebuild(cfg: Config, tag_filter: str) -> u8 needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs, std.sys.Stdio } {
+    let want_tag = if tag_filter.len() == 0u64 { "history" } else { tag_filter }
+    if want_tag != "history" {
+        io_println("Rebuilt 0 entries for tag '${want_tag}'")
+        return 0u8
+    }
+    let key = try { load_or_create_key(cfg.key_path)? } catch {
+        CryptoError { message } => {
+            std.sys.Stdio.eprintln("batuin store rebuild: ${message}")
+            return 1u8
+        },
+    }
+    let rdb = try { open_records_db(cfg.record_store_path, false)? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin store rebuild: ${message}")
+            return 1u8
+        },
+    }
+    defer rdb.close()
+
+    ensure_parent_dir(cfg.db_path)
+    let hdb = try { open_history_db(cfg.db_path, false)? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin store rebuild: ${message}")
+            return 1u8
+        },
+    }
+    defer hdb.close()
+
+    let recs = try { store_load_all(rdb, .Some("history"))? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin store rebuild: ${message}")
+            return 1u8
+        },
+    }
+
+    let created: u64 = 0u64
+    let deleted: u64 = 0u64
+    let failed: u64 = 0u64
+    let _ = try { hdb.exec("BEGIN IMMEDIATE")? } catch { _ => () }
+    for r in recs {
+        let pt_opt: Option<Vec<u8>> = try { .Some(decrypt_store_record(r, key[0..32])?) } catch {
+            _ => { failed += 1u64; .None },
+        }
+        let .Some(pt) = pt_opt else { continue }
+        let ev_opt: Option<HistoryRecordEvent> = try { .Some(decode_history_event_msgpack(pt.view_of())?) } catch {
+            _ => { failed += 1u64; .None },
+        }
+        let .Some(ev) = ev_opt else { continue }
+        match ev {
+            HistoryRecordEvent.Create { entry } => {
+                let ok = try { history_save(hdb, entry)?; true } catch { _ => false }
+                if ok { created += 1u64 }
+            },
+            HistoryRecordEvent.Delete { id } => {
+                let ok = try { history_soft_delete(hdb, id, r.timestamp)?; true } catch { _ => false }
+                if ok { deleted += 1u64 }
+            },
+        }
+    }
+    let _ = try { hdb.exec("COMMIT")? } catch { _ => () }
+    io_println("Rebuilt history: ${created} created, ${deleted} deleted (${failed} failed)")
+    if failed > 0u64 { 1u8 } else { 0u8 }
+}
+
+priv fn find_remote_max(remote: [RemoteHostTag], host: str, tag: str) -> i64 {
+    for r in remote {
+        if r.host == host && r.tag == tag { return r.max_idx }
+    }
+    -1i64
+}
+
+priv fn find_local_max(local: [StoreHostTagStatus], host: str, tag: str) -> i64 {
+    for l in local {
+        if l.host == host && l.tag == tag { return l.max_idx }
+    }
+    -1i64
+}
+
+pub fn sync_push_records(cfg: Config, token: str) -> u64
+    needs { OpenSslNative, SqliteNative, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    fails { SyncError }
+{
+    let base = trim_trailing_slash(cfg.sync_address)
+    let status_rep = sync_http_request(http.Method.Get, "${base}/api/v0/record", .Some(token.clone()), .None)?
+    if status_rep.status < 200u16 || status_rep.status >= 300u16 {
+        fail SyncError { message: "GET /api/v0/record returned HTTP ${status_rep.status}" }
+    }
+    let remote = parse_remote_status_json(status_rep.body)?
+
+    ensure_parent_dir(cfg.record_store_path)
+    let rdb = try { open_records_db(cfg.record_store_path, false)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    defer rdb.close()
+
+    let local = try { store_status(rdb)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+
+    let total_pushed: u64 = 0u64
+    for l in local {
+        let rmax = find_remote_max(remote.view_of(), l.host, l.tag)
+        if l.max_idx <= rmax { continue }
+        let cursor = rmax + 1i64
+        while cursor <= l.max_idx {
+            let chunk = try { store_load_range(rdb, l.host, l.tag, cursor, 100i64)? } catch {
+                SqliteError { message, .. } => fail SyncError { message },
+            }
+            if chunk.len() == 0u64 { break }
+            let wire_recs: Vec<WireRecord> = []
+            let max_seen = cursor
+            for rec in chunk {
+                if rec.idx > max_seen { max_seen = rec.idx }
+                let wr = try { store_record_to_wire(rec)? } catch {
+                    CryptoError { message } => fail SyncError { message },
+                }
+                wire_recs.push(wr)
+            }
+            let body = encode_wire_records_json(wire_recs.view_of())
+            let post_rep = sync_http_request(http.Method.Post, "${base}/api/v0/record", .Some(token.clone()), .Some(body))?
+            if post_rep.status < 200u16 || post_rep.status >= 300u16 {
+                fail SyncError { message: "POST /api/v0/record returned HTTP ${post_rep.status}: ${post_rep.body}" }
+            }
+            total_pushed += wire_recs.len()
+            cursor = max_seen + 1i64
+        }
+    }
+    total_pushed
+}
+
+pub fn sync_pull_records(cfg: Config, token: str, force: bool) -> u64
+    needs { OpenSslNative, SqliteNative, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    fails { SyncError }
+{
+    let base = trim_trailing_slash(cfg.sync_address)
+    let status_rep = sync_http_request(http.Method.Get, "${base}/api/v0/record", .Some(token.clone()), .None)?
+    if status_rep.status < 200u16 || status_rep.status >= 300u16 {
+        fail SyncError { message: "GET /api/v0/record returned HTTP ${status_rep.status}" }
+    }
+    let remote = parse_remote_status_json(status_rep.body)?
+
+    ensure_parent_dir(cfg.record_store_path)
+    let rdb = try { open_records_db(cfg.record_store_path, false)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    defer rdb.close()
+
+    let local = try { store_status(rdb)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+
+    let total_pulled: u64 = 0u64
+    for r in remote {
+        let lmax = if force { -1i64 } else { find_local_max(local.view_of(), r.host, r.tag) }
+        if r.max_idx <= lmax { continue }
+        let start = lmax + 1i64
+        while start <= r.max_idx {
+            let url = "${base}/api/v0/record/next?host=${url_encode_component(r.host)}&tag=${url_encode_component(r.tag)}&start=${start}&count=100"
+            let rep = sync_http_request(http.Method.Get, url, .Some(token.clone()), .None)?
+            if rep.status < 200u16 || rep.status >= 300u16 {
+                fail SyncError { message: "GET /api/v0/record/next returned HTTP ${rep.status}" }
+            }
+            let wire_recs = parse_wire_records_json(rep.body)?
+            if wire_recs.len() == 0u64 { break }
+            let store_recs: Vec<StoreRecord> = []
+            let max_seen = start
+            for wr in wire_recs {
+                if wr.idx > max_seen { max_seen = wr.idx }
+                let sr = try { wire_record_to_store(wr)? } catch {
+                    CryptoError { message } => fail SyncError { message },
+                }
+                store_recs.push(sr)
+            }
+            let added = try { store_insert_batch(rdb, store_recs.view_of())? } catch {
+                SqliteError { message, .. } => fail SyncError { message },
+            }
+            total_pulled += added
+            start = max_seen + 1i64
+        }
+    }
+    total_pulled
+}
+
+pub fn run_store_push(cfg: Config) -> u8
+    needs { OpenSslNative, SqliteNative, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+{
+    let .Some(tok) = read_session_token(cfg) else {
+        std.sys.Stdio.eprintln("batuin store push: not logged in")
+        return 1u8
+    }
+    let pushed = try { sync_push_records(cfg, tok)? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin store push: ${message}")
+            return 1u8
+        },
+    }
+    io_println("Pushed ${pushed} records")
+    0u8
+}
+
+pub fn run_store_pull(cfg: Config, force: bool) -> u8
+    needs { OpenSslNative, SqliteNative, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+{
+    let .Some(tok) = read_session_token(cfg) else {
+        std.sys.Stdio.eprintln("batuin store pull: not logged in")
+        return 1u8
+    }
+    let pulled = try { sync_pull_records(cfg, tok, force)? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin store pull: ${message}")
+            return 1u8
+        },
+    }
+    io_println("Pulled ${pulled} records")
+    0u8
+}
+
+pub fn run_sync(cfg: Config, force: bool) -> u8
+    needs { OpenSslNative, SodiumNative, SqliteNative, SysNative, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+{
+    let .Some(tok) = read_session_token(cfg) else {
+        std.sys.Stdio.eprintln("batuin sync: not logged in (run `batuin login` or `batuin register` first)")
+        return 1u8
+    }
+    let pushed = try { sync_push_records(cfg, tok)? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin sync push failed: ${message}")
+            return 1u8
+        },
+    }
+    let pulled = try { sync_pull_records(cfg, tok, force)? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin sync pull failed: ${message}")
+            return 1u8
+        },
+    }
+    if pulled > 0u64 || force {
+        let rc = run_store_rebuild(cfg, "history")
+        if rc != 0u8 { return rc }
+    }
+    io_println("Sync complete: ${pushed} uploaded, ${pulled} downloaded")
+    0u8
+}

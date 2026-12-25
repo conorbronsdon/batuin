@@ -1,0 +1,165 @@
+/// Real OpenSSL 3.x `http.Tls` transport layer via `csrc/batuin_openssl.c` (`libssl.so` / `libcrypto.so`).
+/// Replaces Blood's pre-alpha `pkg/tls` completely for Sync v2 HTTPS.
+namespace batuin
+
+pub extern service OpenSslNative {
+    fn connect_start(
+        fd: i32,
+        host: [u8],
+        alpn_h2: i32,
+        timeout_ms: u64,
+        mut out_slot: u32,
+        mut out_gen: u32,
+    ) -> i32 = "batuin_tls_connect_start"
+
+    fn handshake_within(slot: u32, gen: u32, timeout_ns: i64, mut out_alpn: i32) -> i32 = "batuin_tls_handshake_within"
+    fn read_within(slot: u32, gen: u32, mut buf: [u8], timeout_ns: i64, mut out_n: u64) -> i32 = "batuin_tls_read_within"
+    fn write_within(slot: u32, gen: u32, buf: [u8], timeout_ns: i64, mut out_n: u64) -> i32 = "batuin_tls_write_within"
+    fn close(slot: u32, gen: u32) = "batuin_tls_close"
+    fn last_error(slot: u32, gen: u32, mut dst: [u8], mut out_len: u64) = "batuin_tls_last_error"
+}
+
+priv fn openssl_err_str(slot: u32, gen: u32) -> str needs { OpenSslNative } {
+    let buf: [u8; 256] = [0u8; 256]
+    let n: u64 = 0u64
+    OpenSslNative.last_error(slot, gen, mut buf[0..256], mut n)
+    try { std.text.from_utf8_slice(buf[0..n])? } catch { std.Malformed { .. } => "openssl error" }
+}
+
+priv fn make_tls_client_error(url: str, kind: http.TlsErrorKind, detail: str) -> http.ClientError {
+    http.ClientError.Request {
+        method: http.Method.Get,
+        url: url.clone(),
+        kind: http.RequestError.Tls { kind, detail: detail.clone() },
+    }
+}
+
+priv fn alpn_from_i32(v: i32) -> http.TlsAlpn {
+    if v == 2i32 { http.TlsAlpn.H2 }
+    else if v == 1i32 { http.TlsAlpn.Http11 }
+    else { http.TlsAlpn.None }
+}
+
+priv fn timeout_ns_to_i64(t: Option<u64>) -> i64 {
+    match t {
+        .Some(v) => v.to_i64(),
+        .None => -1i64,
+    }
+}
+
+pub layer OpenSslTls(cap: http.TlsMintCap): http.Tls needs { OpenSslNative } {
+    fn connect(fd_raw_or_token: u64, config: http.TlsConnectConfig) -> http.TlsOpened fails { http.ClientError } {
+        let fd = fd_raw_or_token.to_i32()
+        let host_bytes: [u8] = config.server_name
+        let slot: u32 = 0u32
+        let gen: u32 = 0u32
+        let rc = OpenSslNative.connect_start(
+            fd,
+            host_bytes,
+            if config.alpn_h2 { 1i32 } else { 0i32 },
+            config.timeout_ms,
+            mut slot,
+            mut gen,
+        )
+        if rc != 0i32 {
+            fail make_tls_client_error(config.server_name, http.TlsErrorKind.Handshake, "openssl init failed (rc=${rc})")
+        }
+        let tns: i64 = if config.timeout_ms > 0u64 { (config.timeout_ms * 1_000_000u64).to_i64() } else { 30_000_000_000i64 }
+        let alpn_code: i32 = 0i32
+        let hrc = OpenSslNative.handshake_within(slot, gen, tns, mut alpn_code)
+        if hrc != 1i32 {
+            let detail = openssl_err_str(slot, gen)
+            OpenSslNative.close(slot, gen)
+            if hrc == 0i32 {
+                fail http.ClientError.Request {
+                    method: http.Method.Get,
+                    url: config.server_name.clone(),
+                    kind: http.RequestError.Timeout { phase: http.TimeoutPhase.Connect },
+                }
+            }
+            fail make_tls_client_error(config.server_name, http.TlsErrorKind.Handshake, detail)
+        }
+        http.TlsOpened {
+            stream: http.TlsStream.mint(cap, slot, gen),
+            alpn: alpn_from_i32(alpn_code),
+        }
+    }
+
+    fn connect_start(fd_raw_or_token: u64, config: http.TlsConnectConfig) -> http.TlsStream fails { http.ClientError } {
+        let fd = fd_raw_or_token.to_i32()
+        let host_bytes: [u8] = config.server_name
+        let slot: u32 = 0u32
+        let gen: u32 = 0u32
+        let rc = OpenSslNative.connect_start(
+            fd,
+            host_bytes,
+            if config.alpn_h2 { 1i32 } else { 0i32 },
+            config.timeout_ms,
+            mut slot,
+            mut gen,
+        )
+        if rc != 0i32 {
+            fail make_tls_client_error(config.server_name, http.TlsErrorKind.Handshake, "openssl connect_start failed (rc=${rc})")
+        }
+        http.TlsStream.mint(cap, slot, gen)
+    }
+
+    fn handshake_within(s: http.TlsStream, timeout_ns: Option<u64>) -> Option<http.TlsAlpn> fails { http.ClientError } {
+        let .Some((slot, gen)) = http.TlsStream.parts(cap, s) else {
+            fail make_tls_client_error("", http.TlsErrorKind.Protocol, "foreign tls stream")
+        }
+        let alpn_code: i32 = 0i32
+        let rc = OpenSslNative.handshake_within(slot, gen, timeout_ns_to_i64(timeout_ns), mut alpn_code)
+        if rc == 1i32 { return .Some(alpn_from_i32(alpn_code)) }
+        if rc == 0i32 { return .None }
+        let detail = openssl_err_str(slot, gen)
+        fail make_tls_client_error("", http.TlsErrorKind.Handshake, detail)
+    }
+
+    fn read_within(s: http.TlsStream, max_bytes: u64, timeout_ns: Option<u64>) -> Option<Vec<u8>> fails { http.ClientError } {
+        let .Some((slot, gen)) = http.TlsStream.parts(cap, s) else {
+            fail make_tls_client_error("", http.TlsErrorKind.Protocol, "foreign tls stream")
+        }
+        if max_bytes == 0u64 { return .Some([]) }
+        let cap_n = std.num.min(max_bytes, 65536u64)
+        let buf: Vec<u8> = Vec.with_capacity(cap_n)
+        for _i in 0u64..cap_n { buf.push(0u8) }
+        let n_read: u64 = 0u64
+        let rc = OpenSslNative.read_within(slot, gen, mut buf.items.slice_mut(0u64, cap_n), timeout_ns_to_i64(timeout_ns), mut n_read)
+        if rc == 0i32 { return .None }
+        if rc < 0i32 {
+            let detail = openssl_err_str(slot, gen)
+            fail make_tls_client_error("", http.TlsErrorKind.Closed, detail)
+        }
+        buf.truncate(n_read)
+        .Some(buf)
+    }
+
+    fn write_some_within(s: http.TlsStream, data: [u8], timeout_ns: Option<u64>) -> Option<u64> fails { http.ClientError } {
+        let .Some((slot, gen)) = http.TlsStream.parts(cap, s) else {
+            fail make_tls_client_error("", http.TlsErrorKind.Protocol, "foreign tls stream")
+        }
+        if data.len() == 0u64 { return .Some(0u64) }
+        let n_written: u64 = 0u64
+        let rc = OpenSslNative.write_within(slot, gen, data, timeout_ns_to_i64(timeout_ns), mut n_written)
+        if rc == 0i32 { return .None }
+        if rc < 0i32 {
+            let detail = openssl_err_str(slot, gen)
+            fail make_tls_client_error("", http.TlsErrorKind.Closed, detail)
+        }
+        .Some(n_written)
+    }
+
+    fn peer_info(s: http.TlsStream) -> http.TlsPeerInfo fails { http.ClientError } {
+        let .Some((_slot, _gen)) = http.TlsStream.parts(cap, s) else {
+            fail make_tls_client_error("", http.TlsErrorKind.Protocol, "foreign tls stream")
+        }
+        http.TlsPeerInfo { server_name: "", alpn: http.TlsAlpn.Http11 }
+    }
+
+    fn close(move s: http.TlsStream) {
+        if http.TlsStream.unpack(cap, move s) is .Some((slot, gen)) {
+            OpenSslNative.close(slot, gen)
+        }
+    }
+}

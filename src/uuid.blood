@@ -1,0 +1,63 @@
+/// RFC 9562 UUIDv7 generator backed by libsodium CSPRNG and wall clock.
+namespace batuin
+
+priv const HEX_LOWER: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+]
+
+priv fn push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
+    out.push_byte(HEX_LOWER[(b >> 4u8).to_u64()])
+    out.push_byte(HEX_LOWER[(b & 0x0fu8).to_u64()])
+}
+
+priv fn uuid_v7_bytes() -> [u8; 16] needs { SysNative, SodiumNative } {
+    let now_ns = SysNative.wall_time_ns()
+    let ms: u64 = if now_ns > 0i64 { (now_ns / 1_000_000i64).to_u64() } else { 0u64 }
+    let rand: [u8; 10] = [0u8; 10]
+    let _ = SodiumNative.random(mut rand[0..10])
+
+    let b: [u8; 16] = [0u8; 16]
+    b[0] = ((ms >> 40u64) & 0xffu64).to_u8()
+    b[1] = ((ms >> 32u64) & 0xffu64).to_u8()
+    b[2] = ((ms >> 24u64) & 0xffu64).to_u8()
+    b[3] = ((ms >> 16u64) & 0xffu64).to_u8()
+    b[4] = ((ms >> 8u64) & 0xffu64).to_u8()
+    b[5] = (ms & 0xffu64).to_u8()
+    // Version 7
+    b[6] = (0x70u8 | (rand[0] & 0x0fu8))
+    b[7] = rand[1]
+    // Variant RFC 4122 (10xxxxxx)
+    b[8] = (0x80u8 | (rand[2] & 0x3fu8))
+    b[9] = rand[3]
+    b[10] = rand[4]
+    b[11] = rand[5]
+    b[12] = rand[6]
+    b[13] = rand[7]
+    b[14] = rand[8]
+    b[15] = rand[9]
+    b
+}
+
+/// 32-char lowercase hex UUIDv7 (used for `history.id` and `batuin uuid`).
+pub fn uuid_v7_compact() -> str needs { SysNative, SodiumNative } {
+    let b = uuid_v7_bytes()
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    for i in 0u64..16u64 {
+        push_hex_byte(mut out, b[i])
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "00000000000070008000000000000000" }
+}
+
+/// 36-char hyphenated lowercase hex UUIDv7 (used for `records.db` `store.id` and `store.host`).
+pub fn uuid_v7_hyphenated() -> str needs { SysNative, SodiumNative } {
+    let b = uuid_v7_bytes()
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    for i in 0u64..16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
+            out.push_byte('-')
+        }
+        push_hex_byte(mut out, b[i])
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "00000000-0000-7000-8000-000000000000" }
+}

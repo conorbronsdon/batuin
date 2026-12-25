@@ -1,0 +1,49 @@
+Package {
+    name: "batuin"
+    src: "src"
+    entry: "batuin.main"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
+    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Tty, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "msgpack", source: .Blood }
+        Dep { name: "toml", source: .Blood }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+    grants: [
+        Grant { via: ["http", "schedule"], caps: [.Clock] }
+        Grant { via: ["http", "tls"], caps: [.Fs] }
+        Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "batuin_sqlite_*",
+            "batuin_sodium_*",
+            "batuin_tls_*",
+            "batuin_sys_*",
+        ]
+        linux: Link {
+            c_sources: [
+                "csrc/batuin_sqlite.c",
+                "csrc/batuin_sodium.c",
+                "csrc/batuin_openssl.c",
+                "csrc/batuin_sys.c",
+            ]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-D_POSIX_C_SOURCE=200809L"]
+            libs: ["sqlite3", "sodium", "ssl", "crypto"]
+        }
+        macos: Link {
+            c_sources: [
+                "csrc/batuin_sqlite.c",
+                "csrc/batuin_sodium.c",
+                "csrc/batuin_openssl.c",
+                "csrc/batuin_sys.c",
+            ]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-I/opt/homebrew/include", "-I/usr/local/include"]
+            libs: ["sqlite3", "sodium", "ssl", "crypto"]
+            ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
+        }
+    }
+}

@@ -1,0 +1,701 @@
+/// Interactive Ctrl+R fuzzy search TUI built on Blood 1st-party `pkg/tui` + `pkg/fuzzy`.
+/// Pure MIT clean-room implementation.
+namespace batuin
+
+@derive(std.Eq, std.Show, Copy)
+pub enum TuiMsg {
+    Noop,
+}
+
+@derive(std.Eq, std.Show)
+pub enum TuiOutcome {
+    Cancel,
+    Execute { cmd: str },
+    Edit { cmd: str },
+}
+
+pub struct BatuinTuiState {
+    pub table: HistoryTable,
+    pub engine: SearchEngine,
+    pub hits: Vec<SearchHit>,
+    pub query: str,
+    pub cursor: u64,
+    pub selected: u64,
+    pub scroll_top: u64,
+    pub filter_mode: FilterMode,
+    pub search_mode: SearchMode,
+    pub host_filter: str,
+    pub session_filter: str,
+    pub cwd_filter: str,
+    pub workspace_root: str,
+    pub has_workspace: bool,
+    pub now_ns: i64,
+    pub tz_offset_secs: i64,
+    pub last_query_us: u64,
+    pub show_preview: bool,
+    pub exit_mode: str,
+    pub initial_query: str,
+    pub outcome: TuiOutcome,
+    pub deleted_rows: Vec<u64>,
+    pub deleted_ids: Vec<str>,
+    pub status_msg: str,
+}
+
+priv const TUI_RESULT_LIMIT: u64 = 1000u64
+
+pub fn BatuinTuiState.new(
+    move table: HistoryTable,
+    initial_query: str,
+    filter_mode: FilterMode,
+    search_mode: SearchMode,
+    host_filter: str,
+    session_filter: str,
+    cwd_filter: str,
+    workspace_root: str,
+    has_workspace: bool,
+    now_ns: i64,
+    tz_offset_secs: i64,
+    show_preview: bool,
+    exit_mode: str,
+) -> BatuinTuiState needs { SysNative } {
+    let q = initial_query.clone()
+    let cur = q.len()
+    let st = BatuinTuiState {
+        table,
+        engine: SearchEngine.new(),
+        hits: [],
+        query: q,
+        cursor: cur,
+        selected: 0u64,
+        scroll_top: 0u64,
+        filter_mode,
+        search_mode,
+        host_filter: host_filter.clone(),
+        session_filter: session_filter.clone(),
+        cwd_filter: cwd_filter.clone(),
+        workspace_root: workspace_root.clone(),
+        has_workspace,
+        now_ns,
+        tz_offset_secs,
+        last_query_us: 0u64,
+        show_preview,
+        exit_mode: exit_mode.clone(),
+        initial_query: initial_query.clone(),
+        outcome: TuiOutcome.Cancel,
+        deleted_rows: [],
+        deleted_ids: [],
+        status_msg: "",
+    }
+    st.requery()
+    st
+}
+
+priv fn is_row_deleted(deleted_rows: [u64], row: u64) -> bool {
+    for r in deleted_rows {
+        if r == row { return true }
+    }
+    false
+}
+
+pub fn BatuinTuiState.requery(mut s: BatuinTuiState) needs { SysNative } {
+    let t0 = sys_wall_time_ns()
+    let raw_hits = s.engine.search_table(
+        s.table,
+        s.query,
+        s.search_mode,
+        s.filter_mode,
+        s.host_filter,
+        s.session_filter,
+        s.cwd_filter,
+        s.workspace_root,
+        TUI_RESULT_LIMIT,
+    )
+    if s.deleted_rows.len() > 0u64 {
+        let filtered: Vec<SearchHit> = Vec.with_capacity(raw_hits.len())
+        for h in raw_hits {
+            if !is_row_deleted(s.deleted_rows.view_of(), h.row) {
+                filtered.push(h)
+            }
+        }
+        s.hits = filtered
+    } else {
+        s.hits = raw_hits
+    }
+    let t1 = sys_wall_time_ns()
+    s.last_query_us = if t1 > t0 { ((t1 - t0) / 1000i64).to_u64() } else { 0u64 }
+    s.selected = 0u64
+    s.scroll_top = 0u64
+}
+
+priv fn prev_utf8_boundary(s: str, pos: u64) -> u64 {
+    if pos == 0u64 { return 0u64 }
+    let b: [u8] = s
+    let p = if pos > b.len() { b.len() } else { pos }
+    p -= 1u64
+    while p > 0u64 && (b[p] & 0xc0u8) == 0x80u8 {
+        p -= 1u64
+    }
+    p
+}
+
+priv fn next_utf8_boundary(s: str, pos: u64) -> u64 {
+    let b: [u8] = s
+    let n = b.len()
+    if pos >= n { return n }
+    let p = pos + 1u64
+    while p < n && (b[p] & 0xc0u8) == 0x80u8 {
+        p += 1u64
+    }
+    p
+}
+
+priv fn insert_scalar_at(s: str, pos: u64, cp: u32) -> (str, u64) {
+    let b: [u8] = s
+    let p = if pos > b.len() { b.len() } else { pos }
+    let out = std.bytes.Bytes.with_capacity(b.len() + 4u64)
+    out.push_bytes(b[0..p])
+    let _ = out.push_scalar(cp)
+    let new_pos = out.len()
+    out.push_bytes(b[p..b.len()])
+    let ns = try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+    (ns, new_pos)
+}
+
+priv fn delete_range(s: str, start: u64, end: u64) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let a = if start > n { n } else { start }
+    let e = if end > n { n } else { end }
+    if a >= e { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(n - (e - a))
+    out.push_bytes(b[0..a])
+    out.push_bytes(b[e..n])
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn format_us_ms(us: u64) -> str {
+    let ms_whole = us / 1000u64
+    let ms_tenth = (us % 1000u64) / 100u64
+    "${ms_whole}.${ms_tenth}ms"
+}
+
+priv fn pad_right_fixed(s: str, width: u64) -> str {
+    let n = s.len()
+    if n >= width { return s[0..width].clone() }
+    let out = std.bytes.Bytes.with_capacity(width)
+    out.push_str(s)
+    for _i in 0u64..(width - n) { out.push_byte(' ') }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn single_line_cmd(cmd: str) -> str {
+    let b: [u8] = cmd
+    let has_nl = false
+    for i in 0u64..b.len() {
+        if b[i] == '\n' || b[i] == '\r' || b[i] == '\t' { has_nl = true; break }
+    }
+    if !has_nl { return cmd.clone() }
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == '\n' || c == '\r' || c == '\t' {
+            out.push_byte(' ')
+        } else {
+            out.push_byte(c)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => cmd.clone() }
+}
+
+/// Renders one frame of the interactive history search TUI into `v`.
+pub fn draw_batuin_tui(s: BatuinTuiState, mut v: tui.View<TuiMsg>) {
+    let th = v.theme.clone()
+    let total_rows = v.rows.to_u64()
+    let preview_h: u64 = if s.show_preview && total_rows >= 9u64 { 2u64 } else { 0u64 }
+    // Header(1) + Divider(1) + List(fill) + Preview(0 or 2) + Prompt(1) + Footer(1)
+    let chrome: u64 = 4u64 + preview_h
+    let list_rows: u64 = if total_rows > chrome { total_rows - chrome } else { 1u64 }
+
+    let root = v.open_col(tui.Box { width: .Fill, height: .Fill, background: th.base })
+    defer v.end(move root)
+
+    // 1. Header bar
+    let hdr = v.open_row(tui.Box {
+        width: .Fill,
+        height: tui.Sizing.fixed(1u16),
+        gap: 1u8,
+        align: .Center,
+        background: th.raised,
+        padding: tui.Insets.x(1u8),
+    })
+    v.text("batuin", tui.TextOptions { foreground: th.accent.foreground, bold: true })
+    v.badge(filter_mode_name(s.filter_mode), tui.Style { foreground: th.base, background: th.accent.foreground, bold: true })
+    v.badge(search_mode_name(s.search_mode), tui.Style { foreground: th.title.foreground, background: th.sunken })
+    v.text("${s.hits.len()}/${s.table.rows}", tui.TextOptions { foreground: th.quiet.foreground })
+    v.text(format_us_ms(s.last_query_us), tui.TextOptions { foreground: th.faint.foreground })
+    if s.status_msg.len() > 0u64 {
+        v.text(s.status_msg, tui.TextOptions { foreground: th.warn.foreground })
+    }
+    v.end(move hdr)
+
+    // 2. Divider
+    v.divider(tui.DividerOptions { foreground: th.border })
+
+    // 3. Virtualized result list (O(list_rows) work per frame)
+    let list_box = v.open_col(tui.Box { width: .Fill, height: .Fill, clip: true })
+    if s.hits.len() == 0u64 {
+        v.text("  No matching history entries", tui.TextOptions { foreground: th.quiet.foreground, italic: true })
+    } else {
+        let top = s.scroll_top
+        if s.selected < top { top = s.selected }
+        if s.selected >= top + list_rows { top = s.selected + 1u64 - list_rows }
+        let end_idx = std.num.min(top + list_rows, s.hits.len())
+        for idx in top..end_idx {
+            let hit = s.hits[idx]
+            let is_sel = idx == s.selected
+            let row_bg = if is_sel { th.selected } else { tui.Color.default() }
+            let row_g = v.open_row(tui.Box {
+                width: .Fill,
+                height: tui.Sizing.fixed(1u16),
+                gap: 1u8,
+                background: row_bg,
+            })
+            let marker = if is_sel { ">" } else { " " }
+            let marker_fg = if is_sel { th.accent.foreground } else { th.faint.foreground }
+            v.text(marker, tui.TextOptions { foreground: marker_fg, background: row_bg, bold: is_sel })
+
+            let rel = pad_right_fixed(format_relative_ns(s.now_ns, s.table.timestamp(hit.row)), 8u64)
+            v.text(rel, tui.TextOptions { foreground: th.quiet.foreground, background: row_bg })
+
+            let dur = pad_right_fixed(format_duration_ns(s.table.duration(hit.row)), 6u64)
+            v.text(dur, tui.TextOptions { foreground: th.faint.foreground, background: row_bg })
+
+            let exit_c = s.table.exit_code(hit.row)
+            let exit_s = if exit_c == 0i64 { " ok " } else { " ${exit_c} " }
+            let exit_fg = if exit_c == 0i64 { th.ok.foreground } else { th.danger.foreground }
+            v.text(exit_s, tui.TextOptions { foreground: exit_fg, background: row_bg })
+
+            let cmd_one = single_line_cmd(s.table.cmd_str(hit.row))
+            let cmd_fg = if is_sel { th.title.foreground } else { th.text.foreground }
+            v.text_untrusted(cmd_one, tui.TextOptions {
+                foreground: cmd_fg,
+                background: row_bg,
+                width: .Fill,
+                bold: is_sel,
+            })
+            v.end(move row_g)
+        }
+    }
+    v.end(move list_box)
+
+    // 4. Optional preview pane
+    if preview_h > 0u64 {
+        let pv = v.open_col(tui.Box {
+            width: .Fill,
+            height: tui.Sizing.fixed(2u16),
+            background: th.sunken,
+            padding: tui.Insets.x(1u8),
+        })
+        if s.hits.len() > 0u64 && s.selected < s.hits.len() {
+            let row_i = s.hits[s.selected].row
+            let ts_str = format_timestamp_ns(s.table.timestamp(row_i), s.tz_offset_secs)
+            let cwd_s = s.table.cwd_str(row_i)
+            let dur_s = format_duration_ns(s.table.duration(row_i))
+            let exit_c = s.table.exit_code(row_i)
+            v.text_untrusted("${ts_str} | ${dur_s} | exit:${exit_c} | ${cwd_s}", tui.TextOptions {
+                foreground: th.quiet.foreground,
+                background: th.sunken,
+                width: .Fill,
+            })
+            v.text_untrusted(single_line_cmd(s.table.cmd_str(row_i)), tui.TextOptions {
+                foreground: th.text.foreground,
+                background: th.sunken,
+                width: .Fill,
+            })
+        } else {
+            v.text(" ", tui.TextOptions { background: th.sunken })
+            v.text(" ", tui.TextOptions { background: th.sunken })
+        }
+        v.end(move pv)
+    }
+
+    // 5. Search input prompt
+    let prompt_g = v.open_row(tui.Box {
+        width: .Fill,
+        height: tui.Sizing.fixed(1u16),
+        gap: 1u8,
+        background: th.raised,
+        padding: tui.Insets.x(1u8),
+    })
+    v.text(">", tui.TextOptions { foreground: th.accent.foreground, background: th.raised, bold: true })
+    let qb: [u8] = s.query
+    let cpos = if s.cursor > qb.len() { qb.len() } else { s.cursor }
+    let before = s.query[0..cpos]
+    let after = s.query[cpos..qb.len()]
+    v.text_untrusted("${before}_${after}", tui.TextOptions {
+        foreground: th.title.foreground,
+        background: th.raised,
+        width: .Fill,
+    })
+    v.end(move prompt_g)
+
+    // 6. Footer key hints
+    let ftr = v.open_row(tui.Box {
+        width: .Fill,
+        height: tui.Sizing.fixed(1u16),
+        background: th.base,
+        padding: tui.Insets.x(1u8),
+    })
+    v.text("Enter:run  Tab:edit  Ctrl+R:filter  Ctrl+S:mode  Ctrl+D:del  Esc:quit", tui.TextOptions {
+        foreground: th.faint.foreground,
+    })
+    v.end(move ftr)
+}
+
+/// Processes one decoded terminal input event and mutates `s`.
+pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action needs { SysNative } {
+    let terminal.Event.Key { code, mods, kind, .. } = ev else {
+        return tui.Action.None
+    }
+    if kind == terminal.KEY_RELEASE { return tui.Action.None }
+
+    let ctrl = (mods & terminal.MOD_CTRL) != 0u8
+    let alt = (mods & terminal.MOD_ALT) != 0u8
+
+    // Exit / cancel
+    if code == terminal.KEY_ESCAPE || (ctrl && (code == 99u32 || code == 67u32 || code == 103u32)) {
+        if s.exit_mode == "return-query" && s.query.len() > 0u64 {
+            s.outcome = TuiOutcome.Edit { cmd: s.query.clone() }
+        } else {
+            s.outcome = TuiOutcome.Cancel
+        }
+        return tui.Action.Quit
+    }
+
+    // Enter -> execute selected command
+    if code == terminal.KEY_ENTER {
+        if s.hits.len() > 0u64 && s.selected < s.hits.len() {
+            let cmd = s.table.cmd_str(s.hits[s.selected].row)
+            s.outcome = TuiOutcome.Execute { cmd }
+        } else if s.query.len() > 0u64 {
+            s.outcome = TuiOutcome.Execute { cmd: s.query.clone() }
+        } else {
+            s.outcome = TuiOutcome.Cancel
+        }
+        return tui.Action.Quit
+    }
+
+    // Tab -> insert selected command into shell buffer without running
+    if code == terminal.KEY_TAB {
+        if s.hits.len() > 0u64 && s.selected < s.hits.len() {
+            let cmd = s.table.cmd_str(s.hits[s.selected].row)
+            s.outcome = TuiOutcome.Edit { cmd }
+        } else {
+            s.outcome = TuiOutcome.Cancel
+        }
+        return tui.Action.Quit
+    }
+
+    // Ctrl+R -> cycle filter mode
+    if ctrl && (code == 114u32 || code == 82u32) {
+        s.filter_mode = next_filter_mode(s.filter_mode, s.has_workspace)
+        s.status_msg = ""
+        s.requery()
+        return tui.Action.Redraw
+    }
+
+    // Ctrl+S -> cycle search mode
+    if ctrl && (code == 115u32 || code == 83u32) {
+        s.search_mode = next_search_mode(s.search_mode)
+        s.status_msg = ""
+        s.requery()
+        return tui.Action.Redraw
+    }
+
+    // Ctrl+D -> delete selected entry
+    if ctrl && (code == 100u32 || code == 68u32) {
+        if s.hits.len() > 0u64 && s.selected < s.hits.len() {
+            let row_i = s.hits[s.selected].row
+            let id = s.table.id_str(row_i)
+            s.deleted_rows.push(row_i)
+            s.deleted_ids.push(id)
+            // Remove selected hit in-place
+            let next_hits: Vec<SearchHit> = Vec.with_capacity(s.hits.len())
+            for i in 0u64..s.hits.len() {
+                if i != s.selected { next_hits.push(s.hits[i]) }
+            }
+            s.hits = next_hits
+            if s.selected >= s.hits.len() && s.hits.len() > 0u64 {
+                s.selected = s.hits.len() - 1u64
+            }
+            s.status_msg = "deleted 1 entry"
+            return tui.Action.Redraw
+        }
+        return tui.Action.None
+    }
+
+    // Navigation: Up / Ctrl+P / Ctrl+K
+    if code == terminal.KEY_UP || (ctrl && (code == 112u32 || code == 107u32)) {
+        if s.selected > 0u64 {
+            s.selected -= 1u64
+            if s.selected < s.scroll_top { s.scroll_top = s.selected }
+            return tui.Action.Redraw
+        }
+        return tui.Action.None
+    }
+
+    // Navigation: Down / Ctrl+N / Ctrl+J
+    if code == terminal.KEY_DOWN || (ctrl && (code == 110u32 || code == 106u32)) {
+        if s.hits.len() > 0u64 && s.selected + 1u64 < s.hits.len() {
+            s.selected += 1u64
+            return tui.Action.Redraw
+        }
+        return tui.Action.None
+    }
+
+    // Page Up / Page Down
+    if code == terminal.KEY_PAGE_UP {
+        if s.selected >= 10u64 { s.selected -= 10u64 } else { s.selected = 0u64 }
+        if s.selected < s.scroll_top { s.scroll_top = s.selected }
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_PAGE_DOWN {
+        if s.hits.len() > 0u64 {
+            let next = s.selected + 10u64
+            s.selected = if next < s.hits.len() { next } else { s.hits.len() - 1u64 }
+            return tui.Action.Redraw
+        }
+        return tui.Action.None
+    }
+
+    // Query line editing
+    if code == terminal.KEY_LEFT {
+        s.cursor = prev_utf8_boundary(s.query, s.cursor)
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_RIGHT {
+        s.cursor = next_utf8_boundary(s.query, s.cursor)
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_HOME || (ctrl && code == 97u32) {
+        s.cursor = 0u64
+        return tui.Action.Redraw
+    }
+    if code == terminal.KEY_END || (ctrl && code == 101u32) {
+        s.cursor = s.query.len()
+        return tui.Action.Redraw
+    }
+    if ctrl && code == 117u32 {
+        // Ctrl+U: clear query
+        if s.query.len() > 0u64 {
+            s.query = ""
+            s.cursor = 0u64
+            s.status_msg = ""
+            s.requery()
+            return tui.Action.Redraw
+        }
+        return tui.Action.None
+    }
+    if ctrl && code == 119u32 {
+        // Ctrl+W: delete previous word
+        if s.cursor > 0u64 {
+            let qb: [u8] = s.query
+            let p = s.cursor
+            while p > 0u64 && qb[p - 1u64] == ' ' { p -= 1u64 }
+            while p > 0u64 && qb[p - 1u64] != ' ' { p -= 1u64 }
+            s.query = delete_range(s.query, p, s.cursor)
+            s.cursor = p
+            s.status_msg = ""
+            s.requery()
+            return tui.Action.Redraw
+        }
+        return tui.Action.None
+    }
+    if code == terminal.KEY_BACKSPACE {
+        if s.cursor > 0u64 {
+            let prev = prev_utf8_boundary(s.query, s.cursor)
+            s.query = delete_range(s.query, prev, s.cursor)
+            s.cursor = prev
+            s.status_msg = ""
+            s.requery()
+            return tui.Action.Redraw
+        }
+        return tui.Action.None
+    }
+    if code == terminal.KEY_DELETE {
+        if s.cursor < s.query.len() {
+            let next = next_utf8_boundary(s.query, s.cursor)
+            s.query = delete_range(s.query, s.cursor, next)
+            s.status_msg = ""
+            s.requery()
+            return tui.Action.Redraw
+        }
+        return tui.Action.None
+    }
+
+    // Printable Unicode character
+    if !ctrl && !alt && code >= 32u32 && code <= 0x10ffffu32 {
+        let (nq, nc) = insert_scalar_at(s.query, s.cursor, code)
+        s.query = nq
+        s.cursor = nc
+        s.status_msg = ""
+        s.requery()
+        return tui.Action.Redraw
+    }
+
+    tui.Action.None
+}
+
+/// Runs the live interactive Ctrl+R TUI, persists any deleted entries, and prints the selected
+/// command (`__atuin_accept__:<cmd>` or `<cmd>`) to stderr per Atuin's shell-hook protocol.
+pub fn run_interactive_search(
+    cfg: Config,
+    initial_query: str,
+    initial_filter: FilterMode,
+    initial_mode: SearchMode,
+    host_filter: str,
+    session_filter: str,
+    cwd_filter: str,
+) -> u8 needs {
+    SqliteNative, SodiumNative, SysNative,
+    std.sys.Env, std.sys.Fs, std.sys.Stdio,
+    terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
+} {
+    let bench_mode = std.sys.Env.var("BATUIN_BENCH_KEYSTROKES")
+    let t0_load = sys_wall_time_ns()
+    let db = try { open_history_db(cfg.db_path, true)? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin search -i: ${message}")
+            return 1u8
+        },
+    }
+    let want_dedup = match bench_mode {
+        .Some(bm) => bm != "full",
+        .None => true,
+    }
+    let table = try {
+        history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, want_dedup, 0u64)?
+    } catch {
+        SqliteError { message, .. } => {
+            db.close()
+            std.sys.Stdio.eprintln("batuin search -i: ${message}")
+            return 1u8
+        },
+    }
+    db.close()
+    let load_ns = sys_wall_time_ns() - t0_load
+    let row_count = table.rows
+
+    let ws_opt = if cfg.workspaces { find_workspace_root(cwd_filter) } else { Option<str>.None }
+    let has_ws = ws_opt.is_some()
+    let ws_root = ws_opt ?? ""
+    let now_ns = sys_wall_time_ns()
+    let tz_off = resolve_tz_offset_secs(cfg.timezone, now_ns / 1_000_000_000i64)
+
+    let state = BatuinTuiState.new(
+        move table,
+        initial_query,
+        initial_filter,
+        initial_mode,
+        host_filter,
+        session_filter,
+        cwd_filter,
+        ws_root,
+        has_ws,
+        now_ns,
+        tz_off,
+        cfg.show_preview,
+        cfg.exit_mode,
+    )
+
+    // Headless per-keystroke latency benchmark hook (prints ONLY numeric timings, never history text)
+    if bench_mode.is_some() {
+        let probes: [str; 24] = [
+            "g", "gi", "git", "git ", "git c", "git co", "git com", "git s", "git st", "git p",
+            "d", "do", "doc", "dock", "k", "ku", "kub", "py", "pyt", "s", "ss", "ssh", "cd", "",
+        ]
+        let app = tui.TestApp.new<TuiMsg>(120u16, 32u16)
+        let samples_us: Vec<i64> = Vec.with_capacity(24u64)
+        let sum_us: i64 = 0i64
+        for p in probes {
+            let ks_t0 = sys_wall_time_ns()
+            state.query = p.clone()
+            state.cursor = p.len()
+            state.requery()
+            let _ = app.draw({ mut v => draw_batuin_tui(state, mut v) })
+            let dt_us = (sys_wall_time_ns() - ks_t0) / 1000i64
+            samples_us.push(dt_us)
+            sum_us += dt_us
+        }
+        // Insertion sort for p50/p95/min/max
+        for i in 1u64..samples_us.len() {
+            let key = samples_us[i]
+            let j = i
+            while j > 0u64 && samples_us[j - 1u64] > key {
+                samples_us[j] = samples_us[j - 1u64]
+                j -= 1u64
+            }
+            samples_us[j] = key
+        }
+        let n = samples_us.len()
+        let min_us = samples_us[0]
+        let p50_us = samples_us[n / 2u64]
+        let p95_us = samples_us[(n * 95u64) / 100u64]
+        let max_us = samples_us[n - 1u64]
+        let avg_us = sum_us / n.to_i64()
+        let load_us = load_ns / 1000i64
+        io_println("bench_tui rows=${row_count} dedup=${want_dedup} load_us=${load_us} keystrokes=${n} min_us=${min_us} p50_us=${p50_us} p95_us=${p95_us} max_us=${max_us} avg_us=${avg_us}")
+        return 0u8
+    }
+
+    let use_inline = cfg.inline_height > 0u64 && cfg.inline_height < 65535u64
+    let rcfg = tui.RunConfig {
+        alt_screen: !use_inline,
+        inline_rows: if use_inline { cfg.inline_height.to_u16() } else { 0u16 },
+        mouse: false,
+        title: "batuin",
+    }
+    let rt = tui.Runtime.new<TuiMsg>(80u16, 24u16, ui.tokens.Theme.Dark, terminal.caps_from_env(), rcfg)
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<TuiMsg>(16u64)
+    defer std.sync.Channel.release(inbox)
+
+    let _rc = tui.run(
+        mut rt,
+        mut state,
+        rcfg,
+        wake,
+        inbox,
+        { mut s, mut v => draw_batuin_tui(s, mut v) },
+        { mut _s, move _msg => tui.Action.None },
+        { mut s, ev, _rx => handle_tui_event(mut s, ev) },
+    )
+
+    // Persist any deletions performed during the TUI session
+    if state.deleted_ids.len() > 0u64 {
+        let wdb_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, false)?) } catch { _ => .None }
+        if wdb_opt is .Some(wdb) {
+            defer wdb.close()
+            let del_ts = sys_wall_time_ns()
+            for did in state.deleted_ids {
+                let _ = try { history_soft_delete(wdb, did, del_ts)? } catch { _ => () }
+                if cfg.sync_records {
+                    let _ = try { store_append_history_delete(cfg, did)? } catch { _ => () }
+                }
+            }
+        }
+    }
+
+    match state.outcome {
+        TuiOutcome.Execute { cmd } => {
+            std.sys.Stdio.eprintln("__atuin_accept__:${cmd}")
+            0u8
+        },
+        TuiOutcome.Edit { cmd } => {
+            std.sys.Stdio.eprintln(cmd)
+            0u8
+        },
+        TuiOutcome.Cancel => 0u8,
+    }
+}

@@ -1,0 +1,244 @@
+/// Thin POSIX/OS FFI wrappers and date/time/duration formatting helpers.
+namespace batuin
+
+pub extern service SysNative {
+    fn wall_time_ns() -> i64 = "batuin_sys_wall_time_ns"
+    fn local_utc_offset_secs(epoch_secs: i64) -> i64 = "batuin_sys_local_utc_offset_secs"
+    fn hostname(mut dst: [u8], mut out_len: u64) -> i32 = "batuin_sys_hostname"
+    fn username(mut dst: [u8], mut out_len: u64) -> i32 = "batuin_sys_username"
+    fn cwd(mut dst: [u8], mut out_len: u64) -> i32 = "batuin_sys_cwd"
+    fn chmod_0600(path: [u8]) -> i32 = "batuin_sys_chmod_0600"
+    fn isatty_stdin() -> i32 = "batuin_sys_isatty_stdin"
+    fn isatty_stdout() -> i32 = "batuin_sys_isatty_stdout"
+}
+
+pub fn sys_wall_time_ns() -> i64 needs { SysNative } {
+    SysNative.wall_time_ns()
+}
+
+pub fn sys_local_offset_secs(epoch_secs: i64) -> i64 needs { SysNative } {
+    SysNative.local_utc_offset_secs(epoch_secs)
+}
+
+pub fn sys_hostname() -> str needs { SysNative } {
+    let buf: [u8; 256] = [0u8; 256]
+    let n: u64 = 0u64
+    let _ = SysNative.hostname(mut buf[0..256], mut n)
+    try { std.text.from_utf8_slice(buf[0..n])? } catch { std.Malformed { .. } => "localhost" }
+}
+
+pub fn sys_username() -> str needs { SysNative } {
+    let buf: [u8; 256] = [0u8; 256]
+    let n: u64 = 0u64
+    let _ = SysNative.username(mut buf[0..256], mut n)
+    try { std.text.from_utf8_slice(buf[0..n])? } catch { std.Malformed { .. } => "unknown" }
+}
+
+pub fn sys_host_user() -> str needs { SysNative, std.sys.Env } {
+    let host: str = match std.sys.Env.var("ATUIN_HOST_NAME") {
+        .Some(v) => if v.len() > 0u64 { v } else { sys_hostname() },
+        .None => sys_hostname(),
+    }
+    let user: str = match std.sys.Env.var("ATUIN_HOST_USER") {
+        .Some(v) => if v.len() > 0u64 { v } else { sys_username() },
+        .None => sys_username(),
+    }
+    "${host}:${user}"
+}
+
+pub fn sys_cwd() -> str needs { SysNative } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    let n: u64 = 0u64
+    let rc = SysNative.cwd(mut buf[0..4096], mut n)
+    if rc != 0i32 { return "/" }
+    try { std.text.from_utf8_slice(buf[0..n])? } catch { std.Malformed { .. } => "/" }
+}
+
+pub fn sys_chmod_0600(path: str) needs { SysNative } {
+    let b: [u8] = path
+    let _ = SysNative.chmod_0600(b)
+}
+
+pub fn sys_isatty_stdin() -> bool needs { SysNative } {
+    SysNative.isatty_stdin() != 0i32
+}
+
+pub fn sys_isatty_stdout() -> bool needs { SysNative } {
+    SysNative.isatty_stdout() != 0i32
+}
+
+pub fn io_print(s: str) needs { std.sys.Stdio } {
+    let b: [u8] = s
+    let _ = try { std.sys.Stdio.write_out(b)? } catch { _ => () }
+}
+
+pub fn io_println(s: str) needs { std.sys.Stdio } {
+    io_print("${s}\n")
+}
+
+priv fn push_2digit(mut out: std.bytes.Bytes, v: i64) {
+    let u = if v < 0i64 { 0u64 } else { v.to_u64() }
+    out.push_byte(48u8 + (u / 10u64 % 10u64).to_u8())
+    out.push_byte(48u8 + (u % 10u64).to_u8())
+}
+
+priv fn push_4digit(mut out: std.bytes.Bytes, v: i64) {
+    let u = if v < 0i64 { 0u64 } else { v.to_u64() }
+    out.push_byte(48u8 + (u / 1000u64 % 10u64).to_u8())
+    out.push_byte(48u8 + (u / 100u64 % 10u64).to_u8())
+    out.push_byte(48u8 + (u / 10u64 % 10u64).to_u8())
+    out.push_byte(48u8 + (u % 10u64).to_u8())
+}
+
+/// Howard Hinnant civil-from-days algorithm: formats Unix nanoseconds as `YYYY-MM-DD HH:MM:SS`.
+pub fn format_timestamp_ns(ts_ns: i64, tz_offset_secs: i64) -> str {
+    let secs = (ts_ns / 1_000_000_000i64) + tz_offset_secs
+    let days = secs / 86400i64
+    let rem = secs % 86400i64
+    if rem < 0i64 {
+        rem += 86400i64
+        days -= 1i64
+    }
+    let hour = rem / 3600i64
+    let min = (rem % 3600i64) / 60i64
+    let sec = rem % 60i64
+
+    let z = days + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year = if m <= 2i64 { y + 1i64 } else { y }
+
+    let out = std.bytes.Bytes.with_capacity(20u64)
+    push_4digit(mut out, year)
+    out.push_byte('-')
+    push_2digit(mut out, m)
+    out.push_byte('-')
+    push_2digit(mut out, d)
+    out.push_byte(' ')
+    push_2digit(mut out, hour)
+    out.push_byte(':')
+    push_2digit(mut out, min)
+    out.push_byte(':')
+    push_2digit(mut out, sec)
+    try { out.to_str()? } catch { std.Malformed { .. } => "1970-01-01 00:00:00" }
+}
+
+/// Formats a nanosecond duration compactly like Atuin (`42ms`, `1s`, `2m`, `3h`, `-1` -> `""`).
+pub fn format_duration_ns(dur_ns: i64) -> str {
+    if dur_ns < 0i64 { return "?" }
+    if dur_ns < 1_000_000i64 {
+        let us = dur_ns / 1_000i64
+        if us <= 0i64 { return "0ms" }
+        return "${us}us"
+    }
+    if dur_ns < 1_000_000_000i64 {
+        let ms = dur_ns / 1_000_000i64
+        return "${ms}ms"
+    }
+    let s = dur_ns / 1_000_000_000i64
+    if s < 60i64 { return "${s}s" }
+    let m = s / 60i64
+    let rs = s % 60i64
+    if m < 60i64 {
+        if rs == 0i64 { return "${m}m" }
+        return "${m}m${rs}s"
+    }
+    let h = m / 60i64
+    let rm = m % 60i64
+    if rm == 0i64 { return "${h}h" }
+    "${h}h${rm}m"
+}
+
+/// Formats relative elapsed time (e.g., `5s ago`, `3m ago`, `2h ago`, `4d ago`).
+pub fn format_relative_ns(now_ns: i64, ts_ns: i64) -> str {
+    let diff_s = (now_ns - ts_ns) / 1_000_000_000i64
+    if diff_s <= 0i64 { return "now" }
+    if diff_s < 60i64 { return "${diff_s}s ago" }
+    let m = diff_s / 60i64
+    if m < 60i64 { return "${m}m ago" }
+    let h = m / 60i64
+    if h < 24i64 { return "${h}h ago" }
+    let d = h / 24i64
+    if d < 365i64 { return "${d}d ago" }
+    let y = d / 365i64
+    "${y}y ago"
+}
+
+/// Parses ISO-8601 (`YYYY-MM-DD`, `YYYY-MM-DDTHH:MM:SS`, `YYYY-MM-DD HH:MM:SS`),
+/// Unix seconds/nanoseconds, or relative strings (`1h ago`, `7d ago`, `today`, `yesterday`) into Unix ns.
+pub fn parse_time_filter_ns(spec: str, now_ns: i64, tz_offset_secs: i64) -> Option<i64> {
+    let t = spec.trim()
+    if t.len() == 0u64 { return .None }
+    if t == "now" { return .Some(now_ns) }
+    if t == "today" {
+        let local_secs = (now_ns / 1_000_000_000i64) + tz_offset_secs
+        let day_start = (local_secs - (local_secs % 86400i64)) - tz_offset_secs
+        return .Some(day_start * 1_000_000_000i64)
+    }
+    if t == "yesterday" {
+        let local_secs = (now_ns / 1_000_000_000i64) + tz_offset_secs
+        let day_start = (local_secs - (local_secs % 86400i64)) - 86400i64 - tz_offset_secs
+        return .Some(day_start * 1_000_000_000i64)
+    }
+    // Check raw integer (seconds if < 1e12, ms if < 1e15, ns otherwise)
+    let raw_opt: Option<i64> = try { .Some(std.num.parse_i64(t)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+    if raw_opt is .Some(v) {
+        if v < 10_000_000_000i64 { return .Some(v * 1_000_000_000i64) }
+        if v < 10_000_000_000_000i64 { return .Some(v * 1_000_000i64) }
+        return .Some(v)
+    }
+    // Check relative suffix: Ns, Nm, Nh, Nd, Nw (optionally followed by " ago")
+    let trimmed_ago = if t.ends_with(" ago") { t[0..(t.len() - 4u64)].trim() } else { t }
+    if trimmed_ago.len() >= 2u64 {
+        let last_b = trimmed_ago.byte(trimmed_ago.len() - 1u64)
+        let num_part = trimmed_ago[0..(trimmed_ago.len() - 1u64)]
+        let n_opt: Option<i64> = try { .Some(std.num.parse_i64(num_part)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+        if n_opt is .Some(n) {
+            let mult: i64 = match last_b {
+                's' => 1i64,
+                'm' => 60i64,
+                'h' => 3600i64,
+                'd' => 86400i64,
+                'w' => 604800i64,
+                _ => 0i64,
+            }
+            if mult > 0i64 {
+                return .Some(now_ns - n * mult * 1_000_000_000i64)
+            }
+        }
+    }
+    // Check YYYY-MM-DD[T| HH:MM:SS]
+    if t.len() >= 10u64 && t.byte(4u64) == '-' && t.byte(7u64) == '-' {
+        let y_opt: Option<i64> = try { .Some(std.num.parse_i64(t[0..4])?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+        let m_opt: Option<i64> = try { .Some(std.num.parse_i64(t[5..7])?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+        let d_opt: Option<i64> = try { .Some(std.num.parse_i64(t[8..10])?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+        if y_opt is .Some(yr) && m_opt is .Some(mo) && d_opt is .Some(da) {
+            let hh: i64 = 0i64
+            let mm: i64 = 0i64
+            let ss: i64 = 0i64
+            if t.len() >= 19u64 && (t.byte(10u64) == 'T' || t.byte(10u64) == ' ') && t.byte(13u64) == ':' && t.byte(16u64) == ':' {
+                hh = try { std.num.parse_i64(t[11..13])? } catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+                mm = try { std.num.parse_i64(t[14..16])? } catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+                ss = try { std.num.parse_i64(t[17..19])? } catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+            }
+            let is_utc = t.ends_with("Z")
+            let y_adj = if mo <= 2i64 { yr - 1i64 } else { yr }
+            let era = if y_adj >= 0i64 { y_adj / 400i64 } else { (y_adj - 399i64) / 400i64 }
+            let yoe = y_adj - era * 400i64
+            let mp = if mo > 2i64 { mo - 3i64 } else { mo + 9i64 }
+            let doy = (153i64 * mp + 2i64) / 5i64 + da - 1i64
+            let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+            let days = era * 146097i64 + doe - 719468i64
+            let epoch_s = days * 86400i64 + hh * 3600i64 + mm * 60i64 + ss
+            if !is_utc { epoch_s -= tz_offset_secs }
+            return .Some(epoch_s * 1_000_000_000i64)
+        }
+    }
+    .None
+}

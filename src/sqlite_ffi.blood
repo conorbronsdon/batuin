@@ -1,0 +1,292 @@
+/// Safe Blood bindings over `libsqlite3.so` via `csrc/batuin_sqlite.c`.
+/// Zero `std.Unsafe` in Blood code.
+namespace batuin
+
+pub struct SqliteError {
+    pub code: i32,
+    pub message: str,
+}
+
+pub extern service SqliteNative {
+    fn open(path: [u8], readonly: i32, create: i32, mut out_rc: i32) -> Option<std.ffi.MutPtr<u8>> = "batuin_sqlite_open"
+    fn close(db: std.ffi.MutPtr<u8>) -> i32 = "batuin_sqlite_close"
+    fn exec(db: std.ffi.MutPtr<u8>, sql: [u8]) -> i32 = "batuin_sqlite_exec"
+    fn prepare(db: std.ffi.MutPtr<u8>, sql: [u8], mut out_rc: i32) -> Option<std.ffi.MutPtr<u8>> = "batuin_sqlite_prepare"
+    fn finalize(stmt: std.ffi.MutPtr<u8>) -> i32 = "batuin_sqlite_finalize"
+    fn reset(stmt: std.ffi.MutPtr<u8>) -> i32 = "batuin_sqlite_reset"
+    fn clear_bindings(stmt: std.ffi.MutPtr<u8>) -> i32 = "batuin_sqlite_clear_bindings"
+    fn bind_null(stmt: std.ffi.MutPtr<u8>, idx: i32) -> i32 = "batuin_sqlite_bind_null"
+    fn bind_i64(stmt: std.ffi.MutPtr<u8>, idx: i32, val: i64) -> i32 = "batuin_sqlite_bind_i64"
+    fn bind_text(stmt: std.ffi.MutPtr<u8>, idx: i32, s: [u8]) -> i32 = "batuin_sqlite_bind_text"
+    fn bind_blob(stmt: std.ffi.MutPtr<u8>, idx: i32, b: [u8]) -> i32 = "batuin_sqlite_bind_blob"
+    fn step(stmt: std.ffi.MutPtr<u8>) -> i32 = "batuin_sqlite_step"
+    fn changes(db: std.ffi.MutPtr<u8>) -> i64 = "batuin_sqlite_changes"
+    fn col_is_null(stmt: std.ffi.MutPtr<u8>, col: i32) -> i32 = "batuin_sqlite_col_is_null"
+    fn col_i64(stmt: std.ffi.MutPtr<u8>, col: i32) -> i64 = "batuin_sqlite_col_i64"
+    fn col_len(stmt: std.ffi.MutPtr<u8>, col: i32) -> u64 = "batuin_sqlite_col_len"
+    fn col_copy(stmt: std.ffi.MutPtr<u8>, col: i32, mut dst: [u8], mut out_len: u64) -> i32 = "batuin_sqlite_col_copy"
+    fn errmsg(db: std.ffi.MutPtr<u8>, mut dst: [u8], mut out_len: u64) -> i32 = "batuin_sqlite_errmsg"
+    fn version(mut dst: [u8], mut out_len: u64) -> i32 = "batuin_sqlite_version"
+    fn load_history(stmt: std.ffi.MutPtr<u8>, max_rows: u64, mut out_rows: u64, mut out_bytes: u64, mut out_rc: i32) -> Option<std.ffi.MutPtr<u8>> = "batuin_sqlite_load_history"
+    fn hbuf_copy(hbuf: std.ffi.MutPtr<u8>, mut meta: [i64], mut blob: [u8]) -> i32 = "batuin_sqlite_hbuf_copy"
+    fn hbuf_free(hbuf: std.ffi.MutPtr<u8>) = "batuin_sqlite_hbuf_free"
+}
+
+pub struct SqliteDb {
+    priv ptr: std.ffi.MutPtr<u8>,
+    priv open_flag: bool,
+}
+
+pub struct SqliteStmt {
+    priv ptr: std.ffi.MutPtr<u8>,
+    priv open_flag: bool,
+}
+
+pub fn sqlite_libversion() -> str needs { SqliteNative } {
+    let buf: [u8; 64] = [0u8; 64]
+    let n: u64 = 0u64
+    let _ = SqliteNative.version(mut buf[0..64], mut n)
+    try { std.text.from_utf8_slice(buf[0..n])? } catch { std.Malformed { .. } => "unknown" }
+}
+
+pub fn SqliteDb.open(path: str, readonly: bool, create: bool) -> SqliteDb needs { SqliteNative } fails { SqliteError } {
+    let pbytes: [u8] = path
+    let rc: i32 = 0i32
+    let ptr_opt = SqliteNative.open(pbytes, if readonly { 1i32 } else { 0i32 }, if create { 1i32 } else { 0i32 }, mut rc)
+    match ptr_opt {
+        .Some(p) => SqliteDb { ptr: p, open_flag: true },
+        .None => fail SqliteError { code: rc, message: "failed to open sqlite db '${path}' (rc=${rc})" },
+    }
+}
+
+pub fn SqliteDb.close(mut db: SqliteDb) needs { SqliteNative } {
+    if db.open_flag {
+        let _ = SqliteNative.close(db.ptr)
+        db.open_flag = false
+    }
+}
+
+pub fn SqliteDb.errmsg(db: SqliteDb) -> str needs { SqliteNative } {
+    if !db.open_flag { return "closed db" }
+    let buf: [u8; 512] = [0u8; 512]
+    let n: u64 = 0u64
+    let _ = SqliteNative.errmsg(db.ptr, mut buf[0..512], mut n)
+    try { std.text.from_utf8_slice(buf[0..n])? } catch { std.Malformed { .. } => "sqlite error" }
+}
+
+pub fn SqliteDb.exec(db: SqliteDb, sql: str) needs { SqliteNative } fails { SqliteError } {
+    let b: [u8] = sql
+    let rc = SqliteNative.exec(db.ptr, b)
+    if rc != 0i32 {
+        fail SqliteError { code: rc, message: db.errmsg() }
+    }
+}
+
+pub fn SqliteDb.changes(db: SqliteDb) -> i64 needs { SqliteNative } {
+    SqliteNative.changes(db.ptr)
+}
+
+pub fn SqliteDb.prepare(db: SqliteDb, sql: str) -> SqliteStmt needs { SqliteNative } fails { SqliteError } {
+    let b: [u8] = sql
+    let rc: i32 = 0i32
+    match SqliteNative.prepare(db.ptr, b, mut rc) {
+        .Some(p) => SqliteStmt { ptr: p, open_flag: true },
+        .None => fail SqliteError { code: rc, message: db.errmsg() },
+    }
+}
+
+pub fn SqliteStmt.finalize(mut s: SqliteStmt) needs { SqliteNative } {
+    if s.open_flag {
+        let _ = SqliteNative.finalize(s.ptr)
+        s.open_flag = false
+    }
+}
+
+pub fn SqliteStmt.reset(s: SqliteStmt) needs { SqliteNative } fails { SqliteError } {
+    let rc = SqliteNative.reset(s.ptr)
+    if rc != 0i32 { fail SqliteError { code: rc, message: "sqlite reset failed" } }
+}
+
+pub fn SqliteStmt.clear_bindings(s: SqliteStmt) needs { SqliteNative } fails { SqliteError } {
+    let rc = SqliteNative.clear_bindings(s.ptr)
+    if rc != 0i32 { fail SqliteError { code: rc, message: "sqlite clear_bindings failed" } }
+}
+
+pub fn SqliteStmt.bind_null(s: SqliteStmt, idx: i32) needs { SqliteNative } fails { SqliteError } {
+    let rc = SqliteNative.bind_null(s.ptr, idx)
+    if rc != 0i32 { fail SqliteError { code: rc, message: "sqlite bind_null failed" } }
+}
+
+pub fn SqliteStmt.bind_i64(s: SqliteStmt, idx: i32, val: i64) needs { SqliteNative } fails { SqliteError } {
+    let rc = SqliteNative.bind_i64(s.ptr, idx, val)
+    if rc != 0i32 { fail SqliteError { code: rc, message: "sqlite bind_i64 failed" } }
+}
+
+pub fn SqliteStmt.bind_opt_i64(s: SqliteStmt, idx: i32, val: Option<i64>) needs { SqliteNative } fails { SqliteError } {
+    match val {
+        .Some(v) => s.bind_i64(idx, v)?,
+        .None => s.bind_null(idx)?,
+    }
+}
+
+pub fn SqliteStmt.bind_text(s: SqliteStmt, idx: i32, text: str) needs { SqliteNative } fails { SqliteError } {
+    let b: [u8] = text
+    let rc = SqliteNative.bind_text(s.ptr, idx, b)
+    if rc != 0i32 { fail SqliteError { code: rc, message: "sqlite bind_text failed" } }
+}
+
+pub fn SqliteStmt.bind_opt_text(s: SqliteStmt, idx: i32, val: Option<str>) needs { SqliteNative } fails { SqliteError } {
+    match val {
+        .Some(v) => s.bind_text(idx, v)?,
+        .None => s.bind_null(idx)?,
+    }
+}
+
+pub fn SqliteStmt.bind_blob(s: SqliteStmt, idx: i32, data: [u8]) needs { SqliteNative } fails { SqliteError } {
+    let rc = SqliteNative.bind_blob(s.ptr, idx, data)
+    if rc != 0i32 { fail SqliteError { code: rc, message: "sqlite bind_blob failed" } }
+}
+
+/// Steps the statement: returns `true` on `SQLITE_ROW`, `false` on `SQLITE_DONE`.
+pub fn SqliteStmt.step(s: SqliteStmt) -> bool needs { SqliteNative } fails { SqliteError } {
+    let rc = SqliteNative.step(s.ptr)
+    if rc == 1i32 { return true }
+    if rc == 0i32 { return false }
+    fail SqliteError { code: rc, message: "sqlite step failed (rc=${rc})" }
+}
+
+pub fn SqliteStmt.col_is_null(s: SqliteStmt, col: i32) -> bool needs { SqliteNative } {
+    SqliteNative.col_is_null(s.ptr, col) != 0i32
+}
+
+pub fn SqliteStmt.col_i64(s: SqliteStmt, col: i32) -> i64 needs { SqliteNative } {
+    SqliteNative.col_i64(s.ptr, col)
+}
+
+pub fn SqliteStmt.col_opt_i64(s: SqliteStmt, col: i32) -> Option<i64> needs { SqliteNative } {
+    if s.col_is_null(col) { .None } else { .Some(s.col_i64(col)) }
+}
+
+pub fn SqliteStmt.col_blob(s: SqliteStmt, col: i32) -> Vec<u8> needs { SqliteNative } {
+    let n = SqliteNative.col_len(s.ptr, col)
+    if n == 0u64 { return [] }
+    let out: Vec<u8> = Vec.with_capacity(n)
+    for _i in 0u64..n { out.push(0u8) }
+    let copied: u64 = 0u64
+    let _ = SqliteNative.col_copy(s.ptr, col, mut out.items.slice_mut(0u64, n), mut copied)
+    out
+}
+
+pub fn SqliteStmt.col_text(s: SqliteStmt, col: i32) -> str needs { SqliteNative } {
+    let n = SqliteNative.col_len(s.ptr, col)
+    if n == 0u64 { return "" }
+    let b = s.col_blob(col)
+    try { std.text.from_utf8(b)? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn SqliteStmt.col_opt_text(s: SqliteStmt, col: i32) -> Option<str> needs { SqliteNative } {
+    if s.col_is_null(col) { .None } else { .Some(s.col_text(col)) }
+}
+
+/// Flat zero-per-row-allocation history table for high-speed search and <16ms TUI scoring.
+pub const HT_STRIDE: u64 = 13u64
+
+pub struct HistoryTable {
+    pub rows: u64,
+    pub meta: Vec<i64>,
+    pub blob: Vec<u8>,
+}
+
+pub fn HistoryTable.empty() -> HistoryTable {
+    HistoryTable { rows: 0u64, meta: [], blob: [] }
+}
+
+pub fn SqliteStmt.load_history_table(s: SqliteStmt, max_rows: u64) -> HistoryTable needs { SqliteNative } fails { SqliteError } {
+    let rows: u64 = 0u64
+    let nbytes: u64 = 0u64
+    let rc: i32 = 0i32
+    let hbuf_opt = SqliteNative.load_history(s.ptr, max_rows, mut rows, mut nbytes, mut rc)
+    let .Some(hbuf) = hbuf_opt else {
+        fail SqliteError { code: rc, message: "sqlite load_history failed (rc=${rc})" }
+    }
+    defer SqliteNative.hbuf_free(hbuf)
+
+    if rows == 0u64 {
+        return HistoryTable.empty()
+    }
+    let meta_len = rows * HT_STRIDE
+    let meta: Vec<i64> = Vec.with_capacity(meta_len)
+    for _i in 0u64..meta_len { meta.push(0i64) }
+
+    let blob: Vec<u8> = Vec.with_capacity(nbytes)
+    for _j in 0u64..nbytes { blob.push(0u8) }
+
+    let crc = SqliteNative.hbuf_copy(
+        hbuf,
+        mut meta.items.slice_mut(0u64, meta_len),
+        mut blob.items.slice_mut(0u64, nbytes),
+    )
+    if crc != 0i32 {
+        fail SqliteError { code: crc, message: "sqlite hbuf_copy failed" }
+    }
+    HistoryTable { rows, meta, blob }
+}
+
+pub fn HistoryTable.timestamp(t: HistoryTable, idx: u64) -> i64 { t.meta[idx * HT_STRIDE + 0u64] }
+pub fn HistoryTable.duration(t: HistoryTable, idx: u64) -> i64 { t.meta[idx * HT_STRIDE + 1u64] }
+pub fn HistoryTable.exit_code(t: HistoryTable, idx: u64) -> i64 { t.meta[idx * HT_STRIDE + 2u64] }
+
+pub fn HistoryTable.id_bytes(t: HistoryTable, idx: u64) -> [u8] {
+    let base = idx * HT_STRIDE
+    let off = t.meta[base + 3u64].to_u64()
+    let len = t.meta[base + 4u64].to_u64()
+    t.blob[off..(off + len)]
+}
+
+pub fn HistoryTable.cmd_bytes(t: HistoryTable, idx: u64) -> [u8] {
+    let base = idx * HT_STRIDE
+    let off = t.meta[base + 5u64].to_u64()
+    let len = t.meta[base + 6u64].to_u64()
+    t.blob[off..(off + len)]
+}
+
+pub fn HistoryTable.cwd_bytes(t: HistoryTable, idx: u64) -> [u8] {
+    let base = idx * HT_STRIDE
+    let off = t.meta[base + 7u64].to_u64()
+    let len = t.meta[base + 8u64].to_u64()
+    t.blob[off..(off + len)]
+}
+
+pub fn HistoryTable.session_bytes(t: HistoryTable, idx: u64) -> [u8] {
+    let base = idx * HT_STRIDE
+    let off = t.meta[base + 9u64].to_u64()
+    let len = t.meta[base + 10u64].to_u64()
+    t.blob[off..(off + len)]
+}
+
+pub fn HistoryTable.host_bytes(t: HistoryTable, idx: u64) -> [u8] {
+    let base = idx * HT_STRIDE
+    let off = t.meta[base + 11u64].to_u64()
+    let len = t.meta[base + 12u64].to_u64()
+    t.blob[off..(off + len)]
+}
+
+pub fn HistoryTable.cmd_str(t: HistoryTable, idx: u64) -> str {
+    try { std.text.from_utf8_slice(t.cmd_bytes(idx))? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn HistoryTable.id_str(t: HistoryTable, idx: u64) -> str {
+    try { std.text.from_utf8_slice(t.id_bytes(idx))? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn HistoryTable.cwd_str(t: HistoryTable, idx: u64) -> str {
+    try { std.text.from_utf8_slice(t.cwd_bytes(idx))? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn HistoryTable.session_str(t: HistoryTable, idx: u64) -> str {
+    try { std.text.from_utf8_slice(t.session_bytes(idx))? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn HistoryTable.host_str(t: HistoryTable, idx: u64) -> str {
+    try { std.text.from_utf8_slice(t.host_bytes(idx))? } catch { std.Malformed { .. } => "" }
+}

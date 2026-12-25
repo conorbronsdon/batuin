@@ -1,0 +1,322 @@
+/// Atuin Sync v2 record serialization (`pkg/msgpack`) + PASETO v4 / PASERK v4 record encryption.
+/// 100% byte-compatible with Atuin 18.24.5 compact `records.db` blobs AND Sync v2 HTTP JSON wire format.
+namespace batuin
+
+pub enum HistoryRecordEvent {
+    Create { entry: HistoryEntry },
+    Delete { id: str },
+}
+
+pub struct WireRecord {
+    pub id: str,
+    pub idx: i64,
+    pub host: str,
+    pub tag: str,
+    pub timestamp: i64,
+    pub version: str,
+    pub data_token: str,
+    pub cek_json: str,
+}
+
+/// Builds Atuin's exact implicit assertion (AAD) JSON for PASETO v4.local:
+/// `{"id":"...","idx":N,"version":"...","tag":"...","host":"..."}`
+pub fn build_record_aad(id: str, idx: i64, version: str, tag: str, host: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    out.push_str("{\"id\":\"")
+    out.push_str(id)
+    out.push_str("\",\"idx\":")
+    out.push_i64(idx)
+    out.push_str(",\"version\":\"")
+    out.push_str(version)
+    out.push_str("\",\"tag\":\"")
+    out.push_str(tag)
+    out.push_str("\",\"host\":\"")
+    out.push_str(host)
+    out.push_str("\"}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+/// Encodes a `HistoryEntry` as Atuin v2 `Create` MessagePack payload:
+/// `[u8(0)]` followed by `bin( [u16(2)] || fixarray(13)[id, ts, dur, exit, cmd, cwd, session, host, del, author, intent, shell, author_kind] )`
+pub fn encode_history_create_msgpack(h: HistoryEntry) -> Vec<u8> fails { CryptoError } {
+    let inner = msgpack.Writer.with_capacity(256u64)
+    // History version 2 encoded as uint16 (matches Atuin's `rmp::encode::write_u16(&mut buf, 2)`)
+    // Write explicit uint16 marker 0xcd 0x00 0x02 so it matches Atuin byte-for-byte
+    let inner_prefix = std.bytes.Bytes.with_capacity(256u64)
+    inner_prefix.push_byte(0xcdu8)
+    inner_prefix.push_byte(0x00u8)
+    inner_prefix.push_byte(0x02u8)
+
+    try {
+        inner.write_array_len(13u32)
+        inner.write_str(h.id)?
+        inner.write_int64(h.timestamp)
+        inner.write_int64(h.duration)
+        inner.write_int64(h.exit)
+        inner.write_str(h.command)?
+        inner.write_str(h.cwd)?
+        inner.write_str(h.session)?
+        inner.write_str(h.hostname)?
+        match h.deleted_at {
+            .Some(v) => inner.write_int64(v),
+            .None => inner.write_nil(),
+        }
+        match h.author {
+            .Some(v) => inner.write_str(v)?,
+            .None => inner.write_nil(),
+        }
+        match h.intent {
+            .Some(v) => inner.write_str(v)?,
+            .None => inner.write_nil(),
+        }
+        match h.shell {
+            .Some(v) => inner.write_str(v)?,
+            .None => inner.write_nil(),
+        }
+        match h.author_kind {
+            .Some(v) => inner.write_int64(v),
+            .None => inner.write_nil(),
+        }
+    } catch {
+        _ => fail CryptoError { message: "msgpack encode history failed" },
+    }
+    inner_prefix.push_bytes(inner.view_of())
+
+    // Outer framing: u8(0) (0xcc 0x00) + bin(inner_prefix)
+    let outer = msgpack.Writer.with_capacity(inner_prefix.len() + 16u64)
+    let out_bytes = std.bytes.Bytes.with_capacity(inner_prefix.len() + 16u64)
+    out_bytes.push_byte(0xccu8)
+    out_bytes.push_byte(0x00u8)
+    try {
+        outer.write_bin(inner_prefix.view_of())?
+    } catch {
+        _ => fail CryptoError { message: "msgpack encode outer bin failed" },
+    }
+    out_bytes.push_bytes(outer.view_of())
+    std.bytes.Bytes.into_vec(move out_bytes)
+}
+
+/// Encodes a `History` `Delete` event as Atuin v2 MessagePack payload:
+/// `0xcc 0x01` + `str(id)`
+pub fn encode_history_delete_msgpack(id: str) -> Vec<u8> fails { CryptoError } {
+    let w = msgpack.Writer.with_capacity(64u64)
+    try {
+        w.write_str(id)?
+    } catch {
+        _ => fail CryptoError { message: "msgpack encode delete id failed" },
+    }
+    let out = std.bytes.Bytes.with_capacity(2u64 + w.view_of().len())
+    out.push_byte(0xccu8)
+    out.push_byte(0x01u8)
+    out.push_bytes(w.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_opt_i64_mp(mut r: msgpack.Reader) -> Option<i64> fails { CryptoError } {
+    let b = try { r.peek_byte()? } catch { _ => fail CryptoError { message: "unexpected eof" } }
+    if b == 0xc0u8 {
+        try { r.read_nil()? } catch { _ => fail CryptoError { message: "expected nil" } }
+        return .None
+    }
+    let v = try { r.read_int64()? } catch { _ => fail CryptoError { message: "expected int64" } }
+    .Some(v)
+}
+
+priv fn read_opt_str_mp(mut r: msgpack.Reader) -> Option<str> fails { CryptoError } {
+    let b = try { r.peek_byte()? } catch { _ => fail CryptoError { message: "unexpected eof" } }
+    if b == 0xc0u8 {
+        try { r.read_nil()? } catch { _ => fail CryptoError { message: "expected nil" } }
+        return .None
+    }
+    let bs = try { r.read_str_bytes()? } catch { _ => fail CryptoError { message: "expected str" } }
+    let s = try { std.text.from_utf8_slice(bs)? } catch { std.Malformed { .. } => fail CryptoError { message: "invalid utf8" } }
+    .Some(s)
+}
+
+priv fn read_str_mp(mut r: msgpack.Reader) -> str fails { CryptoError } {
+    let bs = try { r.read_str_bytes()? } catch { _ => fail CryptoError { message: "expected str" } }
+    try { std.text.from_utf8_slice(bs)? } catch { std.Malformed { .. } => fail CryptoError { message: "invalid utf8" } }
+}
+
+/// Decodes an Atuin v2 `history` MessagePack payload into `Create` or `Delete`.
+pub fn decode_history_event_msgpack(buf: [u8]) -> HistoryRecordEvent fails { CryptoError } {
+    let r = try { msgpack.Reader.new(buf)? } catch { _ => fail CryptoError { message: "invalid msgpack outer" } }
+    let kind = try { r.read_uint64()? } catch { _ => fail CryptoError { message: "missing history event kind" } }
+    if kind == 1u64 {
+        let id = read_str_mp(mut r)?
+        return HistoryRecordEvent.Delete { id }
+    }
+    if kind != 0u64 {
+        fail CryptoError { message: "unsupported history record kind ${kind}" }
+    }
+    let inner_bytes = try { r.read_bin()? } catch { _ => fail CryptoError { message: "missing create bin payload" } }
+    let ir = try { msgpack.Reader.new(inner_bytes)? } catch { _ => fail CryptoError { message: "invalid inner msgpack" } }
+    let _ver = try { ir.read_uint64()? } catch { _ => fail CryptoError { message: "missing inner history version" } }
+    let nfields = try { ir.read_array_len()? } catch { _ => fail CryptoError { message: "expected history array" } }
+    if nfields < 8u32 { fail CryptoError { message: "history array too short (${nfields})" } }
+
+    let id = read_str_mp(mut ir)?
+    let timestamp = try { ir.read_int64()? } catch { _ => fail CryptoError { message: "bad timestamp" } }
+    let duration = try { ir.read_int64()? } catch { _ => fail CryptoError { message: "bad duration" } }
+    let exit_code = try { ir.read_int64()? } catch { _ => fail CryptoError { message: "bad exit" } }
+    let command = read_str_mp(mut ir)?
+    let cwd = read_str_mp(mut ir)?
+    let session = read_str_mp(mut ir)?
+    let hostname = read_str_mp(mut ir)?
+    let deleted_at: Option<i64> = if nfields >= 9u32 { read_opt_i64_mp(mut ir)? } else { .None }
+    let author: Option<str> = if nfields >= 10u32 { read_opt_str_mp(mut ir)? } else { .None }
+    let intent: Option<str> = if nfields >= 11u32 { read_opt_str_mp(mut ir)? } else { .None }
+    let shell: Option<str> = if nfields >= 12u32 { read_opt_str_mp(mut ir)? } else { .None }
+    let author_kind: Option<i64> = if nfields >= 13u32 { read_opt_i64_mp(mut ir)? } else { .None }
+
+    HistoryRecordEvent.Create {
+        entry: HistoryEntry {
+            id,
+            timestamp,
+            duration,
+            exit: exit_code,
+            command,
+            cwd,
+            session,
+            hostname,
+            deleted_at,
+            author,
+            intent,
+            shell,
+            author_kind,
+        },
+    }
+}
+
+/// Encrypts arbitrary record plaintext bytes into an Atuin 18.24.5 compact `StoreRecord`:
+/// - `data` = raw PASETO v4.local bytes (`nonce32 || ct || tag32`) of `{"data":"<base64_nopad(plaintext)>"}`
+/// - `cek` = 129-byte compact blob `wpk_raw(96) || kid_raw(33)`
+pub fn encrypt_store_record(
+    id: str,
+    idx: i64,
+    host: str,
+    tag: str,
+    timestamp: i64,
+    version: str,
+    plaintext: [u8],
+    master_key: [u8],
+) -> StoreRecord needs { SodiumNative } fails { CryptoError } {
+    let cek = sodium_random_32()?
+    let wpk_raw = paserk_wrap_pie_raw(cek[0..32], master_key)?
+    let kid_raw = paserk_k4_lid_raw(master_key)?
+
+    let cek_blob = std.bytes.Bytes.with_capacity(129u64)
+    cek_blob.push_bytes(wpk_raw[0..96])
+    cek_blob.push_bytes(kid_raw[0..33])
+
+    let b64_inner = base64_url_nopad_encode(plaintext)
+    let json_pt = "{\"data\":\"${b64_inner}\"}"
+    let aad = build_record_aad(id, idx, version, tag, host)
+    let pt_bytes: [u8] = json_pt
+    let aad_bytes: [u8] = aad
+    let data_raw = paseto_v4_local_encrypt_raw(pt_bytes, cek[0..32], aad_bytes)?
+
+    StoreRecord {
+        id: id.clone(),
+        idx,
+        host: host.clone(),
+        tag: tag.clone(),
+        timestamp,
+        version: version.clone(),
+        data: data_raw,
+        cek: std.bytes.Bytes.into_vec(move cek_blob),
+    }
+}
+
+/// Normalizes a `StoreRecord.cek` blob (either 129-byte compact binary OR legacy JSON string)
+/// into `(wpk_raw_96, kid_raw_33)`.
+pub fn parse_cek_blob(cek_blob: [u8]) -> ([u8; 96], [u8; 33]) fails { CryptoError } {
+    if cek_blob.len() == 129u64 && cek_blob[0] != '{' {
+        let wpk: [u8; 96] = [0u8; 96]
+        let kid: [u8; 33] = [0u8; 33]
+        for i in 0u64..96u64 { wpk[i] = cek_blob[i] }
+        for i in 0u64..33u64 { kid[i] = cek_blob[96u64 + i] }
+        return (wpk, kid)
+    }
+    // Legacy JSON string: {"wpk":"k4.local-wrap.pie....","kid":"k4.lid...."}
+    let s = try { std.text.from_utf8_slice(cek_blob)? } catch { std.Malformed { .. } => fail CryptoError { message: "invalid cek utf8" } }
+    let cur = std.json.Cursor.new(cek_blob)
+    let wpk_str = try { cur.field("wpk")?.as_str()? } catch { _ => fail CryptoError { message: "missing wpk in cek json" } }
+    let kid_str = try { cur.field("kid")?.as_str()? } catch { _ => fail CryptoError { message: "missing kid in cek json" } }
+    let _ = s
+    if !wpk_str.starts_with("k4.local-wrap.pie.") { fail CryptoError { message: "bad wpk prefix" } }
+    if !kid_str.starts_with("k4.lid.") { fail CryptoError { message: "bad kid prefix" } }
+    let wb = base64_decode_any(wpk_str[18..wpk_str.len()])?
+    let kb = base64_decode_any(kid_str[7..kid_str.len()])?
+    if wb.len() != 96u64 || kb.len() != 33u64 { fail CryptoError { message: "bad wpk/kid decoded len" } }
+    let wpk: [u8; 96] = [0u8; 96]
+    let kid: [u8; 33] = [0u8; 33]
+    for i in 0u64..96u64 { wpk[i] = wb[i] }
+    for i in 0u64..33u64 { kid[i] = kb[i] }
+    (wpk, kid)
+}
+
+/// Normalizes a `StoreRecord.data` blob (either raw binary OR legacy ASCII `"v4.local.<b64u>"`).
+pub fn parse_data_blob(data_blob: [u8]) -> Vec<u8> fails { CryptoError } {
+    if data_blob.len() >= 9u64 && std.bytes.eq(data_blob[0..9], b"v4.local.") {
+        let s = try { std.text.from_utf8_slice(data_blob[9..data_blob.len()])? } catch { std.Malformed { .. } => fail CryptoError { message: "bad v4.local utf8" } }
+        return base64_decode_any(s)?
+    }
+    let out: Vec<u8> = Vec.with_capacity(data_blob.len())
+    for i in 0u64..data_blob.len() { out.push(data_blob[i]) }
+    out
+}
+
+/// Decrypts a `StoreRecord` using `master_key`, returning the inner MessagePack bytes.
+pub fn decrypt_store_record(rec: StoreRecord, master_key: [u8]) -> Vec<u8> needs { SodiumNative } fails { CryptoError } {
+    let (wpk_raw, _kid_raw) = parse_cek_blob(rec.cek.view_of())?
+    let cek = paserk_unwrap_pie_raw(wpk_raw[0..96], master_key)?
+    let p_raw = parse_data_blob(rec.data.view_of())?
+    let aad = build_record_aad(rec.id, rec.idx, rec.version, rec.tag, rec.host)
+    let aad_bytes: [u8] = aad
+    let pt_json = paseto_v4_local_decrypt_raw(p_raw.view_of(), cek[0..32], aad_bytes)?
+    let cur = std.json.Cursor.new(pt_json.view_of())
+    let b64_data = try { cur.field("data")?.as_str()? } catch { _ => fail CryptoError { message: "missing data field in decrypted json" } }
+    base64_decode_any(b64_data)?
+}
+
+/// Converts a compact `StoreRecord` to Sync v2 HTTP wire tokens (`v4.local....`, `{"wpk":...,"kid":...}`).
+pub fn store_record_to_wire(rec: StoreRecord) -> WireRecord fails { CryptoError } {
+    let (wpk_raw, kid_raw) = parse_cek_blob(rec.cek.view_of())?
+    let p_raw = parse_data_blob(rec.data.view_of())?
+    let data_token = "v4.local.${base64_url_nopad_encode(p_raw.view_of())}"
+    let wpk_s = "k4.local-wrap.pie.${base64_url_nopad_encode(wpk_raw[0..96])}"
+    let kid_s = "k4.lid.${base64_url_nopad_encode(kid_raw[0..33])}"
+    let cek_json = "{\"wpk\":\"${wpk_s}\",\"kid\":\"${kid_s}\"}"
+    WireRecord {
+        id: rec.id.clone(),
+        idx: rec.idx,
+        host: rec.host.clone(),
+        tag: rec.tag.clone(),
+        timestamp: rec.timestamp,
+        version: rec.version.clone(),
+        data_token,
+        cek_json,
+    }
+}
+
+/// Converts Sync v2 HTTP wire fields into a compact `StoreRecord` for `records.db`.
+pub fn wire_record_to_store(w: WireRecord) -> StoreRecord fails { CryptoError } {
+    let data_bytes: [u8] = w.data_token
+    let cek_bytes: [u8] = w.cek_json
+    let p_raw = parse_data_blob(data_bytes)?
+    let (wpk_raw, kid_raw) = parse_cek_blob(cek_bytes)?
+    let cek_blob = std.bytes.Bytes.with_capacity(129u64)
+    cek_blob.push_bytes(wpk_raw[0..96])
+    cek_blob.push_bytes(kid_raw[0..33])
+    StoreRecord {
+        id: w.id.clone(),
+        idx: w.idx,
+        host: w.host.clone(),
+        tag: w.tag.clone(),
+        timestamp: w.timestamp,
+        version: w.version.clone(),
+        data: p_raw,
+        cek: std.bytes.Bytes.into_vec(move cek_blob),
+    }
+}

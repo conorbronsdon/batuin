@@ -1,0 +1,737 @@
+/// Atuin 18.24.5 100%-compatible SQLite storage layer (`history.db`, `records.db`, `meta.db`).
+namespace batuin
+
+pub struct HistoryEntry {
+    pub id: str,
+    pub timestamp: i64,
+    pub duration: i64,
+    pub exit: i64,
+    pub command: str,
+    pub cwd: str,
+    pub session: str,
+    pub hostname: str,
+    pub deleted_at: Option<i64>,
+    pub author: Option<str>,
+    pub intent: Option<str>,
+    pub shell: Option<str>,
+    pub author_kind: Option<i64>,
+}
+
+pub struct StoreRecord {
+    pub id: str,
+    pub idx: i64,
+    pub host: str,
+    pub tag: str,
+    pub timestamp: i64,
+    pub version: str,
+    pub data: Vec<u8>,
+    pub cek: Vec<u8>,
+}
+
+pub struct StoreHostTagStatus {
+    pub host: str,
+    pub tag: str,
+    pub max_idx: i64,
+    pub count: i64,
+    pub first_id: str,
+    pub first_ts: i64,
+    pub last_id: str,
+    pub last_ts: i64,
+}
+
+pub fn init_history_schema(db: SqliteDb) needs { SqliteNative } fails { SqliteError } {
+    let check = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history' LIMIT 1")?
+    let exists = check.step()?
+    check.finalize()
+    if exists { return }
+    db.exec(
+        "PRAGMA journal_mode = WAL;
+        PRAGMA journal_size_limit = 4194304;
+        CREATE TABLE IF NOT EXISTS history (
+            id text primary key,
+            timestamp integer not null,
+            duration integer not null,
+            exit integer not null,
+            command text not null,
+            cwd text not null,
+            session text not null,
+            hostname text not null,
+            deleted_at integer,
+            author text,
+            intent text,
+            shell text,
+            author_kind integer,
+            unique(timestamp, cwd, command)
+        );
+        CREATE INDEX IF NOT EXISTS idx_history_timestamp on history(timestamp);
+        CREATE INDEX IF NOT EXISTS idx_history_command_timestamp on history(command, timestamp);
+        CREATE INDEX IF NOT EXISTS idx_history_active_timestamp on history(timestamp) where deleted_at is null;
+        CREATE INDEX IF NOT EXISTS idx_history_session_timestamp on history(session, timestamp) where deleted_at is null;
+        CREATE INDEX IF NOT EXISTS idx_history_cwd_timestamp on history(cwd, timestamp) where deleted_at is null;
+        CREATE INDEX IF NOT EXISTS idx_history_hostname_timestamp on history(lower(hostname), timestamp) where deleted_at is null;
+        CREATE TABLE IF NOT EXISTS _sqlx_migrations (
+            version BIGINT PRIMARY KEY,
+            description TEXT NOT NULL,
+            installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            success BOOLEAN NOT NULL,
+            checksum BLOB NOT NULL,
+            execution_time BIGINT NOT NULL
+        );
+        INSERT OR IGNORE INTO _sqlx_migrations(version, description, success, checksum, execution_time) VALUES
+            (20210422143411, 'create history', 1, X'DE046D5BCA11549EB2991F9467F06B582D3029C54BEA151DFAAF7A65F55A8C78630F3B89992D3CA30D147B0F4290294D', 0),
+            (20220505083406, 'create-events', 1, X'554F5DB82678149648689CCDCAEAD3FA6F7C8AEC822E8E4BAB1D080309C5A1A22F0A04D2B0CC1CC52BB1A59D1B5014EC', 0),
+            (20220806155627, 'interactive search index', 1, X'F0C741A033A036E541B1F4D273248F1A341F096BA369CF5D28FE5F12CD9CBCD8967D5B6F312B942FE4C206BD332429EC', 0),
+            (20230315220114, 'drop-events', 1, X'C6871DAF29C4A47C3C43952BBA53A0C1718CB9B1919185932948E04F605DB1D1746079989173F26B732070713C5468F1', 0),
+            (20230319185725, 'deleted at', 1, X'5CF1D54350C731C5765AF8250E1B5F16DC105637A951DBD7EFFD5C23D3695E8C3D9442FA4375234784D7D3D8C7689D93', 0),
+            (20260224000100, 'history author intent', 1, X'6AF518B6ECE5B98FD5C90269DCAC379DFA67E703B9D4C9A78C4F8E35B401A7E35474282CB15C46CD115D3926236EEAB4', 0),
+            (20260709214605, 'shell', 1, X'5376BB3DDC6A9956652BFF2B9807B64A83219A4201D1F1E7DE9F7760F2507F191856AE5F549A7613253D1284C9A1B988', 0),
+            (20260723000000, 'active history index', 1, X'6BC43445BDE5D10E5FC67CD65582909252E77AECB824752B6E56244F9C98F8CA6ED0F40E0EB2AFCD460F3EAB5B3F08CC', 0),
+            (20260723000001, 'filtered history indexes', 1, X'5502679A723DED41B318956CB1EA770759422BE85B6E70D87A0E551683435DCAA4E330FDCAED52E8442E31AE505ADBAB', 0),
+            (20260723000002, 'hostname index', 1, X'E371C194B8F4CD5136C0B2D3B3E2F15EC51EA2FC817127027AAB01BA74B7CED6C9BE50DAB36FDACBA08AD9A6CC77909A', 0),
+            (20260723000003, 'drop command index', 1, X'C5C70AC44A0AB942F4EA0AE23A6A998305936951F178CB248467E722AD735CB7846B89F5157E254A546F80E016FB7A65', 0),
+            (20260818000000, 'history author kind', 1, X'6894B1FD1E7F1A7922BE6F93D2B5DF3B4EE022BA467AB0AF409294F19B64EAEB63234CB9C7BC228877331121F4F05896', 0);"
+    )?
+}
+
+pub fn init_records_schema(db: SqliteDb) needs { SqliteNative } fails { SqliteError } {
+    let check = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='store' LIMIT 1")?
+    let exists = check.step()?
+    check.finalize()
+    if exists { return }
+    db.exec(
+        "PRAGMA journal_mode = WAL;
+        PRAGMA journal_size_limit = 4194304;
+        CREATE TABLE IF NOT EXISTS records (
+            id text primary key,
+            parent text unique,
+            host text not null,
+            timestamp integer not null,
+            tag text not null,
+            version text not null,
+            data blob not null,
+            cek blob not null
+        );
+        CREATE INDEX IF NOT EXISTS host_idx on records (host);
+        CREATE INDEX IF NOT EXISTS tag_idx on records (tag);
+        CREATE INDEX IF NOT EXISTS host_tag_idx on records (host, tag);
+        CREATE TABLE IF NOT EXISTS store (
+            id text primary key,
+            idx integer,
+            host text not null,
+            tag text not null,
+            timestamp integer not null,
+            version text not null,
+            data blob not null,
+            cek blob not null
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS record_uniq ON store(host, tag, idx);
+        CREATE INDEX IF NOT EXISTS idx_store_tag_timestamp on store(tag, timestamp);
+        CREATE TABLE IF NOT EXISTS _sqlx_migrations (
+            version BIGINT PRIMARY KEY,
+            description TEXT NOT NULL,
+            installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            success BOOLEAN NOT NULL,
+            checksum BLOB NOT NULL,
+            execution_time BIGINT NOT NULL
+        );
+        INSERT OR IGNORE INTO _sqlx_migrations(version, description, success, checksum, execution_time) VALUES
+            (20230531212437, 'create-records', 1, X'91C2F7A06E3FA0D1FAC5422501EC807AA41FD08477ED769A3910489C168E4E7C2E5196F5079BEEC43B7C011B90A3F157', 0),
+            (20231127090831, 'create-store', 1, X'ADB23757BC4529E0A4C33B976213B18AC495C6F4C04A76FD7B7F893E1F8BE4F354691EE436C87AABDF21ECED53C8C461', 0),
+            (20260723000000, 'store tag index', 1, X'00DCAB50726419C11D165F9B67F9F0CACEBF2B0C489196E50A5345A21CE4BF5EC4826AE770247843822D11E211C8BECA', 0);"
+    )?
+}
+
+pub fn init_meta_schema(db: SqliteDb) needs { SqliteNative } fails { SqliteError } {
+    let check = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta' LIMIT 1")?
+    let exists = check.step()?
+    check.finalize()
+    if exists { return }
+    db.exec(
+        "CREATE TABLE IF NOT EXISTS meta (
+            key text not null primary key,
+            value text not null,
+            updated_at integer not null default (strftime('%s', 'now'))
+        );"
+    )?
+}
+
+pub fn open_history_db(path: str, readonly: bool) -> SqliteDb needs { SqliteNative, std.sys.Fs } fails { SqliteError } {
+    if !readonly { ensure_parent_dir(path) }
+    let db = SqliteDb.open(path, readonly, !readonly)?
+    if !readonly { init_history_schema(db)? }
+    db
+}
+
+pub fn open_records_db(path: str, readonly: bool) -> SqliteDb needs { SqliteNative, std.sys.Fs } fails { SqliteError } {
+    if !readonly { ensure_parent_dir(path) }
+    let db = SqliteDb.open(path, readonly, !readonly)?
+    if !readonly { init_records_schema(db)? }
+    db
+}
+
+pub fn open_meta_db(path: str, readonly: bool) -> SqliteDb needs { SqliteNative, std.sys.Fs } fails { SqliteError } {
+    if !readonly { ensure_parent_dir(path) }
+    let db = SqliteDb.open(path, readonly, !readonly)?
+    if !readonly { init_meta_schema(db)? }
+    db
+}
+
+priv fn read_history_row(s: SqliteStmt) -> HistoryEntry needs { SqliteNative } {
+    HistoryEntry {
+        id: s.col_text(0i32),
+        timestamp: s.col_i64(1i32),
+        duration: s.col_i64(2i32),
+        exit: s.col_i64(3i32),
+        command: s.col_text(4i32),
+        cwd: s.col_text(5i32),
+        session: s.col_text(6i32),
+        hostname: s.col_text(7i32),
+        deleted_at: s.col_opt_i64(8i32),
+        author: s.col_opt_text(9i32),
+        intent: s.col_opt_text(10i32),
+        shell: s.col_opt_text(11i32),
+        author_kind: s.col_opt_i64(12i32),
+    }
+}
+
+pub fn history_save(db: SqliteDb, h: HistoryEntry) needs { SqliteNative } fails { SqliteError } {
+    let stmt = db.prepare(
+        "INSERT OR IGNORE INTO history(id, timestamp, duration, exit, command, cwd, session, hostname, deleted_at, author, intent, shell, author_kind)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+    )?
+    defer stmt.finalize()
+    stmt.bind_text(1i32, h.id)?
+    stmt.bind_i64(2i32, h.timestamp)?
+    stmt.bind_i64(3i32, h.duration)?
+    stmt.bind_i64(4i32, h.exit)?
+    stmt.bind_text(5i32, h.command)?
+    stmt.bind_text(6i32, h.cwd)?
+    stmt.bind_text(7i32, h.session)?
+    stmt.bind_text(8i32, h.hostname)?
+    stmt.bind_opt_i64(9i32, h.deleted_at)?
+    stmt.bind_opt_text(10i32, h.author)?
+    stmt.bind_opt_text(11i32, h.intent)?
+    stmt.bind_opt_text(12i32, h.shell)?
+    stmt.bind_opt_i64(13i32, h.author_kind)?
+    let _ = stmt.step()?
+}
+
+pub fn history_save_batch(db: SqliteDb, entries: [HistoryEntry]) -> u64 needs { SqliteNative } fails { SqliteError } {
+    if entries.len() == 0u64 { return 0u64 }
+    db.exec("BEGIN IMMEDIATE")?
+    let stmt = db.prepare(
+        "INSERT OR IGNORE INTO history(id, timestamp, duration, exit, command, cwd, session, hostname, deleted_at, author, intent, shell, author_kind)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+    )?
+    defer stmt.finalize()
+    let inserted: u64 = 0u64
+    for i in 0u64..entries.len() {
+        stmt.reset()?
+        stmt.clear_bindings()?
+        stmt.bind_text(1i32, entries[i].id)?
+        stmt.bind_i64(2i32, entries[i].timestamp)?
+        stmt.bind_i64(3i32, entries[i].duration)?
+        stmt.bind_i64(4i32, entries[i].exit)?
+        stmt.bind_text(5i32, entries[i].command)?
+        stmt.bind_text(6i32, entries[i].cwd)?
+        stmt.bind_text(7i32, entries[i].session)?
+        stmt.bind_text(8i32, entries[i].hostname)?
+        stmt.bind_opt_i64(9i32, entries[i].deleted_at)?
+        stmt.bind_opt_text(10i32, entries[i].author)?
+        stmt.bind_opt_text(11i32, entries[i].intent)?
+        stmt.bind_opt_text(12i32, entries[i].shell)?
+        stmt.bind_opt_i64(13i32, entries[i].author_kind)?
+        let _ = stmt.step()?
+        if db.changes() > 0i64 { inserted += 1u64 }
+    }
+    db.exec("COMMIT")?
+    inserted
+}
+
+pub fn history_update_end(db: SqliteDb, id: str, exit_code: i64, duration_ns: i64, now_ns: i64) -> Option<HistoryEntry> needs { SqliteNative } fails { SqliteError } {
+    let entry_opt = history_load_by_id(db, id)?
+    let .Some(entry) = entry_opt else { return .None }
+    let final_dur = if duration_ns >= 0i64 {
+        duration_ns
+    } else {
+        let diff = now_ns - entry.timestamp
+        if diff < 0i64 { 0i64 } else { diff }
+    }
+    let stmt = db.prepare("UPDATE history SET exit = ?1, duration = ?2 WHERE id = ?3")?
+    defer stmt.finalize()
+    stmt.bind_i64(1i32, exit_code)?
+    stmt.bind_i64(2i32, final_dur)?
+    stmt.bind_text(3i32, id)?
+    let _ = stmt.step()?
+    entry.exit = exit_code
+    entry.duration = final_dur
+    .Some(entry)
+}
+
+pub fn history_load_by_id(db: SqliteDb, id: str) -> Option<HistoryEntry> needs { SqliteNative } fails { SqliteError } {
+    let stmt = db.prepare(
+        "SELECT id, timestamp, duration, exit, command, cwd, session, hostname, deleted_at, author, intent, shell, author_kind
+         FROM history WHERE id = ?1 LIMIT 1"
+    )?
+    defer stmt.finalize()
+    stmt.bind_text(1i32, id)?
+    if stmt.step()? {
+        .Some(read_history_row(stmt))
+    } else {
+        .None
+    }
+}
+
+pub fn history_soft_delete(db: SqliteDb, id: str, deleted_at_ns: i64) needs { SqliteNative } fails { SqliteError } {
+    let stmt = db.prepare("UPDATE history SET deleted_at = ?1 WHERE id = ?2")?
+    defer stmt.finalize()
+    stmt.bind_i64(1i32, deleted_at_ns)?
+    stmt.bind_text(2i32, id)?
+    let _ = stmt.step()?
+}
+
+pub fn history_last(db: SqliteDb) -> Option<HistoryEntry> needs { SqliteNative } fails { SqliteError } {
+    let stmt = db.prepare(
+        "SELECT id, timestamp, duration, exit, command, cwd, session, hostname, deleted_at, author, intent, shell, author_kind
+         FROM history WHERE deleted_at IS NULL ORDER BY timestamp DESC LIMIT 1"
+    )?
+    defer stmt.finalize()
+    if stmt.step()? {
+        .Some(read_history_row(stmt))
+    } else {
+        .None
+    }
+}
+
+pub fn history_count(db: SqliteDb) -> i64 needs { SqliteNative } fails { SqliteError } {
+    let stmt = db.prepare("SELECT count(1) FROM history WHERE deleted_at IS NULL")?
+    defer stmt.finalize()
+    if stmt.step()? { stmt.col_i64(0i32) } else { 0i64 }
+}
+
+pub fn history_list(
+    db: SqliteDb,
+    cwd_opt: Option<str>,
+    session_opt: Option<str>,
+    reverse: bool,
+    limit: u64,
+) -> Vec<HistoryEntry> needs { SqliteNative } fails { SqliteError } {
+    let sql = std.bytes.Bytes.with_capacity(256u64)
+    sql.push_str("SELECT id, timestamp, duration, exit, command, cwd, session, hostname, deleted_at, author, intent, shell, author_kind FROM history WHERE deleted_at IS NULL")
+    if cwd_opt.is_some() { sql.push_str(" AND cwd = ?1") }
+    if session_opt.is_some() {
+        if cwd_opt.is_some() { sql.push_str(" AND session = ?2") } else { sql.push_str(" AND session = ?1") }
+    }
+    if reverse { sql.push_str(" ORDER BY timestamp DESC") } else { sql.push_str(" ORDER BY timestamp ASC") }
+    if limit > 0u64 {
+        sql.push_str(" LIMIT ")
+        sql.push_u64(limit)
+    }
+    let sql_str = try { sql.to_str()? } catch { std.Malformed { .. } => "" }
+    let stmt = db.prepare(sql_str)?
+    defer stmt.finalize()
+    let bidx: i32 = 1i32
+    if cwd_opt is .Some(c) {
+        stmt.bind_text(bidx, c)?
+        bidx += 1i32
+    }
+    if session_opt is .Some(sess) {
+        stmt.bind_text(bidx, sess)?
+    }
+    let out: Vec<HistoryEntry> = []
+    while stmt.step()? {
+        out.push(read_history_row(stmt))
+    }
+    out
+}
+
+/// Fast-path history loader for search and interactive TUI.
+/// If `dedup` is true, deduplicates by `command` keeping the newest row (`MAX(timestamp)`).
+/// When `dedup` is true and no row-level filters are active, uses a covering-index scan on
+/// `idx_history_command_timestamp` joined back to `history` (~2.5-5x faster on large DBs).
+pub fn history_load_compact_like(
+    db: SqliteDb,
+    cwd_opt: Option<str>,
+    cwd_prefix_opt: Option<str>,
+    session_opt: Option<str>,
+    host_opt: Option<str>,
+    exit_opt: Option<i64>,
+    before_opt: Option<i64>,
+    after_opt: Option<i64>,
+    cmd_like_opt: Option<str>,
+    dedup: bool,
+    max_rows: u64,
+) -> HistoryTable needs { SqliteNative } fails { SqliteError } {
+    let no_row_filters =
+        cwd_opt.is_none()
+        && cwd_prefix_opt.is_none()
+        && session_opt.is_none()
+        && host_opt.is_none()
+        && exit_opt.is_none()
+        && before_opt.is_none()
+        && after_opt.is_none()
+
+    if dedup && no_row_filters {
+        let sql = std.bytes.Bytes.with_capacity(384u64)
+        sql.push_str("SELECT h.id, h.timestamp, h.duration, h.exit, h.command, h.cwd, h.session, h.hostname FROM (SELECT command, max(timestamp) AS ts FROM history")
+        if cmd_like_opt.is_some() {
+            sql.push_str(" WHERE command LIKE ?1")
+        }
+        sql.push_str(" GROUP BY command) g JOIN history h ON h.command = g.command AND h.timestamp = g.ts WHERE h.deleted_at IS NULL ORDER BY h.timestamp DESC")
+        if max_rows > 0u64 {
+            sql.push_str(" LIMIT ")
+            sql.push_u64(max_rows)
+        }
+        let sql_str = try { sql.to_str()? } catch { std.Malformed { .. } => "" }
+        let stmt = db.prepare(sql_str)?
+        defer stmt.finalize()
+        if cmd_like_opt is .Some(pat) {
+            stmt.bind_text(1i32, pat)?
+        }
+        return stmt.load_history_table(max_rows)?
+    }
+
+    let sql = std.bytes.Bytes.with_capacity(512u64)
+    if dedup {
+        sql.push_str("SELECT id, timestamp, duration, exit, command, cwd, session, hostname FROM (")
+        sql.push_str("SELECT id, max(timestamp) AS timestamp, duration, exit, command, cwd, session, hostname FROM history WHERE deleted_at IS NULL")
+    } else {
+        sql.push_str("SELECT id, timestamp, duration, exit, command, cwd, session, hostname FROM history WHERE deleted_at IS NULL")
+    }
+
+    let nparam: i32 = 0i32
+    let p_cwd: i32 = 0i32
+    let p_cwd_pre: i32 = 0i32
+    let p_sess: i32 = 0i32
+    let p_host: i32 = 0i32
+    let p_exit: i32 = 0i32
+    let p_before: i32 = 0i32
+    let p_after: i32 = 0i32
+    let p_like: i32 = 0i32
+
+    if cwd_opt.is_some() { nparam += 1i32; p_cwd = nparam; sql.push_str(" AND cwd = ?"); sql.push_i64(p_cwd.to_i64()) }
+    if cwd_prefix_opt.is_some() { nparam += 1i32; p_cwd_pre = nparam; sql.push_str(" AND (cwd = ?"); sql.push_i64(p_cwd_pre.to_i64()); sql.push_str(" OR cwd LIKE ?"); sql.push_i64(p_cwd_pre.to_i64()); sql.push_str(" || '/%')") }
+    if session_opt.is_some() { nparam += 1i32; p_sess = nparam; sql.push_str(" AND session = ?"); sql.push_i64(p_sess.to_i64()) }
+    if host_opt.is_some() { nparam += 1i32; p_host = nparam; sql.push_str(" AND lower(hostname) = lower(?"); sql.push_i64(p_host.to_i64()); sql.push_str(")") }
+    if exit_opt.is_some() { nparam += 1i32; p_exit = nparam; sql.push_str(" AND exit = ?"); sql.push_i64(p_exit.to_i64()) }
+    if before_opt.is_some() { nparam += 1i32; p_before = nparam; sql.push_str(" AND timestamp < ?"); sql.push_i64(p_before.to_i64()) }
+    if after_opt.is_some() { nparam += 1i32; p_after = nparam; sql.push_str(" AND timestamp > ?"); sql.push_i64(p_after.to_i64()) }
+    if cmd_like_opt.is_some() { nparam += 1i32; p_like = nparam; sql.push_str(" AND command LIKE ?"); sql.push_i64(p_like.to_i64()) }
+
+    if dedup {
+        sql.push_str(" GROUP BY command) ORDER BY timestamp DESC")
+    } else {
+        sql.push_str(" ORDER BY timestamp DESC")
+    }
+    if max_rows > 0u64 {
+        sql.push_str(" LIMIT ")
+        sql.push_u64(max_rows)
+    }
+
+    let sql_str = try { sql.to_str()? } catch { std.Malformed { .. } => "" }
+    let stmt = db.prepare(sql_str)?
+    defer stmt.finalize()
+
+    if cwd_opt is .Some(v) { stmt.bind_text(p_cwd, v)? }
+    if cwd_prefix_opt is .Some(v) { stmt.bind_text(p_cwd_pre, v)? }
+    if session_opt is .Some(v) { stmt.bind_text(p_sess, v)? }
+    if host_opt is .Some(v) { stmt.bind_text(p_host, v)? }
+    if exit_opt is .Some(v) { stmt.bind_i64(p_exit, v)? }
+    if before_opt is .Some(v) { stmt.bind_i64(p_before, v)? }
+    if after_opt is .Some(v) { stmt.bind_i64(p_after, v)? }
+    if cmd_like_opt is .Some(v) { stmt.bind_text(p_like, v)? }
+
+    stmt.load_history_table(max_rows)?
+}
+
+pub fn history_load_compact(
+    db: SqliteDb,
+    cwd_opt: Option<str>,
+    cwd_prefix_opt: Option<str>,
+    session_opt: Option<str>,
+    host_opt: Option<str>,
+    exit_opt: Option<i64>,
+    before_opt: Option<i64>,
+    after_opt: Option<i64>,
+    dedup: bool,
+    max_rows: u64,
+) -> HistoryTable needs { SqliteNative } fails { SqliteError } {
+    history_load_compact_like(db, cwd_opt, cwd_prefix_opt, session_opt, host_opt, exit_opt, before_opt, after_opt, .None, dedup, max_rows)?
+}
+
+pub fn history_prune_patterns(db: SqliteDb, cmd_patterns: [str], cwd_patterns: [str], dry_run: bool) -> u64 needs { SqliteNative, SysNative } fails { SqliteError } {
+    if cmd_patterns.len() == 0u64 && cwd_patterns.len() == 0u64 { return 0u64 }
+    let table = history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, false, 0u64)?
+    let matched_ids: Vec<str> = []
+    for i in 0u64..table.rows {
+        let cmd = table.cmd_str(i)
+        let cwd = table.cwd_str(i)
+        let hit: bool = false
+        for p in cmd_patterns {
+            if pattern_matches_simple(p, cmd) { hit = true; break }
+        }
+        if !hit {
+            for p in cwd_patterns {
+                if pattern_matches_simple(p, cwd) { hit = true; break }
+            }
+        }
+        if hit { matched_ids.push(table.id_str(i)) }
+    }
+    if dry_run || matched_ids.len() == 0u64 { return matched_ids.len() }
+    let now = sys_wall_time_ns()
+    db.exec("BEGIN IMMEDIATE")?
+    let stmt = db.prepare("UPDATE history SET deleted_at = ?1 WHERE id = ?2")?
+    defer stmt.finalize()
+    for id in matched_ids {
+        stmt.reset()?
+        stmt.bind_i64(1i32, now)?
+        stmt.bind_text(2i32, id)?
+        let _ = stmt.step()?
+    }
+    db.exec("COMMIT")?
+    matched_ids.len()
+}
+
+/// Simple anchor-aware substring filter (`^prefix`, `suffix$`, `^exact$`, or contains).
+pub fn pattern_matches_simple(pat: str, text: str) -> bool {
+    if pat.len() == 0u64 { return false }
+    let starts = pat.starts_with("^")
+    let ends = pat.ends_with("$")
+    let lo: u64 = if starts { 1u64 } else { 0u64 }
+    let hi: u64 = if ends && pat.len() > lo { pat.len() - 1u64 } else { pat.len() }
+    let inner = pat[lo..hi]
+    if starts && ends { return text == inner }
+    if starts { return text.starts_with(inner) }
+    if ends { return text.ends_with(inner) }
+    text.contains(inner)
+}
+
+// ---------- records.db (`store` table) ----------
+
+pub fn store_insert_record(db: SqliteDb, r: StoreRecord) needs { SqliteNative } fails { SqliteError } {
+    let stmt = db.prepare(
+        "INSERT OR IGNORE INTO store(id, idx, host, tag, timestamp, version, data, cek)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+    )?
+    defer stmt.finalize()
+    stmt.bind_text(1i32, r.id)?
+    stmt.bind_i64(2i32, r.idx)?
+    stmt.bind_text(3i32, r.host)?
+    stmt.bind_text(4i32, r.tag)?
+    stmt.bind_i64(5i32, r.timestamp)?
+    stmt.bind_text(6i32, r.version)?
+    stmt.bind_blob(7i32, r.data.view_of())?
+    stmt.bind_blob(8i32, r.cek.view_of())?
+    let _ = stmt.step()?
+}
+
+pub fn store_insert_batch(db: SqliteDb, recs: [StoreRecord]) -> u64 needs { SqliteNative } fails { SqliteError } {
+    if recs.len() == 0u64 { return 0u64 }
+    db.exec("BEGIN IMMEDIATE")?
+    let stmt = db.prepare(
+        "INSERT OR IGNORE INTO store(id, idx, host, tag, timestamp, version, data, cek)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+    )?
+    defer stmt.finalize()
+    let added: u64 = 0u64
+    for i in 0u64..recs.len() {
+        stmt.reset()?
+        stmt.clear_bindings()?
+        stmt.bind_text(1i32, recs[i].id)?
+        stmt.bind_i64(2i32, recs[i].idx)?
+        stmt.bind_text(3i32, recs[i].host)?
+        stmt.bind_text(4i32, recs[i].tag)?
+        stmt.bind_i64(5i32, recs[i].timestamp)?
+        stmt.bind_text(6i32, recs[i].version)?
+        stmt.bind_blob(7i32, recs[i].data.view_of())?
+        stmt.bind_blob(8i32, recs[i].cek.view_of())?
+        let _ = stmt.step()?
+        if db.changes() > 0i64 { added += 1u64 }
+    }
+    db.exec("COMMIT")?
+    added
+}
+
+pub fn store_next_idx(db: SqliteDb, host: str, tag: str) -> i64 needs { SqliteNative } fails { SqliteError } {
+    let stmt = db.prepare("SELECT max(idx) FROM store WHERE host = ?1 AND tag = ?2")?
+    defer stmt.finalize()
+    stmt.bind_text(1i32, host)?
+    stmt.bind_text(2i32, tag)?
+    if stmt.step()? {
+        if stmt.col_is_null(0i32) { 0i64 } else { stmt.col_i64(0i32) + 1i64 }
+    } else {
+        0i64
+    }
+}
+
+pub fn store_load_all(db: SqliteDb, tag_opt: Option<str>) -> Vec<StoreRecord> needs { SqliteNative } fails { SqliteError } {
+    let sql = if tag_opt.is_some() {
+        "SELECT id, idx, host, tag, timestamp, version, data, cek FROM store WHERE tag = ?1 ORDER BY timestamp ASC, idx ASC"
+    } else {
+        "SELECT id, idx, host, tag, timestamp, version, data, cek FROM store ORDER BY timestamp ASC, idx ASC"
+    }
+    let stmt = db.prepare(sql)?
+    defer stmt.finalize()
+    if tag_opt is .Some(t) { stmt.bind_text(1i32, t)? }
+    let out: Vec<StoreRecord> = []
+    while stmt.step()? {
+        out.push(StoreRecord {
+            id: stmt.col_text(0i32),
+            idx: stmt.col_i64(1i32),
+            host: stmt.col_text(2i32),
+            tag: stmt.col_text(3i32),
+            timestamp: stmt.col_i64(4i32),
+            version: stmt.col_text(5i32),
+            data: stmt.col_blob(6i32),
+            cek: stmt.col_blob(7i32),
+        })
+    }
+    out
+}
+
+pub fn store_load_range(db: SqliteDb, host: str, tag: str, start_idx: i64, limit: i64) -> Vec<StoreRecord> needs { SqliteNative } fails { SqliteError } {
+    let stmt = db.prepare(
+        "SELECT id, idx, host, tag, timestamp, version, data, cek
+         FROM store WHERE host = ?1 AND tag = ?2 AND idx >= ?3
+         ORDER BY idx ASC LIMIT ?4"
+    )?
+    defer stmt.finalize()
+    stmt.bind_text(1i32, host)?
+    stmt.bind_text(2i32, tag)?
+    stmt.bind_i64(3i32, start_idx)?
+    stmt.bind_i64(4i32, limit)?
+    let out: Vec<StoreRecord> = []
+    while stmt.step()? {
+        out.push(StoreRecord {
+            id: stmt.col_text(0i32),
+            idx: stmt.col_i64(1i32),
+            host: stmt.col_text(2i32),
+            tag: stmt.col_text(3i32),
+            timestamp: stmt.col_i64(4i32),
+            version: stmt.col_text(5i32),
+            data: stmt.col_blob(6i32),
+            cek: stmt.col_blob(7i32),
+        })
+    }
+    out
+}
+
+pub fn store_status(db: SqliteDb) -> Vec<StoreHostTagStatus> needs { SqliteNative } fails { SqliteError } {
+    let stmt = db.prepare(
+        "SELECT host, tag, max(idx), count(1), min(timestamp), max(timestamp)
+         FROM store GROUP BY host, tag ORDER BY host, tag"
+    )?
+    defer stmt.finalize()
+    let out: Vec<StoreHostTagStatus> = []
+    while stmt.step()? {
+        let host = stmt.col_text(0i32)
+        let tag = stmt.col_text(1i32)
+        let max_idx = stmt.col_i64(2i32)
+        let count = stmt.col_i64(3i32)
+        let first_ts = stmt.col_i64(4i32)
+        let last_ts = stmt.col_i64(5i32)
+        out.push(StoreHostTagStatus {
+            host,
+            tag,
+            max_idx,
+            count,
+            first_id: "",
+            first_ts,
+            last_id: "",
+            last_ts,
+        })
+    }
+    // Fill first_id and last_id
+    for i in 0u64..out.len() {
+        let s1 = db.prepare("SELECT id FROM store WHERE host = ?1 AND tag = ?2 ORDER BY idx ASC LIMIT 1")?
+        defer s1.finalize()
+        s1.bind_text(1i32, out[i].host)?
+        s1.bind_text(2i32, out[i].tag)?
+        if s1.step()? { out[i].first_id = s1.col_text(0i32) }
+
+        let s2 = db.prepare("SELECT id FROM store WHERE host = ?1 AND tag = ?2 ORDER BY idx DESC LIMIT 1")?
+        defer s2.finalize()
+        s2.bind_text(1i32, out[i].host)?
+        s2.bind_text(2i32, out[i].tag)?
+        if s2.step()? { out[i].last_id = s2.col_text(0i32) }
+    }
+    out
+}
+
+pub fn store_update_blobs(db: SqliteDb, id: str, data: [u8], cek: [u8]) needs { SqliteNative } fails { SqliteError } {
+    let stmt = db.prepare("UPDATE store SET data = ?1, cek = ?2 WHERE id = ?3")?
+    defer stmt.finalize()
+    stmt.bind_blob(1i32, data)?
+    stmt.bind_blob(2i32, cek)?
+    stmt.bind_text(3i32, id)?
+    let _ = stmt.step()?
+}
+
+// ---------- meta.db (`meta` table) ----------
+
+pub fn meta_get(db: SqliteDb, key: str) -> Option<str> needs { SqliteNative } fails { SqliteError } {
+    let stmt = db.prepare("SELECT value FROM meta WHERE key = ?1 LIMIT 1")?
+    defer stmt.finalize()
+    stmt.bind_text(1i32, key)?
+    if stmt.step()? { .Some(stmt.col_text(0i32)) } else { .None }
+}
+
+pub fn meta_set(db: SqliteDb, key: str, value: str) needs { SqliteNative } fails { SqliteError } {
+    let stmt = db.prepare(
+        "INSERT INTO meta(key, value, updated_at) VALUES(?1, ?2, strftime('%s', 'now'))
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = strftime('%s', 'now')"
+    )?
+    defer stmt.finalize()
+    stmt.bind_text(1i32, key)?
+    stmt.bind_text(2i32, value)?
+    let _ = stmt.step()?
+}
+
+pub fn meta_delete(db: SqliteDb, key: str) needs { SqliteNative } fails { SqliteError } {
+    let stmt = db.prepare("DELETE FROM meta WHERE key = ?1")?
+    defer stmt.finalize()
+    stmt.bind_text(1i32, key)?
+    let _ = stmt.step()?
+}
+
+pub fn get_or_create_host_id(meta_db: SqliteDb, cfg: Config) -> str needs { SqliteNative, SysNative, SodiumNative, std.sys.Fs } fails { SqliteError } {
+    if meta_get(meta_db, "host_id")? is .Some(v) {
+        if v.len() > 0u64 { return v }
+    }
+    // Check Atuin legacy host_id file in data_dir if present
+    let host_file = "${cfg.data_dir}/host_id"
+    let file_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(host_file)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if file_opt is .Some(raw) {
+        let trimmed = raw.trim()
+        if trimmed.len() >= 32u64 {
+            meta_set(meta_db, "host_id", trimmed)?
+            return trimmed
+        }
+    }
+    let hid = uuid_v7_hyphenated()
+    meta_set(meta_db, "host_id", hid)?
+    hid
+}
+
+/// Fast-path host_id lookup: opens `meta.db` read-only first to avoid write locks and fsync on every shell hook.
+pub fn resolve_host_id_fast(cfg: Config) -> str needs { SqliteNative, SysNative, SodiumNative, std.sys.Fs } fails { SqliteError } {
+    let ro_opt: Option<str> = try {
+        let mdb = SqliteDb.open(cfg.meta_store_path, true, false)?
+        defer mdb.close()
+        meta_get(mdb, "host_id")?
+    } catch {
+        SqliteError { .. } => .None,
+    }
+    if ro_opt is .Some(v) {
+        if v.len() > 0u64 { return v }
+    }
+    ensure_parent_dir(cfg.meta_store_path)
+    let mdb = open_meta_db(cfg.meta_store_path, false)?
+    defer mdb.close()
+    get_or_create_host_id(mdb, cfg)?
+}

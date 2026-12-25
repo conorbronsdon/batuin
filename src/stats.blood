@@ -1,0 +1,128 @@
+/// Command statistics (`batuin stats`).
+namespace batuin
+
+priv struct CmdCount {
+    cmd: str,
+    count: u64,
+}
+
+priv fn command_head(cmd: str) -> str {
+    let t = cmd.trim()
+    if t.len() == 0u64 { return "" }
+    let parts = t.split(" ")
+    let idx: u64 = 0u64
+    // Skip leading env assignments (FOO=bar) and sudo
+    while idx < parts.len() {
+        let p = parts[idx].trim()
+        if p.len() == 0u64 { idx += 1u64; continue }
+        if p == "sudo" || p == "env" || p.contains("=") {
+            idx += 1u64
+            continue
+        }
+        return p
+    }
+    parts[0].clone()
+}
+
+pub fn run_stats(
+    cfg: Config,
+    top_count: u64,
+    ngram_size: u64,
+    filter_mode: FilterMode,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, SqliteNative, SysNative } {
+    let db = try { open_history_db(cfg.db_path, true)? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin stats: ${message}")
+            return 1u8
+        },
+    }
+    defer db.close()
+
+    let cwd_opt: Option<str> = if filter_mode == FilterMode.Directory { .Some(sys_cwd()) } else { .None }
+    let ws_opt: Option<str> = if filter_mode == FilterMode.Workspace { find_workspace_root(sys_cwd()) } else { .None }
+    let sess_opt: Option<str> = if filter_mode == FilterMode.Session { std.sys.Env.var("ATUIN_SESSION") } else { .None }
+    let host_opt: Option<str> = if filter_mode == FilterMode.Host { .Some(sys_host_user()) } else { .None }
+
+    let table = try {
+        history_load_compact(db, cwd_opt, ws_opt, sess_opt, host_opt, .None, .None, .None, false, 0u64)?
+    } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin stats: ${message}")
+            return 1u8
+        },
+    }
+
+    let counts = Map.new<str, u64>()
+    let unique_cmds = Set.new<str>()
+    let total = table.rows
+
+    if ngram_size <= 1u64 {
+        for i in 0u64..total {
+            let full = table.cmd_str(i)
+            let _ = unique_cmds.insert(full.clone())
+            let key = command_head(full)
+            if key.len() == 0u64 { continue }
+            let cur = counts.lookup(key) ?? 0u64
+            counts.insert(move key, cur + 1u64)
+        }
+    } else {
+        for i in 0u64..total {
+            let _ = unique_cmds.insert(table.cmd_str(i))
+        }
+        if total >= ngram_size {
+            let i: u64 = 0u64
+            while i + ngram_size <= total {
+                // Table is newest-first, so chronological sequence is i+n-1 .. i
+                let buf = std.bytes.Bytes.with_capacity(64u64)
+                let k: u64 = ngram_size
+                while k > 0u64 {
+                    k -= 1u64
+                    if k + 1u64 < ngram_size { buf.push_str(" -> ") }
+                    buf.push_str(command_head(table.cmd_str(i + k)))
+                }
+                let key = try { buf.to_str()? } catch { std.Malformed { .. } => "" }
+                if key.len() > 0u64 {
+                    let cur = counts.lookup(key) ?? 0u64
+                    counts.insert(move key, cur + 1u64)
+                }
+                i += 1u64
+            }
+        }
+    }
+
+    let items: Vec<CmdCount> = []
+    counts.for_each({ k, v => items.push(CmdCount { cmd: k.clone(), count: v }) })
+    items.sort_by({ a, b =>
+        if a.count > b.count { std.Ordering.Less }
+        else if a.count < b.count { std.Ordering.Greater }
+        else if a.cmd < b.cmd { std.Ordering.Less }
+        else if a.cmd > b.cmd { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+
+    let show_n = std.num.min(top_count, items.len())
+    let max_c: u64 = if show_n > 0u64 { items[0].count } else { 1u64 }
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    for i in 0u64..show_n {
+        let c = items[i].count
+        let bar_len = if max_c > 0u64 { (c * 10u64 + max_c - 1u64) / max_c } else { 0u64 }
+        out.push_byte('[')
+        for b in 0u64..10u64 {
+            if b < bar_len { out.push_str("#") } else { out.push_byte(' ') }
+        }
+        out.push_str("] ")
+        out.push_u64(c)
+        out.push_str("\t")
+        out.push_str(items[i].cmd)
+        out.push_byte('\n')
+    }
+    out.push_str("Total commands:   ")
+    out.push_u64(total)
+    out.push_byte('\n')
+    out.push_str("Unique commands:  ")
+    out.push_u64(unique_cmds.len())
+    out.push_byte('\n')
+
+    let _ = try { std.sys.Stdio.write_out(out.view_of())? } catch { std.sys.IoError { .. } => () }
+    0u8
+}

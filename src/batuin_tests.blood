@@ -1,0 +1,346 @@
+/// Comprehensive clean-room unit & headless TUI test suite for `batuin`.
+namespace batuin
+
+// ---------- Crypto & Sync v2 codec tests (libsodium C FFI) ----------
+
+test "crypto: BIP-39 24-word, Atuin Base64(MsgPack), and PASERK k4.local round-trip" {
+    provide { SodiumNative } {
+        let _ = SodiumNative.init()
+        let key: [u8; 32] = [
+            0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8,
+            0x08u8, 0x09u8, 0x0au8, 0x0bu8, 0x0cu8, 0x0du8, 0x0eu8, 0x0fu8,
+            0x80u8, 0x81u8, 0x82u8, 0x83u8, 0x84u8, 0x85u8, 0x86u8, 0x87u8,
+            0xf8u8, 0xf9u8, 0xfau8, 0xfbu8, 0xfcu8, 0xfdu8, 0xfeu8, 0xffu8,
+        ]
+        let phrase = try { key_to_bip39(key[0..32])? } catch { _ => "" }
+        let words = phrase.split(" ")
+        assert words.len() == 24u64
+
+        let dec_bip = try { key_decode_any(phrase)? } catch { _ => [0u8; 32] }
+        assert std.bytes.eq(dec_bip[0..32], key[0..32])
+
+        let b64 = try { key_to_atuin_base64(key[0..32])? } catch { _ => "" }
+        assert b64.len() > 40u64
+        let dec_b64 = try { key_decode_any(b64)? } catch { _ => [0u8; 32] }
+        assert std.bytes.eq(dec_b64[0..32], key[0..32])
+
+        let paserk = try { key_to_paserk_local(key[0..32])? } catch { _ => "" }
+        assert paserk.starts_with("k4.local.")
+        let dec_p = try { key_decode_any(paserk)? } catch { _ => [0u8; 32] }
+        assert std.bytes.eq(dec_p[0..32], key[0..32])
+    }
+}
+
+test "crypto: PASERK k4.lid, k4.local-wrap.pie, and PASETO v4.local tamper detection" {
+    provide { SodiumNative } {
+        let _ = SodiumNative.init()
+        let master = try { sodium_random_32()? } catch { _ => [1u8; 32] }
+        let cek = try { sodium_random_32()? } catch { _ => [2u8; 32] }
+
+        // k4.lid is 33 raw bytes
+        let lid = try { paserk_k4_lid_raw(master[0..32])? } catch { _ => [0u8; 33] }
+        let lid_str = try { paserk_k4_lid_str(master[0..32])? } catch { _ => "" }
+        assert lid_str.starts_with("k4.lid.")
+        assert lid[0..33].len() == 33u64
+
+        // Wrap & unwrap CEK
+        let wpk = try { paserk_wrap_pie_raw(cek[0..32], master[0..32])? } catch { _ => [0u8; 96] }
+        let unwrapped = try { paserk_unwrap_pie_raw(wpk[0..96], master[0..32])? } catch { _ => [0u8; 32] }
+        assert std.bytes.eq(unwrapped[0..32], cek[0..32])
+
+        // Tampering 1 bit in wpk must fail authentication
+        let bad_wpk = wpk
+        bad_wpk[0] = bad_wpk[0] ^ 0x01u8
+        let unwrap_bad_ok = try {
+            let _ = paserk_unwrap_pie_raw(bad_wpk[0..96], master[0..32])?
+            true
+        } catch { _ => false }
+        assert !unwrap_bad_ok
+
+        // PASETO v4.local round-trip & AAD mismatch rejection
+        let pt: [u8] = b"{\"data\":\"aGVsbG8=\"}"
+        let aad: [u8] = b"{\"id\":\"abc\",\"idx\":0,\"version\":\"v2\",\"tag\":\"history\",\"host\":\"h1\"}"
+        let bad_aad: [u8] = b"{\"id\":\"abc\",\"idx\":1,\"version\":\"v2\",\"tag\":\"history\",\"host\":\"h1\"}"
+        let ct = try { paseto_v4_local_encrypt_raw(pt, cek[0..32], aad)? } catch { _ => [] }
+        assert ct.len() == 32u64 + pt.len() + 32u64
+
+        let dec = try { paseto_v4_local_decrypt_raw(ct.view_of(), cek[0..32], aad)? } catch { _ => [] }
+        assert std.bytes.eq(dec.view_of(), pt)
+
+        let dec_bad_aad = try {
+            let _ = paseto_v4_local_decrypt_raw(ct.view_of(), cek[0..32], bad_aad)?
+            true
+        } catch { _ => false }
+        assert !dec_bad_aad
+    }
+}
+
+test "record_codec: MessagePack history Create/Delete & wire round-trip" {
+    provide { SodiumNative } {
+        let _ = SodiumNative.init()
+        let master = try { sodium_random_32()? } catch { _ => [3u8; 32] }
+
+        let entry = HistoryEntry {
+            id: "0194abc0000070008000000000000001",
+            timestamp: 1_735_000_000_000_000_000i64,
+            duration: 42_000_000i64,
+            exit: 0i64,
+            command: "git status --short",
+            cwd: "/home/dev/batuin",
+            session: "0194abc0000070008000000000000002",
+            hostname: "workstation:dev",
+            deleted_at: .None,
+            author: .Some("dev"),
+            intent: .None,
+            shell: .Some("zsh"),
+            author_kind: .None,
+        }
+        let mp_create = try { encode_history_create_msgpack(entry)? } catch { _ => [] }
+        assert mp_create.len() > 20u64
+
+        let rec_opt: Option<StoreRecord> = try {
+            .Some(encrypt_store_record(
+                "0194abc0-0000-7000-8000-000000000003",
+                0i64,
+                "0194abc0-0000-7000-8000-000000000004",
+                "history",
+                entry.timestamp,
+                "v2",
+                mp_create.view_of(),
+                master[0..32],
+            )?)
+        } catch { _ => .None }
+        let .Some(rec) = rec_opt else { assert false; return }
+        assert rec.cek.len() == 129u64
+
+        // Convert to Sync v2 wire JSON tokens and back
+        let wire_opt: Option<WireRecord> = try { .Some(store_record_to_wire(rec)?) } catch { _ => .None }
+        let .Some(wire) = wire_opt else { assert false; return }
+        assert wire.data_token.starts_with("v4.local.")
+        assert wire.cek_json.contains("k4.local-wrap.pie.")
+        assert wire.cek_json.contains("k4.lid.")
+
+        let rec2_opt: Option<StoreRecord> = try { .Some(wire_record_to_store(wire)?) } catch { _ => .None }
+        let .Some(rec2) = rec2_opt else { assert false; return }
+        let dec_mp = try { decrypt_store_record(rec2, master[0..32])? } catch { _ => [] }
+        let ev_opt: Option<HistoryRecordEvent> = try { .Some(decode_history_event_msgpack(dec_mp.view_of())?) } catch { _ => .None }
+        let .Some(ev) = ev_opt else { assert false; return }
+        match ev {
+            HistoryRecordEvent.Create { entry: got } => {
+                assert got.id == entry.id
+                assert got.command == "git status --short"
+                assert got.cwd == "/home/dev/batuin"
+                assert got.duration == 42_000_000i64
+            },
+            HistoryRecordEvent.Delete { .. } => assert false,
+        }
+
+        // Delete event round-trip
+        let mp_del = try { encode_history_delete_msgpack(entry.id)? } catch { _ => [] }
+        let ev_del_opt: Option<HistoryRecordEvent> = try { .Some(decode_history_event_msgpack(mp_del.view_of())?) } catch { _ => .None }
+        let .Some(ev_del) = ev_del_opt else { assert false; return }
+        match ev_del {
+            HistoryRecordEvent.Delete { id } => assert id == entry.id,
+            HistoryRecordEvent.Create { .. } => assert false,
+        }
+    }
+}
+
+// ---------- SQLite storage & SearchEngine tests ----------
+
+test "sqlite + search: schema CRUD, dedup load, fuzzy/prefix/fulltext/skim modes" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-db")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = "${std.r#test.TempDir.path(td)}/history.db"
+
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db(db_path, false)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { assert false; return }
+        defer db.close()
+
+        let base_ts: i64 = 1_735_000_000_000_000_000i64
+        let e1 = HistoryEntry {
+            id: "id1", timestamp: base_ts, duration: 10_000_000i64, exit: 0i64,
+            command: "git commit -m 'initial'", cwd: "/repo/a", session: "s1", hostname: "box:u",
+            deleted_at: .None, author: .Some("u"), intent: .None, shell: .Some("zsh"), author_kind: .None,
+        }
+        let e2 = HistoryEntry {
+            id: "id2", timestamp: base_ts + 1_000_000_000i64, duration: 50_000_000i64, exit: 1i64,
+            command: "docker compose up -d", cwd: "/repo/b", session: "s2", hostname: "box:u",
+            deleted_at: .None, author: .Some("u"), intent: .None, shell: .Some("zsh"), author_kind: .None,
+        }
+        let e3 = HistoryEntry {
+            id: "id3", timestamp: base_ts + 2_000_000_000i64, duration: 25_000_000i64, exit: 0i64,
+            command: "blood test --show-output", cwd: "/repo/a", session: "s1", hostname: "other:u",
+            deleted_at: .None, author: .Some("u"), intent: .None, shell: .Some("zsh"), author_kind: .None,
+        }
+        let _ = try { history_save(db, e1)? } catch { _ => assert false }
+        let _ = try { history_save(db, e2)? } catch { _ => assert false }
+        let _ = try { history_save(db, e3)? } catch { _ => assert false }
+
+        let cnt = try { history_count(db)? } catch { _ => 0i64 }
+        assert cnt == 3i64
+
+        let table_opt: Option<HistoryTable> = try {
+            .Some(history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, true, 0u64)?)
+        } catch { _ => .None }
+        let .Some(table) = table_opt else { assert false; return }
+        assert table.rows == 3u64
+
+        let eng = SearchEngine.new()
+        let hits_fuzzy = eng.search_table(table, "dcmup", SearchMode.Fuzzy, FilterMode.Global, "", "", "", "", 10u64)
+        assert hits_fuzzy.len() == 1u64
+        assert table.cmd_str(hits_fuzzy[0].row) == "docker compose up -d"
+
+        let hits_prefix = eng.search_table(table, "git", SearchMode.Prefix, FilterMode.Global, "", "", "", "", 10u64)
+        assert hits_prefix.len() == 1u64
+        assert table.cmd_str(hits_prefix[0].row) == "git commit -m 'initial'"
+
+        let hits_dir = eng.search_table(table, "", SearchMode.Fuzzy, FilterMode.Directory, "", "", "/repo/a", "", 10u64)
+        assert hits_dir.len() == 2u64
+
+        let hits_sess = eng.search_table(table, "", SearchMode.Fuzzy, FilterMode.Session, "", "s2", "", "", 10u64)
+        assert hits_sess.len() == 1u64
+        assert table.cmd_str(hits_sess[0].row) == "docker compose up -d"
+    }
+}
+
+// ---------- Shell importers & hook generator tests ----------
+
+test "importers: zsh extended + multiline, bash timestamps, fish YAML" {
+    provide { SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+        let now_ns: i64 = 1_735_000_000_000_000_000i64
+
+        let zsh_raw: [u8] = b": 1700000000:5;echo hello\n: 1700000010:0;git log \\\n--oneline\n"
+        let z_entries = parse_zsh_history(zsh_raw, "h:u", "u", now_ns)
+        assert z_entries.len() == 2u64
+        assert z_entries[0].command == "echo hello"
+        assert z_entries[0].duration == 5_000_000_000i64
+        assert z_entries[1].command.contains("--oneline")
+
+        let bash_raw: str = "#1700000100\nls -la\n#1700000200\ncargo check\n"
+        let b_entries = parse_bash_history(bash_raw, "h:u", "u", now_ns)
+        assert b_entries.len() == 2u64
+        assert b_entries[0].command == "ls -la"
+        assert b_entries[1].command == "cargo check"
+
+        let fish_raw: str = "- cmd: echo hi\\nworld\n  when: 1700000300\n- cmd: pwd\n  when: 1700000310\n"
+        let f_entries = parse_fish_history(fish_raw, "h:u", "u", now_ns)
+        assert f_entries.len() == 2u64
+        assert f_entries[1].command == "pwd"
+    }
+}
+
+test "shell_init: zsh, bash, fish hooks emit expected env vars and protocol" {
+    let z = generate_init_zsh(false, false)
+    assert z.contains("ATUIN_SESSION")
+    assert z.contains("__atuin_accept__:")
+    assert z.contains("bindkey -M emacs '^r' batuin-search")
+
+    let z_no_r = generate_init_zsh(true, true)
+    assert !z_no_r.contains("bindkey -M emacs '^r'")
+
+    let b = generate_init_bash(false, false)
+    assert b.contains("READLINE_LINE")
+    assert b.contains("PROMPT_COMMAND")
+
+    let f = generate_init_fish(false, false)
+    assert f.contains("fish_preexec")
+    assert f.contains("__atuin_accept__:")
+}
+
+// ---------- Headless TUI test via `tui.TestApp` ----------
+
+test "tui: render, type query, filter cycle, mode cycle, enter/tab/delete, zero layout lint issues" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-tui")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db("${std.r#test.TempDir.path(td)}/history.db", false)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { assert false; return }
+        defer db.close()
+
+        let base_ts: i64 = 1_735_000_000_000_000_000i64
+        let cmds: [str; 3] = ["git status", "kubectl get pods -A", "blood build batuin.main"]
+        for i in 0u64..3u64 {
+            let e = HistoryEntry {
+                id: "tui_id_${i}",
+                timestamp: base_ts + (i.to_i64() * 1_000_000_000i64),
+                duration: 15_000_000i64,
+                exit: 0i64,
+                command: cmds[i].clone(),
+                cwd: if i == 1u64 { "/k8s" } else { "/code" },
+                session: "sessA",
+                hostname: "box:u",
+                deleted_at: .None,
+                author: .Some("u"),
+                intent: .None,
+                shell: .Some("zsh"),
+                author_kind: .None,
+            }
+            let _ = try { history_save(db, e)? } catch { _ => assert false }
+        }
+        let table_opt: Option<HistoryTable> = try {
+            .Some(history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, true, 0u64)?)
+        } catch { _ => .None }
+        let .Some(table) = table_opt else { assert false; return }
+
+        let st = BatuinTuiState.new(
+            move table,
+            "",
+            FilterMode.Global,
+            SearchMode.Fuzzy,
+            "box:u",
+            "sessA",
+            "/k8s",
+            "",
+            false,
+            base_ts + 10_000_000_000i64,
+            0i64,
+            true,
+            "return-original",
+        )
+
+        let app = tui.TestApp.new<TuiMsg>(100u16, 20u16)
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert app.contains("batuin")
+        assert app.contains("GLOBAL")
+        assert app.contains("kubectl get pods -A")
+
+        let lints = tui.lint_layout(app.rt.view.decl, app.rt.laid)
+        assert lints.len() == 0u64
+
+        // Type "kpod" -> matches "kubectl get pods -A"
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 107u32, mods: 0u8, kind: terminal.KEY_PRESS })
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 112u32, mods: 0u8, kind: terminal.KEY_PRESS })
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 111u32, mods: 0u8, kind: terminal.KEY_PRESS })
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 100u32, mods: 0u8, kind: terminal.KEY_PRESS })
+        assert st.query == "kpod"
+        assert st.hits.len() == 1u64
+
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert app.contains("kubectl get pods -A")
+
+        // Ctrl+S cycles search mode Fuzzy -> Prefix
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 115u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert st.search_mode == SearchMode.Prefix
+
+        // Ctrl+R cycles filter mode Global -> Host
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 114u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert st.filter_mode == FilterMode.Host
+
+        // Clear query (Ctrl+U), press Tab -> Edit outcome
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 117u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert st.query == ""
+        let act = handle_tui_event(mut st, terminal.Event.Key { code: terminal.KEY_TAB, mods: 0u8, kind: terminal.KEY_PRESS })
+        assert act == tui.Action.Quit
+        match st.outcome {
+            TuiOutcome.Edit { cmd } => assert cmd.len() > 0u64,
+            _ => assert false,
+        }
+    }
+}

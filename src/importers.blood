@@ -1,0 +1,266 @@
+/// Shell history importers (`batuin import zsh|bash|fish|auto`).
+namespace batuin
+
+priv fn import_default_histfile(shell: str) -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    if shell == "zsh" {
+        if std.sys.Env.var("HISTFILE") is .Some(hf) {
+            if hf.len() > 0u64 { return hf }
+        }
+        return "${home}/.zsh_history"
+    }
+    if shell == "bash" {
+        if std.sys.Env.var("HISTFILE") is .Some(hf) {
+            if hf.len() > 0u64 { return hf }
+        }
+        return "${home}/.bash_history"
+    }
+    if shell == "fish" {
+        if std.sys.Env.var("HISTFILE") is .Some(hf) {
+            if hf.len() > 0u64 { return hf }
+        }
+        if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+            if xdg.len() > 0u64 { return "${xdg}/fish/fish_history" }
+        }
+        return "${home}/.local/share/fish/fish_history"
+    }
+    "${home}/.bash_history"
+}
+
+/// Decodes zsh metafied bytes (0x83 followed by byte XOR 0x20).
+priv fn unmeta_zsh_bytes(raw: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(raw.len())
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        if raw[i] == 0x83u8 && i + 1u64 < n {
+            out.push(raw[i + 1u64] ^ 0x20u8)
+            i += 2u64
+        } else {
+            out.push(raw[i])
+            i += 1u64
+        }
+    }
+    out
+}
+
+priv fn make_imported_entry(
+    cmd: str,
+    ts_ns: i64,
+    dur_ns: i64,
+    session: str,
+    hostname: str,
+    shell_name: str,
+    user: str,
+) -> HistoryEntry needs { SysNative, SodiumNative } {
+    HistoryEntry {
+        id: uuid_v7_compact(),
+        timestamp: ts_ns,
+        duration: dur_ns,
+        exit: 0i64,
+        command: cmd.clone(),
+        cwd: "unknown",
+        session: session.clone(),
+        hostname: hostname.clone(),
+        deleted_at: .None,
+        author: .Some(user.clone()),
+        intent: .None,
+        shell: .Some(shell_name.clone()),
+        author_kind: .None,
+    }
+}
+
+pub fn parse_zsh_history(
+    raw_bytes: [u8],
+    hostname: str,
+    user: str,
+    now_ns: i64,
+) -> Vec<HistoryEntry> needs { SysNative, SodiumNative } {
+    let decoded = unmeta_zsh_bytes(raw_bytes)
+    let text = try { std.text.from_utf8_slice(decoded.view_of())? } catch { std.Malformed { .. } => "" }
+    let lines = text.lines()
+    let session = uuid_v7_compact()
+    let out: Vec<HistoryEntry> = []
+
+    let i: u64 = 0u64
+    let n = lines.len()
+    let seq: i64 = 0i64
+    while i < n {
+        let line = lines[i]
+        i += 1u64
+        if line.len() == 0u64 { continue }
+
+        // Accumulate backslash-escaped multiline commands
+        let acc = std.bytes.Bytes.with_capacity(line.len() + 32u64)
+        acc.push_str(line)
+        while acc.len() > 0u64 && acc.view_of()[acc.len() - 1u64] == '\\' && i < n {
+            let next_line = lines[i]
+            i += 1u64
+            acc.push_byte('\n')
+            acc.push_str(next_line)
+        }
+        let full = try { acc.to_str()? } catch { std.Malformed { .. } => continue }
+
+        let ts_ns = now_ns - (n.to_i64() - seq) * 1_000_000i64
+        let dur_ns: i64 = -1i64
+        let cmd = full.clone()
+
+        // Extended zsh format: `: <unix_secs>:<duration_secs>;<command>`
+        if full.starts_with(": ") {
+            let semi_opt: Option<u64> = try { .Some(full.find(";")?) } catch { std.NotFound { .. } => .None }
+            if semi_opt is .Some(semi) {
+                let meta = full[2..semi]
+                let colon_opt: Option<u64> = try { .Some(meta.find(":")?) } catch { std.NotFound { .. } => .None }
+                if colon_opt is .Some(cpos) {
+                    let ts_s_opt: Option<i64> = try { .Some(std.num.parse_i64(meta[0..cpos].trim())?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                    let dur_s_opt: Option<i64> = try { .Some(std.num.parse_i64(meta[(cpos + 1u64)..meta.len()].trim())?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+                    if ts_s_opt is .Some(ts_s) {
+                        ts_ns = ts_s * 1_000_000_000i64 + seq
+                    }
+                    if dur_s_opt is .Some(dur_s) {
+                        dur_ns = dur_s * 1_000_000_000i64
+                    }
+                    cmd = full[(semi + 1u64)..full.len()].clone()
+                }
+            }
+        }
+
+        let trimmed = cmd.trim()
+        if trimmed.len() == 0u64 { continue }
+        out.push(make_imported_entry(trimmed, ts_ns, dur_ns, session, hostname, "zsh", user))
+        seq += 1i64
+    }
+    out
+}
+
+pub fn parse_bash_history(
+    text: str,
+    hostname: str,
+    user: str,
+    now_ns: i64,
+) -> Vec<HistoryEntry> needs { SysNative, SodiumNative } {
+    let lines = text.lines()
+    let session = uuid_v7_compact()
+    let out: Vec<HistoryEntry> = []
+    let n = lines.len()
+    let pending_ts: Option<i64> = .None
+    let seq: i64 = 0i64
+
+    for i in 0u64..n {
+        let line = lines[i]
+        if line.starts_with("#") && line.len() > 1u64 {
+            let rest = line[1..line.len()].trim()
+            let ts_opt: Option<i64> = try { .Some(std.num.parse_i64(rest)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+            if ts_opt is .Some(ts_s) {
+                pending_ts = .Some(ts_s * 1_000_000_000i64)
+                continue
+            }
+        }
+        let trimmed = line.trim()
+        if trimmed.len() == 0u64 { continue }
+        let ts_ns = match pending_ts {
+            .Some(v) => v + seq,
+            .None => now_ns - (n.to_i64() - seq) * 1_000_000i64,
+        }
+        pending_ts = .None
+        out.push(make_imported_entry(trimmed, ts_ns, -1i64, session, hostname, "bash", user))
+        seq += 1i64
+    }
+    out
+}
+
+pub fn parse_fish_history(
+    text: str,
+    hostname: str,
+    user: str,
+    now_ns: i64,
+) -> Vec<HistoryEntry> needs { SysNative, SodiumNative } {
+    let lines = text.lines()
+    let session = uuid_v7_compact()
+    let out: Vec<HistoryEntry> = []
+    let cur_cmd: Option<str> = .None
+    let cur_ts: Option<i64> = .None
+    let seq: i64 = 0i64
+
+    for line in lines {
+        if line.starts_with("- cmd: ") {
+            if cur_cmd is .Some(prev) {
+                let ts_ns = (cur_ts ?? (now_ns - 1_000_000i64)) + seq
+                if prev.len() > 0u64 {
+                    out.push(make_imported_entry(prev, ts_ns, -1i64, session, hostname, "fish", user))
+                    seq += 1i64
+                }
+            }
+            let raw_cmd = line[7..line.len()].clone().replace("\\n", "\n").replace("\\\\", "\\")
+            cur_cmd = .Some(raw_cmd)
+            cur_ts = .None
+        } else if line.starts_with("  when: ") {
+            let s = line[8..line.len()].trim()
+            let ts_opt: Option<i64> = try { .Some(std.num.parse_i64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+            if ts_opt is .Some(ts_s) { cur_ts = .Some(ts_s * 1_000_000_000i64) }
+        }
+    }
+    if cur_cmd is .Some(prev) {
+        let ts_ns = (cur_ts ?? now_ns) + seq
+        if prev.len() > 0u64 {
+            out.push(make_imported_entry(prev, ts_ns, -1i64, session, hostname, "fish", user))
+        }
+    }
+    out
+}
+
+pub fn run_import(cfg: Config, shell_arg: str, file_override: Option<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, SqliteNative, SysNative, SodiumNative } {
+    let shell = if shell_arg == "auto" {
+        let env_sh = std.sys.Env.var("SHELL") ?? "bash"
+        if env_sh.ends_with("zsh") { "zsh" }
+        else if env_sh.ends_with("fish") { "fish" }
+        else { "bash" }
+    } else {
+        shell_arg
+    }
+
+    let path = match file_override {
+        .Some(p) => p,
+        .None => import_default_histfile(shell),
+    }
+
+    let raw_bytes: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("batuin import: cannot read '${path}'")
+            return 1u8
+        },
+    }
+
+    let hostname = sys_host_user()
+    let user = sys_username()
+    let now_ns = sys_wall_time_ns()
+
+    let entries: Vec<HistoryEntry> = if shell == "zsh" {
+        parse_zsh_history(raw_bytes.view_of(), hostname, user, now_ns)
+    } else if shell == "fish" {
+        let txt = try { std.text.from_utf8_slice(raw_bytes.view_of())? } catch { std.Malformed { .. } => "" }
+        parse_fish_history(txt, hostname, user, now_ns)
+    } else {
+        let txt = try { std.text.from_utf8_slice(raw_bytes.view_of())? } catch { std.Malformed { .. } => "" }
+        parse_bash_history(txt, hostname, user, now_ns)
+    }
+
+    let db = try { open_history_db(cfg.db_path, false)? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin import: db error: ${message}")
+            return 1u8
+        },
+    }
+    defer db.close()
+
+    let inserted = try { history_save_batch(db, entries.view_of())? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin import: insert error: ${message}")
+            return 1u8
+        },
+    }
+    let _ = try { std.sys.Stdio.write_out("Imported ${inserted} commands from ${shell} (${entries.len()} parsed)\n")? } catch { std.sys.IoError { .. } => () }
+    0u8
+}

@@ -1,0 +1,207 @@
+/// Atuin-compatible configuration loader (`~/.config/atuin/config.toml` + env overrides).
+namespace batuin
+
+pub struct Config {
+    pub config_dir: str,
+    pub data_dir: str,
+    pub db_path: str,
+    pub record_store_path: str,
+    pub meta_store_path: str,
+    pub key_path: str,
+    pub session_path: str,
+    pub sync_address: str,
+    pub search_mode: str,
+    pub filter_mode: str,
+    pub inline_height: u64,
+    pub style: str,
+    pub invert: bool,
+    pub show_preview: bool,
+    pub history_format: str,
+    pub strip_trailing_whitespace: bool,
+    pub workspaces: bool,
+    pub sync_records: bool,
+    pub auto_sync: bool,
+    pub exit_mode: str,
+    pub timezone: str,
+    pub history_filter: Vec<str>,
+    pub cwd_filter: Vec<str>,
+    pub bind_ctrl_r: bool,
+    pub bind_up_arrow: bool,
+}
+
+priv fn expand_tilde(path: str, home: str) -> str {
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") {
+        let rest = path[1..path.len()]
+        return "${home}${rest}"
+    }
+    path.clone()
+}
+
+priv fn default_home() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? "/tmp"
+}
+
+priv fn resolve_config_dir(home: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("ATUIN_CONFIG_DIR") is .Some(d) {
+        if d.len() > 0u64 { return expand_tilde(d, home) }
+    }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+        if xdg.len() > 0u64 { return "${expand_tilde(xdg, home)}/atuin" }
+    }
+    "${home}/.config/atuin"
+}
+
+priv fn resolve_data_dir(home: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+        if xdg.len() > 0u64 { return "${expand_tilde(xdg, home)}/atuin" }
+    }
+    "${home}/.local/share/atuin"
+}
+
+priv fn extract_str_array(doc: toml.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if doc.get_array(key) is .Some(items) {
+        for item in items {
+            if item is toml.Value.Str(s) {
+                out.push(s.clone())
+            }
+        }
+    }
+    out
+}
+
+pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
+    let home = default_home()
+    let config_dir = resolve_config_dir(home)
+    let data_dir = resolve_data_dir(home)
+
+    let cfg = Config {
+        config_dir: config_dir.clone(),
+        data_dir: data_dir.clone(),
+        db_path: "${data_dir}/history.db",
+        record_store_path: "${data_dir}/records.db",
+        meta_store_path: "${data_dir}/meta.db",
+        key_path: "${data_dir}/key",
+        session_path: "${data_dir}/session",
+        sync_address: "https://api.atuin.sh",
+        search_mode: "fuzzy",
+        filter_mode: "global",
+        inline_height: 40u64,
+        style: "compact",
+        invert: false,
+        show_preview: true,
+        history_format: "{time}\t{command}\t{duration}",
+        strip_trailing_whitespace: true,
+        workspaces: true,
+        sync_records: true,
+        auto_sync: false,
+        exit_mode: "return-original",
+        timezone: "local",
+        history_filter: [],
+        cwd_filter: [],
+        bind_ctrl_r: true,
+        bind_up_arrow: true,
+    }
+
+    let config_file = "${config_dir}/config.toml"
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(config_file)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+
+    if raw_opt is .Some(text) {
+        let parsed: Option<toml.Value> = try {
+            .Some(toml.parse(text)?)
+        } catch {
+            toml.Error { .. } => .None,
+        }
+        if parsed is .Some(doc) {
+            if doc.get_str("db_path") is .Some(v) { cfg.db_path = expand_tilde(v, home) }
+            if doc.get_str("record_store_path") is .Some(v) { cfg.record_store_path = expand_tilde(v, home) }
+            if doc.get_str("meta_store_path") is .Some(v) { cfg.meta_store_path = expand_tilde(v, home) }
+            if doc.get_str("key_path") is .Some(v) { cfg.key_path = expand_tilde(v, home) }
+            if doc.get_str("session_path") is .Some(v) { cfg.session_path = expand_tilde(v, home) }
+            if doc.get_str("sync_address") is .Some(v) { cfg.sync_address = v }
+            if doc.get_str("search_mode") is .Some(v) { cfg.search_mode = v }
+            if doc.get_str("filter_mode") is .Some(v) { cfg.filter_mode = v }
+            if doc.get_int("inline_height") is .Some(v) { if v >= 0i64 { cfg.inline_height = v.to_u64() } }
+            if doc.get_str("style") is .Some(v) { cfg.style = v }
+            if doc.get_bool("invert") is .Some(v) { cfg.invert = v }
+            if doc.get_bool("show_preview") is .Some(v) { cfg.show_preview = v }
+            if doc.get_str("history_format") is .Some(v) { cfg.history_format = v }
+            if doc.get_bool("strip_trailing_whitespace") is .Some(v) { cfg.strip_trailing_whitespace = v }
+            if doc.get_bool("workspaces") is .Some(v) { cfg.workspaces = v }
+            if doc.get_bool("auto_sync") is .Some(v) { cfg.auto_sync = v }
+            if doc.get_str("exit_mode") is .Some(v) { cfg.exit_mode = v }
+            if doc.get_str("timezone") is .Some(v) { cfg.timezone = v }
+            if doc.get_bool("bind_ctrl_r") is .Some(v) { cfg.bind_ctrl_r = v }
+            if doc.get_bool("bind_up_arrow") is .Some(v) { cfg.bind_up_arrow = v }
+            cfg.history_filter = extract_str_array(doc, "history_filter")
+            cfg.cwd_filter = extract_str_array(doc, "cwd_filter")
+            if doc.get_table("sync") is .Some(st) {
+                if st.get_bool("records") is .Some(b) { cfg.sync_records = b }
+            }
+        }
+    }
+
+    // Environment overrides (Atuin-compatible)
+    if std.sys.Env.var("ATUIN_DB_PATH") is .Some(v) {
+        if v.len() > 0u64 { cfg.db_path = expand_tilde(v, home) }
+    }
+    if std.sys.Env.var("ATUIN_RECORD_STORE_PATH") is .Some(v) {
+        if v.len() > 0u64 { cfg.record_store_path = expand_tilde(v, home) }
+    }
+    if std.sys.Env.var("ATUIN_META_STORE_PATH") is .Some(v) {
+        if v.len() > 0u64 { cfg.meta_store_path = expand_tilde(v, home) }
+    }
+    if std.sys.Env.var("ATUIN_KEY_PATH") is .Some(v) {
+        if v.len() > 0u64 { cfg.key_path = expand_tilde(v, home) }
+    }
+    if std.sys.Env.var("ATUIN_SESSION_PATH") is .Some(v) {
+        if v.len() > 0u64 { cfg.session_path = expand_tilde(v, home) }
+    }
+    if std.sys.Env.var("ATUIN_SYNC_ADDRESS") is .Some(v) {
+        if v.len() > 0u64 { cfg.sync_address = v }
+    }
+
+    cfg
+}
+
+pub fn ensure_parent_dir(path: str) needs { std.sys.Fs } {
+    let parent_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch { std.NotFound { .. } => .None }
+    if parent_opt is .Some(p) {
+        if p.len() > 0u64 {
+            let ex = try { std.sys.Fs.exists(p)? } catch { std.sys.IoError { .. } => false }
+            if !ex {
+                let _ = try { std.sys.Fs.make_dir_all(p)? } catch { std.sys.IoError { .. } => () }
+            }
+        }
+    }
+}
+
+/// Resolves timezone offset in seconds from config/flag (`local`, `l`, `utc`, `+9`, `-05:30`).
+pub fn resolve_tz_offset_secs(tz: str, epoch_secs: i64) -> i64 needs { SysNative } {
+    let t = tz.trim()
+    if t.len() == 0u64 || t == "local" || t == "l" {
+        return sys_local_offset_secs(epoch_secs)
+    }
+    if t == "utc" || t == "UTC" || t == "Z" || t == "0" {
+        return 0i64
+    }
+    let sign: i64 = if t.starts_with("-") { -1i64 } else { 1i64 }
+    let rest: str = if t.starts_with("+") || t.starts_with("-") { t[1..t.len()].clone() } else { t.clone() }
+    let parts = rest.split(":")
+    let h: i64 = if parts.len() >= 1u64 {
+        try { std.num.parse_i64(parts[0])? } catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+    } else { 0i64 }
+    let m: i64 = if parts.len() >= 2u64 {
+        try { std.num.parse_i64(parts[1])? } catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+    } else { 0i64 }
+    let s: i64 = if parts.len() >= 3u64 {
+        try { std.num.parse_i64(parts[2])? } catch { std.Malformed { .. } => 0i64, std.Overflow { .. } => 0i64 }
+    } else { 0i64 }
+    sign * (h * 3600i64 + m * 60i64 + s)
+}
