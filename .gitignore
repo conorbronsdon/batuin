@@ -1,0 +1,8 @@
+/.blood-cache/
+/build/
+/target/
+*.o
+*.a
+*.so
+*.tmp
+.DS_Store
