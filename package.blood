@@ -23,6 +23,7 @@ Package {
             "batuin_sodium_*",
             "batuin_tls_*",
             "batuin_sys_*",
+            "batuin_daemon_*",
         ]
         linux: Link {
             c_sources: [
@@ -30,6 +31,7 @@ Package {
                 "csrc/batuin_sodium.c",
                 "csrc/batuin_openssl.c",
                 "csrc/batuin_sys.c",
+                "csrc/batuin_daemon.c",
             ]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-D_POSIX_C_SOURCE=200809L"]
             libs: ["sqlite3", "sodium", "ssl", "crypto"]
@@ -40,6 +42,7 @@ Package {
                 "csrc/batuin_sodium.c",
                 "csrc/batuin_openssl.c",
                 "csrc/batuin_sys.c",
+                "csrc/batuin_daemon.c",
             ]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-I/opt/homebrew/include", "-I/usr/local/include"]
             libs: ["sqlite3", "sodium", "ssl", "crypto"]

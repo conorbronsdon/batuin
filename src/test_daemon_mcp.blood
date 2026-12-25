@@ -1,0 +1,471 @@
+/// Unit & integration tests for Daemon IPC, `history tail`, PTY/Output capture,
+/// MCP JSON-RPC 2.0 server, Threads/Resume, AI-agent Hooks, and AI assistant helpers.
+/// All tests run in isolated `TempDir` paths — NEVER touching `~/.local/share/atuin/*`.
+namespace batuin
+
+priv fn td_make_isolated_config(base_dir: str) -> Config {
+    Config {
+        config_dir: "${base_dir}/config",
+        data_dir: "${base_dir}/data",
+        db_path: "${base_dir}/data/history.db",
+        record_store_path: "${base_dir}/data/records.db",
+        meta_store_path: "${base_dir}/data/meta.db",
+        key_path: "${base_dir}/data/key",
+        session_path: "${base_dir}/data/session",
+        sync_address: "https://api.atuin.sh",
+        search_mode: "fuzzy",
+        filter_mode: "global",
+        inline_height: 40u64,
+        style: "compact",
+        invert: false,
+        show_preview: true,
+        history_format: "{time}\t{command}\t{duration}",
+        strip_trailing_whitespace: true,
+        workspaces: true,
+        sync_records: false,
+        auto_sync: false,
+        exit_mode: "return-original",
+        timezone: "utc",
+        history_filter: [],
+        cwd_filter: [],
+        bind_ctrl_r: true,
+        bind_up_arrow: true,
+    }
+}
+
+priv fn td_read_fd_line_str(fd: i32, timeout_ms: i32) -> Option<str> needs { DaemonNative } {
+    let cap: u64 = 65536u64
+    let buf: Vec<u8> = Vec.with_capacity(cap)
+    for _i in 0u64..cap { buf.push(0u8) }
+    let n: u64 = 0u64
+    let rc = DaemonNative.fd_read_line(fd, mut buf.items.slice_mut(0u64, cap), timeout_ms, mut n)
+    if rc != 1i32 { return .None }
+    buf.truncate(n)
+    let s = try { std.text.from_utf8(buf)? } catch { std.Malformed { .. } => return .None }
+    .Some(s)
+}
+
+// ---------- 1. Daemon Unix Socket IPC, PID file & History Tail ----------
+
+test "daemon: Unix socket IPC status/history_start/history_end/search/tail/stop and PID file" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, OpenSslNative, SysNative, DaemonNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-daemon")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let cfg = td_make_isolated_config(base)
+        let sock_path = "${base}/batuin.sock"
+        let pid_path = "${base}/batuin.pid"
+        let dcfg = DaemonConfig {
+            enabled: true,
+            autostart: false,
+            sync_frequency: 300i64,
+            socket_path: sock_path.clone(),
+            pidfile_path: pid_path.clone(),
+            log_path: "${base}/daemon.log",
+        }
+
+        // PID file lifecycle
+        let my_pid = DaemonNative.getpid()
+        assert my_pid > 0i64
+        assert DaemonNative.pid_alive(my_pid) == 1i32
+        let pfb: [u8] = pid_path
+        assert DaemonNative.pidfile_write(pfb, my_pid) == 0i32
+        assert DaemonNative.pidfile_read(pfb) == my_pid
+        assert DaemonNative.unlink(pfb) == 0i32
+        assert DaemonNative.pidfile_read(pfb) == -1i64
+
+        // Real AF_UNIX listener in isolated TempDir
+        let spb: [u8] = sock_path
+        let lfd = DaemonNative.unix_listen(spb, 16i32)
+        assert lfd >= 0i32
+        defer {
+            let _ = DaemonNative.fd_close(lfd)
+            let _ = DaemonNative.unlink(spb)
+        }
+
+        let st = DaemonState.new(sys_wall_time_ns(), 0i64)
+
+        // (a) Subscribe a `history tail` client over Unix socket
+        let tail_cfd = DaemonNative.unix_connect(spb, 1000i32)
+        assert tail_cfd >= 0i32
+        defer { let _ = DaemonNative.fd_close(tail_cfd) }
+        let tail_req: [u8] = b"{\"op\":\"tail\"}\n"
+        assert DaemonNative.fd_write_all(tail_cfd, tail_req, 1000i32) == 0i32
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 100i32)
+        assert st.tail_fds.len() == 1u64
+        let tail_ack = td_read_fd_line_str(tail_cfd, 1000i32) ?? ""
+        assert tail_ack.contains("\"subscribed\":true")
+
+        // (b) Send `history_start` over a second Unix socket client -> writes DB & pushes to tail subscriber!
+        let c1 = DaemonNative.unix_connect(spb, 1000i32)
+        assert c1 >= 0i32
+        let start_req: [u8] = b"{\"op\":\"history_start\",\"id\":\"hid_daemon_1\",\"command\":\"blood check --all\",\"cwd\":\"/tmp/work\",\"session\":\"s_ipc\",\"hostname\":\"dev:u\",\"timestamp\":1735000001000000000}\n"
+        assert DaemonNative.fd_write_all(c1, start_req, 1000i32) == 0i32
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 100i32)
+        let r1 = td_read_fd_line_str(c1, 1000i32) ?? ""
+        let _ = DaemonNative.fd_close(c1)
+        assert r1.contains("\"ok\":true")
+        assert r1.contains("hid_daemon_1")
+
+        // Verify tail client received live start event!
+        let ev1 = td_read_fd_line_str(tail_cfd, 1000i32) ?? ""
+        assert ev1.contains("\"phase\":\"start\"")
+        assert ev1.contains("blood check --all")
+
+        // (c) Send `history_end` -> updates exit/duration & pushes end event to tail subscriber!
+        let c2 = DaemonNative.unix_connect(spb, 1000i32)
+        assert c2 >= 0i32
+        let end_req: [u8] = b"{\"op\":\"history_end\",\"id\":\"hid_daemon_1\",\"exit\":0,\"duration\":12000000}\n"
+        assert DaemonNative.fd_write_all(c2, end_req, 1000i32) == 0i32
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 100i32)
+        let r2 = td_read_fd_line_str(c2, 1000i32) ?? ""
+        let _ = DaemonNative.fd_close(c2)
+        assert r2.contains("\"ok\":true")
+        assert r2.contains("\"duration\":12000000")
+
+        let ev2 = td_read_fd_line_str(tail_cfd, 1000i32) ?? ""
+        assert ev2.contains("\"phase\":\"end\"")
+        assert ev2.contains("\"exit\":0")
+
+        // (d) Send `search` & `status` & `stop`
+        let c3 = DaemonNative.unix_connect(spb, 1000i32)
+        assert c3 >= 0i32
+        let search_req: [u8] = b"{\"op\":\"search\",\"query\":\"blood\",\"limit\":5}\n"
+        assert DaemonNative.fd_write_all(c3, search_req, 1000i32) == 0i32
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 100i32)
+        let r3 = td_read_fd_line_str(c3, 1000i32) ?? ""
+        let _ = DaemonNative.fd_close(c3)
+        assert r3.contains("blood check --all")
+
+        let c4 = DaemonNative.unix_connect(spb, 1000i32)
+        assert c4 >= 0i32
+        let status_req: [u8] = b"{\"op\":\"status\"}\n"
+        assert DaemonNative.fd_write_all(c4, status_req, 1000i32) == 0i32
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 100i32)
+        let r4 = td_read_fd_line_str(c4, 1000i32) ?? ""
+        let _ = DaemonNative.fd_close(c4)
+        assert r4.contains("\"history_count\":1")
+        assert r4.contains("\"tail_subscribers\":1")
+
+        let c5 = DaemonNative.unix_connect(spb, 1000i32)
+        assert c5 >= 0i32
+        let stop_req: [u8] = b"{\"op\":\"stop\"}\n"
+        assert DaemonNative.fd_write_all(c5, stop_req, 1000i32) == 0i32
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 100i32)
+        let r5 = td_read_fd_line_str(c5, 1000i32) ?? ""
+        let _ = DaemonNative.fd_close(c5)
+        assert r5.contains("\"stopping\":true")
+        assert st.stop_requested
+
+        for tfd in st.tail_fds { let _ = DaemonNative.fd_close(tfd) }
+    }
+}
+
+// ---------- 2. Output Capture, OSC 18188735 Markers, Search & PTY Proxy ----------
+
+test "output_pty: capture, OSC 18188735 parser, output.db FTS search, range slicing, clean, init" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative, DaemonNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-out")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let odb_path = "${base}/output.db"
+
+        // Real shell capture via DaemonNative.run_capture
+        let buf: [u8; 4096] = [0u8; 4096]
+        let out_n: u64 = 0u64
+        let exit_c: i32 = -1i32
+        let cmd: [u8] = b"echo line0_ok; echo ERROR_ENOSPC_DISK_FULL 1>&2; echo line2_done"
+        assert DaemonNative.run_capture(cmd, mut buf[0..4096], mut out_n, mut exit_c) == 0i32
+        assert exit_c == 0i32
+        let cap_str = try { std.text.from_utf8_slice(buf[0..out_n])? } catch { _ => "" }
+        assert cap_str.contains("ERROR_ENOSPC_DISK_FULL")
+
+        // OSC 18188735 boundary marker parser
+        let osc_stream = "noise\x1b]18188735;start;hid_osc_1\x07hello from pty\nline two\x1b]18188735;end;hid_osc_1;0\x07tail"
+        let segs = parse_osc_18188735_segments(osc_stream)
+        assert segs.len() == 1u64
+        assert segs[0].history_id == "hid_osc_1"
+        assert segs[0].exit_code == 0i64
+        assert segs[0].output == "hello from pty\nline two"
+
+        // output.db CRUD + search + negative range slicing + clean
+        let odb_opt: Option<SqliteDb> = try { .Some(open_output_db(odb_path, false)?) } catch { _ => .None }
+        let .Some(odb) = odb_opt else { assert false; return }
+        defer odb.close()
+
+        let base_ts: i64 = 1_735_000_000_000_000_000i64
+        let r1 = CapturedOutput {
+            id: "out1", history_id: "h_fail_1", command: "pg_ctl start", cwd: "/srv/db",
+            exit_code: 1i64, timestamp: base_ts,
+            output: "starting postgres\nFATAL: connection refused on port 5432\ncheck pg_hba.conf\ndone",
+            byte_len: 75i64,
+        }
+        let r2 = CapturedOutput {
+            id: "out2", history_id: "h_ok_2", command: "echo hi", cwd: "/tmp",
+            exit_code: 0i64, timestamp: base_ts + 5_000_000_000i64,
+            output: cap_str, byte_len: out_n.to_i64(),
+        }
+        let _ = try { output_save(odb, r1)? } catch { _ => assert false }
+        let _ = try { output_save(odb, r2)? } catch { _ => assert false }
+
+        let fetched = try { output_get_by_history_id(odb, "h_fail_1")? } catch { _ => .None }
+        assert fetched.is_some()
+
+        // Multi-term AND search with context lines
+        let terms: [str; 2] = ["connection refused", "postgres"]
+        let matches = try { output_search_terms(odb, terms[0..2], 5u64, 1u64)? } catch { _ => [] }
+        assert matches.len() == 1u64
+        assert matches[0].entry.history_id == "h_fail_1"
+        assert matches[0].snippets.len() >= 2u64
+
+        // Negative range slicing [[-2, -1]]
+        let ranges: [(i64, i64); 1] = [(-2i64, -1i64)]
+        let sliced = output_slice_ranges(r1.output, ranges[0..1])
+        assert sliced.contains("check pg_hba.conf")
+        assert sliced.contains("done")
+        assert !sliced.contains("starting postgres")
+
+        // Keep last 1 cleans older entry
+        let cleaned = try { output_clean(odb, .None, .Some(1u64))? } catch { _ => 0i64 }
+        assert cleaned == 1i64
+        let rem = try { output_list(odb, 10u64)? } catch { _ => [] }
+        assert rem.len() == 1u64
+
+        // PTY init script sanity
+        assert generate_pty_proxy_init("zsh").contains("batuin pty-proxy")
+        assert generate_pty_proxy_init("fish").contains("BATUIN_PTY_PROXY")
+    }
+}
+
+// ---------- 3. Threads, Resume, Hooks & AI Assistant ----------
+
+test "ai_threads: threads push/list/search/read/resume, claude-code hook, and AI codec" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative, DaemonNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-ait")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let cfg = td_make_isolated_config(base)
+        let tdb_path = "${cfg.data_dir}/threads.db"
+
+        let tdb_opt: Option<SqliteDb> = try { .Some(open_threads_db(tdb_path, false)?) } catch { _ => .None }
+        let .Some(tdb) = tdb_opt else { assert false; return }
+        defer tdb.close()
+
+        let m1 = "{\"v\":1,\"id\":\"m1\",\"role\":\"user\",\"time\":\"2026-10-16T10:00:00Z\",\"cwd\":\"/repo/batuin\",\"branch\":\"main\",\"title\":{\"text\":\"Fix TLS handshake\",\"source\":\"named\"},\"content\":[{\"type\":\"text\",\"text\":\"Investigate OpenSSL TLS ALPN issue\"}]}"
+        let m2 = "{\"v\":1,\"id\":\"m2\",\"parent\":\"m1\",\"role\":\"assistant\",\"time\":\"2026-10-16T10:00:05Z\",\"model\":\"claude-sonnet\",\"content\":[{\"type\":\"text\",\"text\":\"Running tests now.\"},{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Bash\",\"input\":{\"cmd\":\"blood test\"}}]}"
+
+        let tid1 = try { threads_upsert_message(tdb, "claude", "sess_abc123", m1, "box:u")? } catch { _ => .None }
+        let .Some(tid) = tid1 else { assert false; return }
+        // Idempotent duplicate push must not double-count
+        let _ = try { threads_upsert_message(tdb, "claude-code", "sess_abc123", m1, "box:u")? } catch { _ => .None }
+        let _ = try { threads_upsert_message(tdb, "claude-code", "sess_abc123", m2, "box:u")? } catch { _ => .None }
+
+        let listed = try { threads_list_query(tdb, .Some("claude-code"), .None, .None, false, 10u64)? } catch { _ => [] }
+        assert listed.len() == 1u64
+        assert listed[0].id == tid
+        assert listed[0].message_count == 2i64
+        assert listed[0].title == "Fix TLS handshake"
+
+        // Find by "latest" and by harness session prefix
+        let found_latest = try { threads_find_by_id_or_latest(tdb, "latest")? } catch { _ => .None }
+        assert found_latest.is_some()
+        let found_prefix = try { threads_find_by_id_or_latest(tdb, "sess_abc")? } catch { _ => .None }
+        assert found_prefix.is_some()
+
+        // Search threads
+        let q: [str; 2] = ["OpenSSL", "ALPN"]
+        let thits = try { threads_search_query(tdb, q[0..2], .None, .None, false, [], 5u64)? } catch { _ => [] }
+        assert thits.len() == 1u64
+        assert thits[0].thread.session_id == "sess_abc123"
+
+        // Read with negative start (-1 => last message) and role filter
+        let tail_msgs = try { threads_read_messages(tdb, tid, -1i64, 10u64, .None, [])? } catch { _ => [] }
+        assert tail_msgs.len() == 1u64
+        assert tail_msgs[0].role == "assistant"
+        assert tail_msgs[0].tool_names == "Bash"
+
+        // Resume command generation
+        let rcmd = build_resume_command(listed[0], .None, false)
+        assert rcmd == "cd -- '/repo/batuin' && claude --resume sess_abc123"
+        let rcmd_codex = build_resume_command(listed[0], .Some("codex"), false)
+        assert rcmd_codex == "cd -- '/repo/batuin' && codex resume sess_abc123"
+
+        // Claude Code PreToolUse + PostToolUse hook handling
+        let pre_json = "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\",\"tool_use_id\":\"tu_42\",\"session_id\":\"cc_s1\",\"cwd\":\"/repo/batuin\",\"tool_input\":{\"command\":\"blood check\",\"description\":\"Run typechecker\"}}"
+        let post_json = "{\"hook_event_name\":\"PostToolUse\",\"tool_name\":\"Bash\",\"tool_use_id\":\"tu_42\",\"session_id\":\"cc_s1\",\"cwd\":\"/repo/batuin\",\"tool_input\":{\"command\":\"blood check\"},\"tool_response\":{\"exit_code\":0,\"stdout\":\"ok: check\"}}"
+        let hid_pre = handle_agent_hook_json(cfg, "claude-code", pre_json)
+        assert hid_pre == .Some("hook_tu_42")
+        let hid_post = handle_agent_hook_json(cfg, "claude-code", post_json)
+        assert hid_post == .Some("hook_tu_42")
+
+        let hdb_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, true)?) } catch { _ => .None }
+        let .Some(hdb) = hdb_opt else { assert false; return }
+        defer hdb.close()
+        let saved_opt = try { history_load_by_id(hdb, "hook_tu_42")? } catch { _ => .None }
+        let .Some(saved) = saved_opt else { assert false; return }
+        assert saved.command == "blood check"
+        assert saved.author == .Some("claude-code")
+        assert saved.author_kind == .Some(1i64)
+        assert saved.intent == .Some("Run typechecker")
+        assert saved.exit == 0i64
+
+        // Hook & MCP installer JSON templates
+        let hook_cfg = generate_claude_hook_settings_json("/usr/local/bin/batuin")
+        assert hook_cfg.contains("PreToolUse")
+        assert hook_cfg.contains("/usr/local/bin/batuin hook claude-code")
+        let mcp_cfg = generate_mcp_install_json("/usr/local/bin/batuin")
+        assert mcp_cfg.contains("\"args\": [\"mcp\"]")
+
+        // AI request builder & response parser (strips markdown code fences)
+        let recent: [str; 1] = ["git status"]
+        let req_j = build_ai_chat_request_json("gpt-4o-mini", "list large files", "/tmp", "zsh", recent[0..1])
+        assert req_j.contains("\"model\":\"gpt-4o-mini\"")
+        assert req_j.contains("list large files")
+        let fake_resp = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"```sh\\ndu -sh * | sort -h\\n```\"}}]}"
+        let parsed = parse_ai_chat_response_json(fake_resp)
+        assert parsed == .Some("du -sh * | sort -h")
+    }
+}
+
+// ---------- 4. MCP JSON-RPC 2.0 Server End-to-End ----------
+
+test "mcp: JSON-RPC 2.0 initialize, notifications, tools/list, and tools/call across history/output/threads/stats" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative, DaemonNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-mcp")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let cfg = td_make_isolated_config(base)
+
+        // Seed history.db
+        let hdb_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, false)?) } catch { _ => .None }
+        let .Some(hdb) = hdb_opt else { assert false; return }
+        let ts0: i64 = 1_735_000_000_000_000_000i64
+        let _ = try {
+            history_save(hdb, HistoryEntry {
+                id: "h_user_ok", timestamp: ts0, duration: 10_000_000i64, exit: 0i64,
+                command: "git status --short", cwd: "/repo/app", session: "s1", hostname: "box:u",
+                deleted_at: .None, author: .Some("u"), intent: .None, shell: .Some("zsh"), author_kind: .Some(0i64),
+            })?
+            history_save(hdb, HistoryEntry {
+                id: "h_agent_fail", timestamp: ts0 + 2_000_000_000i64, duration: 50_000_000i64, exit: 2i64,
+                command: "cargo test --release", cwd: "/repo/app", session: "s2", hostname: "box:u",
+                deleted_at: .None, author: .Some("claude-code"), intent: .Some("Verify build"), shell: .Some("sh"), author_kind: .Some(1i64),
+            })?
+        } catch { _ => assert false }
+        hdb.close()
+
+        // Seed output.db
+        let odb_opt: Option<SqliteDb> = try { .Some(open_output_db("${cfg.data_dir}/output.db", false)?) } catch { _ => .None }
+        let .Some(odb) = odb_opt else { assert false; return }
+        let _ = try {
+            output_save(odb, CapturedOutput {
+                id: "o1", history_id: "h_agent_fail", command: "cargo test --release", cwd: "/repo/app",
+                exit_code: 2i64, timestamp: ts0 + 2_000_000_000i64,
+                output: "compiling batuin\nerror[E0425]: cannot find value foo\nbuild failed",
+                byte_len: 65i64,
+            })?
+        } catch { _ => assert false }
+        odb.close()
+
+        // Seed threads.db
+        let tdb_opt: Option<SqliteDb> = try { .Some(open_threads_db("${cfg.data_dir}/threads.db", false)?) } catch { _ => .None }
+        let .Some(tdb) = tdb_opt else { assert false; return }
+        let _ = try {
+            threads_upsert_message(
+                tdb, "codex", "codex_s99",
+                "{\"v\":1,\"id\":\"cm1\",\"role\":\"user\",\"time\":\"2026-10-16T12:00:00Z\",\"cwd\":\"/repo/app\",\"title\":{\"text\":\"Debug E0425 error\",\"source\":\"named\"},\"content\":[{\"type\":\"text\",\"text\":\"Fix E0425 missing symbol foo\"}]}",
+                "box:u",
+            )?
+        } catch { _ => .None }
+        tdb.close()
+
+        // 1. initialize
+        let init_resp = mcp_handle_jsonrpc_line(
+            cfg,
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1.0\"}}}"
+        ) ?? ""
+        assert init_resp.contains("\"protocolVersion\":\"2024-11-05\"")
+        assert init_resp.contains("\"name\":\"batuin\"")
+
+        // 2. notification MUST return None
+        let notif_resp = mcp_handle_jsonrpc_line(cfg, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+        assert notif_resp.is_none()
+
+        // 3. tools/list
+        let list_resp = mcp_handle_jsonrpc_line(cfg, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}") ?? ""
+        assert list_resp.contains("\"atuin_history\"")
+        assert list_resp.contains("\"atuin_output\"")
+        assert list_resp.contains("\"atuin_output_search\"")
+        assert list_resp.contains("\"atuin_threads_list\"")
+        assert list_resp.contains("\"atuin_threads_search\"")
+        assert list_resp.contains("\"atuin_threads_read\"")
+        assert list_resp.contains("\"atuin_stats\"")
+
+        // 4. tools/call: atuin_history (only_failed + $all-agent)
+        let hist_resp = mcp_handle_jsonrpc_line(
+            cfg,
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"atuin_history\",\"arguments\":{\"query\":\"cargo\",\"only_failed\":true,\"authors\":[\"$$all-agent\"]}}}"
+        ) ?? ""
+        assert hist_resp.contains("cargo test --release")
+        assert hist_resp.contains("Verify build")
+        assert !hist_resp.contains("git status")
+
+        // 5. tools/call: atuin_output with negative range [[-2, -1]]
+        let out_resp = mcp_handle_jsonrpc_line(
+            cfg,
+            "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"atuin_output\",\"arguments\":{\"history_id\":\"h_agent_fail\",\"ranges\":[[-2,-1]]}}}"
+        ) ?? ""
+        assert out_resp.contains("E0425")
+        assert out_resp.contains("build failed")
+
+        // 6. tools/call: atuin_output_search
+        let osearch_resp = mcp_handle_jsonrpc_line(
+            cfg,
+            "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"atuin_output_search\",\"arguments\":{\"terms\":[\"E0425\",\"foo\"],\"context\":1}}}"
+        ) ?? ""
+        assert osearch_resp.contains("h_agent_fail")
+        assert osearch_resp.contains("cannot find value foo")
+
+        // 7. tools/call: atuin_threads_list, atuin_threads_search, atuin_threads_read
+        let tlist_resp = mcp_handle_jsonrpc_line(
+            cfg,
+            "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"atuin_threads_list\",\"arguments\":{\"harness\":\"codex\"}}}"
+        ) ?? ""
+        assert tlist_resp.contains("codex_s99")
+
+        let tsearch_resp = mcp_handle_jsonrpc_line(
+            cfg,
+            "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"atuin_threads_search\",\"arguments\":{\"terms\":[\"E0425\",\"symbol\"]}}}"
+        ) ?? ""
+        assert tsearch_resp.contains("Debug E0425 error")
+
+        let tread_resp = mcp_handle_jsonrpc_line(
+            cfg,
+            "{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{\"name\":\"atuin_threads_read\",\"arguments\":{\"session_id\":\"latest\",\"start\":0,\"limit\":10}}}"
+        ) ?? ""
+        assert tread_resp.contains("Fix E0425 missing symbol foo")
+
+        // 8. tools/call: atuin_stats
+        let stats_resp = mcp_handle_jsonrpc_line(
+            cfg,
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"atuin_stats\",\"arguments\":{\"count\":5}}}"
+        ) ?? ""
+        assert stats_resp.contains("Total commands: 2")
+
+        // 9. JSON-RPC error handling (-32601 unknown method, -32700 parse error)
+        let bad_method = mcp_handle_jsonrpc_line(cfg, "{\"jsonrpc\":\"2.0\",\"id\":\"req-err\",\"method\":\"nope/foo\"}") ?? ""
+        assert bad_method.contains("-32601")
+        assert bad_method.contains("\"id\":\"req-err\"")
+
+        let bad_json = mcp_handle_jsonrpc_line(cfg, "{not valid json") ?? ""
+        assert bad_json.contains("-32700")
+    }
+}
