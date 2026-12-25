@@ -1151,7 +1151,7 @@ pub fn parse_search_cli_args(cfg: Config, args: [str], now_ns: i64) -> ParsedSea
 
 /// Full-parity CLI entry point for `batuin search [OPTIONS] [QUERY...]`.
 pub fn cmd_search_entry(cfg: Config, args: [str]) -> u8 needs {
-    SqliteNative, SodiumNative, SysNative, RegexNative,
+    DaemonNative, SqliteNative, SodiumNative, SysNative, RegexNative,
     std.sys.Env, std.sys.Fs, std.sys.Stdio,
     terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
 } {
@@ -1184,6 +1184,69 @@ pub fn cmd_search_entry(cfg: Config, args: [str]) -> u8 needs {
             parsed.inline_height_override,
             parsed.enter_accept,
         )
+    }
+
+    // Fast path: route simple non-interactive search through the running daemon's in-memory fuzzy index
+    // when `[daemon] enabled = true` (or `--search-mode daemon-fuzzy`) and no SQL-only extra filters/deletes are active.
+    let can_use_daemon = !parsed.do_delete && !parsed.delete_it_all
+        && flt.exclude_cwds.len() == 0u64
+        && flt.exits.len() == 0u64
+        && flt.exclude_exits.len() == 0u64
+        && flt.before_opt.is_none()
+        && flt.after_opt.is_none()
+        && flt.authors.len() == 0u64
+        && flt.shells.len() == 0u64
+        && flt.dedup
+        && (cfg.daemon_enabled || parsed.search_mode == SearchMode.DaemonFuzzy)
+    if can_use_daemon {
+        let fmt_str = match parsed.fmt_override {
+            .Some(f) => f.clone(),
+            .None => if parsed.human { "{relativetime}\t{command}\t{duration}" } else { cfg.history_format.clone() },
+        }
+        let need_ext_d = fmt_str.contains("{author}") || fmt_str.contains("{intent}") || fmt_str.contains("{shell}")
+        if !need_ext_d {
+            let fetch_lim = if parsed.limit > 0u64 { parsed.limit + parsed.offset } else { 500u64 }
+            let d_hits_opt = daemon_try_search(
+                cfg,
+                query.clone(),
+                search_mode_name(parsed.search_mode),
+                filter_mode_name(parsed.filter_mode),
+                flt.host_opt ?? cur_host.clone(),
+                flt.session_opt ?? cur_sess.clone(),
+                flt.cwd_opt ?? cur_cwd.clone(),
+                fetch_lim,
+            )
+            if d_hits_opt is .Some(dhits) {
+                let total = dhits.len()
+                let start = if parsed.offset < total { parsed.offset } else { total }
+                let end = if parsed.limit > 0u64 && start + parsed.limit < total { start + parsed.limit } else { total }
+                let sep = if parsed.print0 { "\0" } else { "\n" }
+                let count = end - start
+                for k in 0u64..count {
+                    let idx = if parsed.reverse { start + k } else { end - 1u64 - k }
+                    let dh = dhits[idx]
+                    let line = if parsed.cmd_only {
+                        dh.command.clone()
+                    } else {
+                        format_history_template(
+                            fmt_str,
+                            dh.id,
+                            dh.timestamp,
+                            dh.duration,
+                            dh.exit,
+                            dh.command,
+                            dh.cwd,
+                            dh.session,
+                            dh.hostname,
+                            parsed.tz_offset_secs,
+                            now_ns,
+                        )
+                    }
+                    io_print("${line}${sep}")
+                }
+                return 0u8
+            }
+        }
     }
 
     let need_write = parsed.do_delete || parsed.delete_it_all

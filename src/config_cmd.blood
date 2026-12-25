@@ -469,7 +469,7 @@ pub fn default_config_toml() -> str {
     out.push_str("## Enable git workspace filtering\n")
     out.push_str("# workspaces = true\n\n")
     out.push_str("## TUI style: \"auto\", \"full\", \"compact\"\n")
-    out.push_str("# style = \"compact\"\n\n")
+    out.push_str("# style = \"auto\"\n\n")
     out.push_str("## Maximum lines for inline TUI (0 = fullscreen alt-screen)\n")
     out.push_str("# inline_height = 40\n\n")
     out.push_str("## Invert UI layout (prompt at top)\n")

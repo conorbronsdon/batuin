@@ -619,9 +619,27 @@ priv fn mcp_call_stats(cfg: Config, args_val: std.json.Value) -> str needs {
         return mcp_tool_result_json("Failed to load history for stats.", true)
     }
 
-    let cur_cwd = sys_cwd()
-    let cur_host = sys_host_user()
-    let cur_sess = std.sys.Env.var("ATUIN_SESSION") ?? ""
+    let cur_cwd = match args_val.get_view("cwd") {
+        .Some(v) => match v.as_str() {
+            .Some(c) => if c.len() > 0u64 && c != "." { c } else { sys_cwd() },
+            .None => sys_cwd(),
+        },
+        .None => sys_cwd(),
+    }
+    let cur_host = match args_val.get_view("host") {
+        .Some(v) => match v.as_str() {
+            .Some(h) => if h.len() > 0u64 { h } else { sys_host_user() },
+            .None => sys_host_user(),
+        },
+        .None => sys_host_user(),
+    }
+    let cur_sess = match args_val.get_view("session") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => if s.len() > 0u64 { s } else { std.sys.Env.var("ATUIN_SESSION") ?? "" },
+            .None => std.sys.Env.var("ATUIN_SESSION") ?? "",
+        },
+        .None => std.sys.Env.var("ATUIN_SESSION") ?? "",
+    }
     let need_ws = false
     for m in modes { if m == FilterMode.Workspace { need_ws = true; break } }
     let ws = if need_ws { find_workspace_root(cur_cwd) ?? "" } else { "" }

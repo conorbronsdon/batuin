@@ -590,7 +590,7 @@ test "track_c_pty: OscStreamParser chunk-split C/D streaming flush, history.db c
                     let segs = live_parser.feed(chunk_buf[0..got])
                     for sg in segs { live_segs.push(sg.clone()) }
                 }
-                if st_rc <= 0i32 { break }
+                if st_rc == 2i32 || st_rc < 0i32 { break }
             }
             let exit_c: i32 = -1i32
             let _ = DaemonNative.pty_finish(handle, mut exit_c)

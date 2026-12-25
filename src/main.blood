@@ -43,7 +43,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     io_println("  default-config   Print default config.toml")
     io_println("  info             Show data locations, env vars, and host info")
     io_println("  daemon           Manage background daemon (start|status|stop|restart)")
-    io_println("  pty-proxy        Transparent PTY proxy with OSC 18188735 output capture")
+    io_println("  pty-proxy, hex   Transparent PTY proxy with real-time OSC 18188735 output capture")
     io_println("  contributors     List batuin contributors")
     io_println("  uuid             Generate an Atuin-compatible UUIDv7\n")
     io_println("  help             Print this message\n")
@@ -87,7 +87,7 @@ priv fn cmd_init(args: [str]) -> u8 needs { std.sys.Stdio } {
 
 // ---------- `batuin history ...` ----------
 
-priv fn cmd_history_start(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SodiumNative, SysNative, RegexNative, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_history_start(cfg: Config, args: [str]) -> u8 needs { DaemonNative, SqliteNative, SodiumNative, SysNative, RegexNative, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let author: Option<str> = .None
     let intent: Option<str> = .None
     let author_kind: Option<i64> = .None
@@ -131,11 +131,9 @@ priv fn cmd_history_start(cfg: Config, args: [str]) -> u8 needs { SqliteNative, 
             cmd = cmd[0..(cmd.len() - 1u64)].clone()
         }
     }
-    // Honor leading-space ignore & config filters
-    if cmd.len() == 0u64 || cmd.starts_with(" ") { return 0u8 }
+    // Honor leading-space ignore, default secret filter (`secrets_filter`), `history_filter`, and `cwd_filter`
     let cwd = sys_cwd()
-    if matches_any_regex(cmd, cfg.history_filter.view_of()) { return 0u8 }
-    if matches_any_regex(cwd, cfg.cwd_filter.view_of()) { return 0u8 }
+    if should_ignore_history_command(cfg, cmd, cwd) { return 0u8 }
 
     let id = uuid_v7_compact()
     let ts_ns = sys_wall_time_ns()
@@ -145,6 +143,24 @@ priv fn cmd_history_start(cfg: Config, args: [str]) -> u8 needs { SqliteNative, 
     let session = std.sys.Env.var("ATUIN_SESSION") ?? uuid_v7_compact()
     let shell_env = std.sys.Env.var("ATUIN_SHELL")
     let effective_author: Option<str> = if author.is_some() { author } else { .Some(user) }
+
+    // Route through daemon Unix socket when `[daemon] enabled = true` and reachable
+    if daemon_try_history_start(
+        cfg,
+        id.clone(),
+        cmd.clone(),
+        cwd.clone(),
+        session.clone(),
+        hostname.clone(),
+        ts_ns,
+        effective_author.clone(),
+        intent.clone(),
+        shell_env.clone(),
+        author_kind,
+    ) is .Some(daemon_id) {
+        io_println(daemon_id)
+        return 0u8
+    }
 
     ensure_parent_dir(cfg.db_path)
     let db = try { open_history_db(cfg.db_path, false)? } catch {
@@ -180,7 +196,7 @@ priv fn cmd_history_start(cfg: Config, args: [str]) -> u8 needs { SqliteNative, 
     0u8
 }
 
-priv fn cmd_history_end(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+priv fn cmd_history_end(cfg: Config, args: [str]) -> u8 needs { DaemonNative, SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let exit_code: i64 = 0i64
     let duration_opt: Option<i64> = .None
     let id = ""
@@ -217,6 +233,14 @@ priv fn cmd_history_end(cfg: Config, args: [str]) -> u8 needs { SqliteNative, So
     }
     if id.len() == 0u64 { return 0u8 }
 
+    let dur_arg = duration_opt ?? -1i64
+    if daemon_try_history_end(cfg, id.clone(), exit_code, dur_arg) {
+        if cfg.auto_sync {
+            let _ = maybe_auto_sync(cfg)
+        }
+        return 0u8
+    }
+
     let db = try { open_history_db(cfg.db_path, false)? } catch {
         SqliteError { message, .. } => {
             std.sys.Stdio.eprintln("batuin history end: ${message}")
@@ -226,7 +250,6 @@ priv fn cmd_history_end(cfg: Config, args: [str]) -> u8 needs { SqliteNative, So
     defer db.close()
 
     let now_ns = sys_wall_time_ns()
-    let dur_arg = duration_opt ?? -1i64
     let updated_opt = try { history_update_end(db, id, exit_code, dur_arg, now_ns)? } catch {
         SqliteError { message, .. } => {
             std.sys.Stdio.eprintln("batuin history end: ${message}")
@@ -336,11 +359,24 @@ priv fn cmd_history_list(cfg: Config, args: [str]) -> u8 needs { SqliteNative, S
     let tz_off = resolve_tz_offset_secs(tz, now_ns / 1_000_000_000i64)
     let nrows = table.rows
     let sep = if print0 { "\0" } else { "\n" }
+    let need_ext = fmt.contains("{author}") || fmt.contains("{intent}") || fmt.contains("{shell}")
     // `table` is newest-first; Atuin `history list` defaults oldest-first unless `--reverse`
     for k in 0u64..nrows {
         let row = if reverse { k } else { nrows - 1u64 - k }
         let line = if cmd_only {
             table.cmd_str(row)
+        } else if need_ext {
+            let rid = table.id_str(row)
+            let ent_opt = try { history_load_by_id(db, rid)? } catch { _ => .None }
+            if ent_opt is .Some(ent) {
+                format_history_line(fmt, ent, tz_off, now_ns)
+            } else {
+                format_history_template(
+                    fmt, rid, table.timestamp(row), table.duration(row), table.exit_code(row),
+                    table.cmd_str(row), table.cwd_str(row), table.session_str(row), table.host_str(row),
+                    tz_off, now_ns,
+                )
+            }
         } else {
             format_history_template(
                 fmt,
@@ -386,7 +422,7 @@ priv fn cmd_history(cfg: Config, args: [str]) -> u8 needs { DaemonNative, Sqlite
 // ---------- `batuin search` ----------
 
 priv fn cmd_search(cfg: Config, args: [str]) -> u8 needs {
-    SqliteNative, SodiumNative, SysNative, RegexNative,
+    DaemonNative, SqliteNative, SodiumNative, SysNative, RegexNative,
     std.sys.Env, std.sys.Fs, std.sys.Stdio,
     terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
 } {
@@ -592,8 +628,12 @@ pub fn main() -> u8 {
     } {
         let _ = SodiumNative.init()
         let raw_args = std.os.args()
+        let argv0 = match std.os.argv0_bytes() {
+            .Some(bs) => try { bs.to_str()? } catch { _ => "batuin" },
+            .None => "batuin",
+        }
         let args: Vec<str> = Vec.with_capacity(raw_args.len() + 1u64)
-        args.push("batuin")
+        args.push(argv0)
         for a in raw_args { args.push(a.clone()) }
         if args.len() < 2u64 {
             print_usage()
@@ -677,6 +717,7 @@ pub fn main() -> u8 {
         if cmd == "info" { return cmd_info(cfg) }
         if cmd == "daemon" { return cmd_daemon(cfg, args.view_of()) }
         if cmd == "pty-proxy" { return cmd_pty_proxy(cfg, args.view_of()) }
+        if cmd == "hex" { return cmd_hex(cfg, args.view_of()) }
 
         std.sys.Stdio.eprintln("batuin: unknown command '${cmd}' (try `batuin --help`)")
         2u8

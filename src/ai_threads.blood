@@ -432,7 +432,7 @@ pub fn threads_soft_delete(
 
 /// Encodes an `ai-thread` v18.29.0 tombstone record payload (MessagePack):
 /// `[u8(1) /* Delete */, thread_id, harness, session_id, deleted_at_ns]`
-pub fn encode_thread_delete_msgpack(
+pub fn encode_ai_thread_delete_tombstone(
     thread_id: str,
     harness: str,
     session_id: str,
@@ -445,7 +445,11 @@ pub fn encode_thread_delete_msgpack(
         w.write_str(thread_id)?
         w.write_str(harness)?
         w.write_str(session_id)?
-        w.write_int64(deleted_at_ns)
+        if deleted_at_ns >= 0i64 {
+            write_writer_msgpack_u64(mut w, deleted_at_ns.to_u64())
+        } else {
+            w.write_int64(deleted_at_ns)
+        }
     } catch {
         _ => fail CryptoError { message: "msgpack encode ai-thread tombstone failed" },
     }
@@ -477,7 +481,7 @@ pub fn store_append_thread_delete(
     let next_idx = try { store_next_idx(rdb, host_id, "ai-thread")? } catch {
         SqliteError { message, .. } => fail SyncError { message },
     }
-    let mp = try { encode_thread_delete_msgpack(thr.id, thr.harness, thr.session_id, deleted_at_ns)? } catch {
+    let mp = try { encode_ai_thread_delete_tombstone(thr.id, thr.harness, thr.session_id, deleted_at_ns)? } catch {
         CryptoError { message } => fail SyncError { message },
     }
     let rec_id = uuid_v7_hyphenated()
@@ -2227,6 +2231,8 @@ pub fn run_resume_picker(
         title: "batuin resume",
     }
     let rt = tui.Runtime.new<ResumePickerMsg>(80u16, 24u16, ui.tokens.Theme.Dark, terminal.caps_from_env(), rcfg)
+    rt.set_ground_follow(false)
+    rt.set_theme(tui.Theme {})
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let inbox = std.sync.Channel.new<ResumePickerMsg>(16u64)

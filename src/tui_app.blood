@@ -575,12 +575,11 @@ priv fn draw_atuin_header(s: BatuinTuiState, mut v: tui.View<TuiMsg>, cols: u64)
     if s.keymap_mode != KeymapMode.Emacs {
         v.text(" [${keymap_mode_badge(s.keymap_mode)}]", tui.TextOptions { foreground: c_warn, background: bg, bold: true })
     }
-    if s.show_help && cols >= 62u64 {
+    if s.show_help && !s.show_inspector && cols >= 62u64 {
         let enter_act = if s.enter_accept { "run" } else { "edit" }
-        let rg = v.open_rich(tui.TextOptions { foreground: c_gray, background: bg, width: .Fill })
+        let rg = v.open_rich(tui.TextOptions { foreground: c_gray, background: bg, width: .Fill, align: tui.TextAlign.Center })
         let st_key = tui.Style { foreground: c_gray, background: bg, bold: true }
         let st_txt = tui.Style { foreground: c_gray, background: bg }
-        v.span("   ", st_txt)
         v.span("<esc>", st_key)
         v.span(": exit, ", st_txt)
         v.span("<tab>", st_key)
@@ -704,13 +703,65 @@ priv fn draw_atuin_history_row(
     v.end(move row_g)
 }
 
+/// Formats Atuin `host:user` hostname as `user@host` for the Inspect pane (matching Atuin 18.24.5).
+priv fn format_user_at_host(hostname: str) -> (str, str) {
+    let b: [u8] = hostname
+    for i in 0u64..b.len() {
+        if b[i] == ':' {
+            let h = hostname[0..i]
+            let u = hostname[(i + 1u64)..b.len()]
+            if u.len() > 0u64 && h.len() > 0u64 {
+                return ("${u}@${h}", u.clone())
+            }
+            break
+        }
+    }
+    (hostname.clone(), "")
+}
+
+/// Renders a rounded-box top border line with an inline title: ` ╭ Title ──────...──────╮`
+priv fn draw_titled_top_border(mut v: tui.View<TuiMsg>, title: str, total_cols: u64, fg: tui.Color, bg: tui.Color) {
+    let box_w = if total_cols > 2u64 { total_cols - 2u64 } else { 20u64 }
+    let prefix = "╭ ${title} "
+    let prefix_cols = 2u64 + title.len() + 1u64
+    let fill_len = if box_w > prefix_cols + 1u64 { box_w - prefix_cols - 1u64 } else { 1u64 }
+    let line = "${prefix}${repeat_str("─", fill_len)}╮"
+    let r = v.open_row(tui.Box { width: .Fill, height: tui.Sizing.fixed(1u16), background: bg, padding: tui.Insets.x(1u8) })
+    v.text(line, tui.TextOptions { foreground: fg, background: bg, width: .Fill })
+    v.end(move r)
+}
+
+/// Renders a rounded-box bottom border line: ` ╰──────...──────╯`
+priv fn draw_titled_bottom_border(mut v: tui.View<TuiMsg>, total_cols: u64, fg: tui.Color, bg: tui.Color) {
+    let box_w = if total_cols > 2u64 { total_cols - 2u64 } else { 20u64 }
+    let fill_len = if box_w > 2u64 { box_w - 2u64 } else { 1u64 }
+    let line = "╰${repeat_str("─", fill_len)}╯"
+    let r = v.open_row(tui.Box { width: .Fill, height: tui.Sizing.fixed(1u16), background: bg, padding: tui.Insets.x(1u8) })
+    v.text(line, tui.TextOptions { foreground: fg, background: bg, width: .Fill })
+    v.end(move r)
+}
+
+/// Renders one interior line inside a titled box: ` │ <content padded> │`
+priv fn draw_framed_plain_line(mut v: tui.View<TuiMsg>, text: str, fg: tui.Color, bg: tui.Color, bold: bool, untrusted: bool) {
+    let c_norm = tui.Color.default()
+    let r = v.open_row(tui.Box { width: .Fill, height: tui.Sizing.fixed(1u16), background: bg, padding: tui.Insets.x(1u8) })
+    v.text("│ ", tui.TextOptions { foreground: c_norm, background: bg })
+    if untrusted {
+        v.text_untrusted(text, tui.TextOptions { foreground: fg, background: bg, bold, width: .Fill })
+    } else {
+        v.text(text, tui.TextOptions { foreground: fg, background: bg, bold, width: .Fill })
+    }
+    v.text(" │", tui.TextOptions { foreground: c_norm, background: bg })
+    v.end(move r)
+}
+
 /// Full-pane Atuin 18.24.5 `Inspect` view (`Ctrl+O`), matching:
 /// `  [r] Runs │ [s] Session │ [t] Stats`
 /// ` cmd: <command>`
 /// ` ╭ Runs ───...───╮`
 /// ` ╭ Selected run ─...─╮`
 /// ` <enter>: output, <↑/↓>: select, <tab>: edit, <esc>: search, <r/s/t>: views, <ctrl-d>: delete`
-priv fn draw_atuin_inspector_view(s: BatuinTuiState, mut v: tui.View<TuiMsg>, cols: u64) {
+priv fn draw_atuin_inspector_view(s: BatuinTuiState, mut v: tui.View<TuiMsg>, cols: u64, total_rows: u64) {
     let bg = tui.Color.default()
     let c_gray = tui.Color.palette(8u8)
     let c_white = tui.Color.palette(15u8)
@@ -722,7 +773,8 @@ priv fn draw_atuin_inspector_view(s: BatuinTuiState, mut v: tui.View<TuiMsg>, co
     let row_i = s.hits[s.selected].row
     let cmd = single_line_cmd(s.table.cmd_str(row_i))
     let cwd = s.table.cwd_str(row_i)
-    let host = s.table.host_str(row_i)
+    let host_raw = s.table.host_str(row_i)
+    let (user_host, host_user) = format_user_at_host(host_raw)
     let ts_ns = s.table.timestamp(row_i)
     let dur_ns = s.table.duration(row_i)
     let exit_c = s.table.exit_code(row_i)
@@ -751,44 +803,26 @@ priv fn draw_atuin_inspector_view(s: BatuinTuiState, mut v: tui.View<TuiMsg>, co
     v.text_untrusted("cmd: ${cmd}", tui.TextOptions { foreground: c_norm, background: bg, bold: true, width: .Fill })
     v.end(move cmd_row)
 
-    // Runs rounded box (fills remaining space)
-    let runs_wrap = v.open_col(tui.Box {
-        width: .Fill,
-        height: .Fill,
-        background: bg,
-        padding: tui.Insets.x(1u8),
-    })
-    let runs_box = v.open_col(tui.Box {
-        width: .Fill,
-        height: .Fill,
-        background: bg,
-        border: tui.Border.Rounded,
-        border_color: c_norm,
-        padding: tui.Insets.x(1u8),
-    })
-    v.text("Runs", tui.TextOptions { foreground: c_white, background: bg, bold: true })
+    // Runs titled box (fills remaining space between header/tabs/subtabs/cmd and Selected run + footer)
+    let fixed_other = (if s.show_tabs { 10u64 } else { 9u64 }) + 2u64
+    let runs_inner_h = if total_rows > fixed_other { total_rows - fixed_other } else { 2u64 }
+    draw_titled_top_border(mut v, "Runs", cols, c_norm, bg)
     let hdr_line = "  ${pad_right_fixed("Time", 20u64)}${pad_right_fixed("Exit", 9u64)}${pad_right_fixed("Duration", 9u64)}${pad_right_fixed("User@Host", 23u64)}Directory"
-    v.text(hdr_line, tui.TextOptions { foreground: c_gray, background: bg, width: .Fill })
-    let run_line = "› ${pad_right_fixed(ts_fmt, 20u64)}${pad_right_fixed("${exit_c}", 9u64)}${pad_right_fixed(dur_fmt, 9u64)}${pad_right_fixed(host, 23u64)}${cwd}"
-    v.text_untrusted(run_line, tui.TextOptions { foreground: c_white, background: bg, bold: true, width: .Fill })
-    v.end(move runs_box)
-    v.end(move runs_wrap)
+    draw_framed_plain_line(mut v, hdr_line, c_gray, bg, false, false)
+    let run_line = "› ${pad_right_fixed(ts_fmt, 20u64)}${pad_right_fixed("${exit_c}", 9u64)}${pad_right_fixed(dur_fmt, 9u64)}${pad_right_fixed(user_host, 23u64)}${cwd}"
+    draw_framed_plain_line(mut v, run_line, c_white, bg, true, true)
+    if runs_inner_h > 2u64 {
+        for _pad in 0u64..(runs_inner_h - 2u64) {
+            draw_framed_plain_line(mut v, "", c_norm, bg, false, false)
+        }
+    }
+    draw_titled_bottom_border(mut v, cols, c_norm, bg)
 
-    // Selected run rounded box
-    let sel_wrap = v.open_col(tui.Box {
-        width: .Fill,
-        height: tui.Sizing.fixed(5u16),
-        background: bg,
-        padding: tui.Insets.x(1u8),
-    })
-    let sel_box = v.open_col(tui.Box {
-        width: .Fill,
-        height: .Fill,
-        background: bg,
-        border: tui.Border.Rounded,
-        border_color: c_norm,
-        padding: tui.Insets.x(1u8),
-    })
+    // Selected run titled box
+    draw_titled_top_border(mut v, "Selected run", cols, c_norm, bg)
+
+    let r1_row = v.open_row(tui.Box { width: .Fill, height: tui.Sizing.fixed(1u16), background: bg, padding: tui.Insets.x(1u8) })
+    v.text("│ ", tui.TextOptions { foreground: c_norm, background: bg })
     let r1 = v.open_rich(tui.TextOptions { foreground: c_norm, background: bg, width: .Fill })
     v.span("When  ", tui.Style { foreground: c_gray, background: bg })
     v.span("${ts_fmt}   ", tui.Style { foreground: c_norm, background: bg })
@@ -797,18 +831,26 @@ priv fn draw_atuin_inspector_view(s: BatuinTuiState, mut v: tui.View<TuiMsg>, co
     v.span("Took  ", tui.Style { foreground: c_gray, background: bg })
     v.span(dur_fmt, tui.Style { foreground: c_norm, background: bg })
     v.end_rich(move r1)
+    v.text(" │", tui.TextOptions { foreground: c_norm, background: bg })
+    v.end(move r1_row)
 
+    let r2_row = v.open_row(tui.Box { width: .Fill, height: tui.Sizing.fixed(1u16), background: bg, padding: tui.Insets.x(1u8) })
+    v.text("│ ", tui.TextOptions { foreground: c_norm, background: bg })
     let r2 = v.open_rich(tui.TextOptions { foreground: c_norm, background: bg, width: .Fill })
     v.span("Host  ", tui.Style { foreground: c_gray, background: bg })
-    v.span("${host}   ", tui.Style { foreground: c_norm, background: bg })
+    v.span("${user_host}   ", tui.Style { foreground: c_norm, background: bg })
     v.span("Shell  ", tui.Style { foreground: c_gray, background: bg })
     v.span(shell_str, tui.Style { foreground: c_norm, background: bg })
-    if author_str.len() > 0u64 {
+    if author_str.len() > 0u64 && author_str != host_user {
         v.span("   Author  ", tui.Style { foreground: c_gray, background: bg })
         v.span(author_str, tui.Style { foreground: c_norm, background: bg })
     }
     v.end_rich(move r2)
+    v.text(" │", tui.TextOptions { foreground: c_norm, background: bg })
+    v.end(move r2_row)
 
+    let r3_row = v.open_row(tui.Box { width: .Fill, height: tui.Sizing.fixed(1u16), background: bg, padding: tui.Insets.x(1u8) })
+    v.text("│ ", tui.TextOptions { foreground: c_norm, background: bg })
     let r3 = v.open_rich(tui.TextOptions { foreground: c_norm, background: bg, width: .Fill })
     v.span("Cwd   ", tui.Style { foreground: c_gray, background: bg })
     v.span(cwd, tui.Style { foreground: c_norm, background: bg })
@@ -817,12 +859,14 @@ priv fn draw_atuin_inspector_view(s: BatuinTuiState, mut v: tui.View<TuiMsg>, co
         v.span(single_line_cmd(intent_str), tui.Style { foreground: c_norm, background: bg })
     }
     v.end_rich(move r3)
-    v.end(move sel_box)
-    v.end(move sel_wrap)
+    v.text(" │", tui.TextOptions { foreground: c_norm, background: bg })
+    v.end(move r3_row)
+
+    draw_titled_bottom_border(mut v, cols, c_norm, bg)
 
     // Footer help line
     let ftr = v.open_row(tui.Box { width: .Fill, height: tui.Sizing.fixed(1u16), background: bg, padding: tui.Insets.x(1u8) })
-    v.text("<enter>: run, <↑/↓>: select, <tab>: edit, <esc>: search, <r/s/t>: views, <ctrl-d>: delete", tui.TextOptions { foreground: c_gray, background: bg })
+    v.text("<enter>: output, <↑/↓>: select, <tab>: edit, <esc>: search, <r/s/t>: views, <ctrl-d>: delete", tui.TextOptions { foreground: c_gray, background: bg })
     v.end(move ftr)
 }
 
@@ -851,7 +895,7 @@ pub fn draw_batuin_tui(s: BatuinTuiState, mut v: tui.View<TuiMsg>) {
     if s.show_inspector && s.hits.len() > 0u64 && s.selected < s.hits.len() {
         draw_atuin_header(s, mut v, total_cols)
         if s.show_tabs { draw_atuin_tabs(s, mut v) }
-        draw_atuin_inspector_view(s, mut v, total_cols)
+        draw_atuin_inspector_view(s, mut v, total_cols, total_rows)
         return
     }
 
@@ -1573,6 +1617,9 @@ pub fn run_interactive_search_filtered(
         title: "batuin",
     }
     let rt = tui.Runtime.new<TuiMsg>(80u16, 24u16, ui.tokens.Theme.Dark, terminal.caps_from_env(), rcfg)
+    // Match Atuin 18.24.5's terminal-native transparent theme (zero painted background, native fg/border)
+    rt.set_ground_follow(false)
+    rt.set_theme(tui.Theme {})
     let wake = terminal.WakeChannel.open()
     defer terminal.WakeChannel.close(move wake)
     let inbox = std.sync.Channel.new<TuiMsg>(16u64)
