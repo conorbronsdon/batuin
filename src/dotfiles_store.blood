@@ -1,0 +1,642 @@
+/// Atuin 18.24.5 100%-compatible Dotfiles store (`dotfiles.db` cache + encrypted `records.db`).
+/// - Shell aliases use Atuin 18.24.5 wire tag `"config-shell-alias"` (`version = "v0"`), and rebuild also accepts `"dotfiles-alias"`.
+/// - Shell/env vars use Atuin 18.24.5 wire tag `"dotfiles-var"` (`version = "v0"`).
+/// Pure MIT clean-room implementation.
+namespace batuin
+
+pub const DOTFILES_ALIAS_TAG: str = "config-shell-alias"
+pub const DOTFILES_ALIAS_LEGACY_TAG: str = "dotfiles-alias"
+pub const DOTFILES_VAR_TAG: str = "dotfiles-var"
+pub const DOTFILES_RECORD_VERSION: str = "v0"
+
+pub struct DotfilesAlias {
+    pub name: str,
+    pub value: str,
+}
+
+pub struct DotfilesVar {
+    pub name: str,
+    pub value: str,
+    pub export: bool,
+}
+
+pub fn resolve_dotfiles_db_path(cfg: Config) -> str {
+    "${cfg.data_dir}/dotfiles.db"
+}
+
+pub fn init_dotfiles_schema(db: SqliteDb) needs { SqliteNative } fails { SqliteError } {
+    let check = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='aliases' LIMIT 1")?
+    let exists = check.step()?
+    check.finalize()
+    if exists { return }
+    db.exec(
+        "PRAGMA journal_mode = WAL;
+        PRAGMA journal_size_limit = 4194304;
+        CREATE TABLE IF NOT EXISTS aliases (
+            name TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
+        );
+        CREATE TABLE IF NOT EXISTS vars (
+            name TEXT PRIMARY KEY,
+            value TEXT NOT NULL,
+            export INTEGER NOT NULL DEFAULT 1,
+            updated_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
+        );"
+    )?
+}
+
+pub fn open_dotfiles_db(path: str, readonly: bool) -> SqliteDb needs { SqliteNative, std.sys.Fs } fails { SqliteError } {
+    if !readonly { ensure_parent_dir(path) }
+    let db = SqliteDb.open(path, readonly, !readonly)?
+    if !readonly { init_dotfiles_schema(db)? }
+    db
+}
+
+pub fn dotfiles_db_set_alias(db: SqliteDb, name: str, value: str) needs { SqliteNative } fails { SqliteError } {
+    let stmt = db.prepare(
+        "INSERT INTO aliases(name, value, updated_at) VALUES(?1, ?2, strftime('%s', 'now'))
+         ON CONFLICT(name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at"
+    )?
+    defer stmt.finalize()
+    stmt.bind_text(1i32, name)?
+    stmt.bind_text(2i32, value)?
+    let _ = stmt.step()?
+}
+
+pub fn dotfiles_db_delete_alias(db: SqliteDb, name: str) needs { SqliteNative } fails { SqliteError } {
+    let stmt = db.prepare("DELETE FROM aliases WHERE name = ?1")?
+    defer stmt.finalize()
+    stmt.bind_text(1i32, name)?
+    let _ = stmt.step()?
+}
+
+pub fn dotfiles_db_set_var(db: SqliteDb, name: str, value: str, export: bool) needs { SqliteNative } fails { SqliteError } {
+    let stmt = db.prepare(
+        "INSERT INTO vars(name, value, export, updated_at) VALUES(?1, ?2, ?3, strftime('%s', 'now'))
+         ON CONFLICT(name) DO UPDATE SET value = excluded.value, export = excluded.export, updated_at = excluded.updated_at"
+    )?
+    defer stmt.finalize()
+    stmt.bind_text(1i32, name)?
+    stmt.bind_text(2i32, value)?
+    stmt.bind_i64(3i32, if export { 1i64 } else { 0i64 })?
+    let _ = stmt.step()?
+}
+
+pub fn dotfiles_db_delete_var(db: SqliteDb, name: str) needs { SqliteNative } fails { SqliteError } {
+    let stmt = db.prepare("DELETE FROM vars WHERE name = ?1")?
+    defer stmt.finalize()
+    stmt.bind_text(1i32, name)?
+    let _ = stmt.step()?
+}
+
+pub fn dotfiles_db_list_aliases(
+    db: SqliteDb,
+    sort_by: str,
+    reverse: bool,
+    name_filter: Option<str>,
+    value_filter: Option<str>,
+) -> Vec<DotfilesAlias> needs { SqliteNative } fails { SqliteError } {
+    let order_col = if sort_by == "value" { "value" } else { "name" }
+    let order_dir = if reverse { "DESC" } else { "ASC" }
+    let sql = "SELECT name, value FROM aliases ORDER BY ${order_col} ${order_dir}, name ASC"
+    let stmt = db.prepare(sql)?
+    defer stmt.finalize()
+    let out: Vec<DotfilesAlias> = []
+    while stmt.step()? {
+        let name = stmt.col_text(0i32)
+        let value = stmt.col_text(1i32)
+        if name_filter is .Some(nf) {
+            if nf.len() > 0u64 && !name.contains(nf) { continue }
+        }
+        if value_filter is .Some(vf) {
+            if vf.len() > 0u64 && !value.contains(vf) { continue }
+        }
+        out.push(DotfilesAlias { name, value })
+    }
+    out
+}
+
+pub fn dotfiles_db_list_vars(
+    db: SqliteDb,
+    sort_by: str,
+    reverse: bool,
+    name_filter: Option<str>,
+    value_filter: Option<str>,
+    exports_only: bool,
+    shell_only: bool,
+) -> Vec<DotfilesVar> needs { SqliteNative } fails { SqliteError } {
+    let order_col = if sort_by == "value" { "value" } else { "name" }
+    let order_dir = if reverse { "DESC" } else { "ASC" }
+    let sql = "SELECT name, value, export FROM vars ORDER BY ${order_col} ${order_dir}, name ASC"
+    let stmt = db.prepare(sql)?
+    defer stmt.finalize()
+    let out: Vec<DotfilesVar> = []
+    while stmt.step()? {
+        let name = stmt.col_text(0i32)
+        let value = stmt.col_text(1i32)
+        let exp = stmt.col_i64(2i32) != 0i64
+        if exports_only && !exp { continue }
+        if shell_only && exp { continue }
+        if name_filter is .Some(nf) {
+            if nf.len() > 0u64 && !name.contains(nf) { continue }
+        }
+        if value_filter is .Some(vf) {
+            if vf.len() > 0u64 && !value.contains(vf) { continue }
+        }
+        out.push(DotfilesVar { name, value, export: exp })
+    }
+    out
+}
+
+priv fn store_append_dotfiles_record(cfg: Config, tag: str, payload: [u8]) needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs } fails { SyncError } {
+    let master_key = try { load_or_create_key(cfg.key_path)? } catch {
+        CryptoError { message } => fail SyncError { message },
+    }
+    let host_id = try { resolve_host_id_fast(cfg)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    ensure_parent_dir(cfg.record_store_path)
+    let rdb = try { open_records_db(cfg.record_store_path, false)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    defer rdb.close()
+
+    let next_idx = try { store_next_idx(rdb, host_id, tag)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    let rec_id = uuid_v7_hyphenated()
+    let ts_ns = sys_wall_time_ns()
+    let rec = try {
+        encrypt_store_record(rec_id, next_idx, host_id, tag, ts_ns, DOTFILES_RECORD_VERSION, payload, master_key[0..32])?
+    } catch {
+        CryptoError { message } => fail SyncError { message },
+    }
+    try { store_insert_record(rdb, rec)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+}
+
+pub fn dotfiles_alias_set(cfg: Config, name: str, value: str) needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs } fails { SyncError } {
+    let mp = try { encode_dotfiles_alias_create_msgpack(name, value)? } catch {
+        CryptoError { message } => fail SyncError { message },
+    }
+    store_append_dotfiles_record(cfg, DOTFILES_ALIAS_TAG, mp.view_of())?
+    let ddb = try { open_dotfiles_db(resolve_dotfiles_db_path(cfg), false)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    defer ddb.close()
+    try { dotfiles_db_set_alias(ddb, name, value)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+}
+
+pub fn dotfiles_alias_delete(cfg: Config, name: str) needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs } fails { SyncError } {
+    let mp = try { encode_dotfiles_alias_delete_msgpack(name)? } catch {
+        CryptoError { message } => fail SyncError { message },
+    }
+    store_append_dotfiles_record(cfg, DOTFILES_ALIAS_TAG, mp.view_of())?
+    let ddb = try { open_dotfiles_db(resolve_dotfiles_db_path(cfg), false)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    defer ddb.close()
+    try { dotfiles_db_delete_alias(ddb, name)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+}
+
+pub fn dotfiles_var_set(cfg: Config, name: str, value: str, export: bool) needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs } fails { SyncError } {
+    let mp = try { encode_dotfiles_var_create_msgpack(name, value, export)? } catch {
+        CryptoError { message } => fail SyncError { message },
+    }
+    store_append_dotfiles_record(cfg, DOTFILES_VAR_TAG, mp.view_of())?
+    let ddb = try { open_dotfiles_db(resolve_dotfiles_db_path(cfg), false)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    defer ddb.close()
+    try { dotfiles_db_set_var(ddb, name, value, export)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+}
+
+pub fn dotfiles_var_delete(cfg: Config, name: str) needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs } fails { SyncError } {
+    let mp = try { encode_dotfiles_var_delete_msgpack(name)? } catch {
+        CryptoError { message } => fail SyncError { message },
+    }
+    store_append_dotfiles_record(cfg, DOTFILES_VAR_TAG, mp.view_of())?
+    let ddb = try { open_dotfiles_db(resolve_dotfiles_db_path(cfg), false)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    defer ddb.close()
+    try { dotfiles_db_delete_var(ddb, name)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+}
+
+/// Replays encrypted dotfiles records (`config-shell-alias`, legacy `dotfiles-alias`, and `dotfiles-var`)
+/// from `records.db` into `dotfiles.db`. Returns `(applied_ops, failed_records)`.
+pub fn dotfiles_rebuild(cfg: Config) -> (u64, u64) needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs } fails { SyncError } {
+    let master_key = try { load_or_create_key(cfg.key_path)? } catch {
+        CryptoError { message } => fail SyncError { message },
+    }
+    let rdb = try { open_records_db(cfg.record_store_path, false)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    defer rdb.close()
+
+    let ddb = try { open_dotfiles_db(resolve_dotfiles_db_path(cfg), false)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    defer ddb.close()
+
+    let alias_recs = try { store_load_all(rdb, .Some(DOTFILES_ALIAS_TAG))? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    let legacy_alias_recs = try { store_load_all(rdb, .Some(DOTFILES_ALIAS_LEGACY_TAG))? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    let var_recs = try { store_load_all(rdb, .Some(DOTFILES_VAR_TAG))? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+
+    let applied: u64 = 0u64
+    let failed: u64 = 0u64
+    try { ddb.exec("BEGIN IMMEDIATE")? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    let clr_ok = try {
+        ddb.exec("DELETE FROM aliases; DELETE FROM vars;")?
+        true
+    } catch { _ => false }
+    if !clr_ok {
+        let _ = try { ddb.exec("ROLLBACK")? } catch { _ => () }
+        fail SyncError { message: "failed to clear dotfiles.db during rebuild" }
+    }
+
+    for r in legacy_alias_recs {
+        let pt_opt: Option<Vec<u8>> = try { .Some(decrypt_store_record(r, master_key[0..32])?) } catch {
+            _ => { failed += 1u64; .None },
+        }
+        let .Some(pt) = pt_opt else { continue }
+        let ev_opt: Option<DotfilesAliasEvent> = try { .Some(decode_dotfiles_alias_msgpack(pt.view_of())?) } catch {
+            _ => { failed += 1u64; .None },
+        }
+        let .Some(ev) = ev_opt else { continue }
+        match ev {
+            DotfilesAliasEvent.Create { name, value } => {
+                let ok = try { dotfiles_db_set_alias(ddb, name, value)?; true } catch { _ => false }
+                if ok { applied += 1u64 } else { failed += 1u64 }
+            },
+            DotfilesAliasEvent.Delete { name } => {
+                let ok = try { dotfiles_db_delete_alias(ddb, name)?; true } catch { _ => false }
+                if ok { applied += 1u64 } else { failed += 1u64 }
+            },
+        }
+    }
+
+    for r in alias_recs {
+        let pt_opt: Option<Vec<u8>> = try { .Some(decrypt_store_record(r, master_key[0..32])?) } catch {
+            _ => { failed += 1u64; .None },
+        }
+        let .Some(pt) = pt_opt else { continue }
+        let ev_opt: Option<DotfilesAliasEvent> = try { .Some(decode_dotfiles_alias_msgpack(pt.view_of())?) } catch {
+            _ => { failed += 1u64; .None },
+        }
+        let .Some(ev) = ev_opt else { continue }
+        match ev {
+            DotfilesAliasEvent.Create { name, value } => {
+                let ok = try { dotfiles_db_set_alias(ddb, name, value)?; true } catch { _ => false }
+                if ok { applied += 1u64 } else { failed += 1u64 }
+            },
+            DotfilesAliasEvent.Delete { name } => {
+                let ok = try { dotfiles_db_delete_alias(ddb, name)?; true } catch { _ => false }
+                if ok { applied += 1u64 } else { failed += 1u64 }
+            },
+        }
+    }
+
+    for r in var_recs {
+        let pt_opt: Option<Vec<u8>> = try { .Some(decrypt_store_record(r, master_key[0..32])?) } catch {
+            _ => { failed += 1u64; .None },
+        }
+        let .Some(pt) = pt_opt else { continue }
+        let ev_opt: Option<DotfilesVarEvent> = try { .Some(decode_dotfiles_var_msgpack(pt.view_of())?) } catch {
+            _ => { failed += 1u64; .None },
+        }
+        let .Some(ev) = ev_opt else { continue }
+        match ev {
+            DotfilesVarEvent.Create { name, value, export } => {
+                let ok = try { dotfiles_db_set_var(ddb, name, value, export)?; true } catch { _ => false }
+                if ok { applied += 1u64 } else { failed += 1u64 }
+            },
+            DotfilesVarEvent.Delete { name } => {
+                let ok = try { dotfiles_db_delete_var(ddb, name)?; true } catch { _ => false }
+                if ok { applied += 1u64 } else { failed += 1u64 }
+            },
+        }
+    }
+
+    try { ddb.exec("COMMIT")? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    (applied, failed)
+}
+
+priv fn ensure_dotfiles_cache_synced(cfg: Config) needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs } {
+    let has_records = try { std.sys.Fs.exists(cfg.record_store_path)? } catch { std.sys.IoError { .. } => false }
+    let has_key = try { std.sys.Fs.exists(cfg.key_path)? } catch { std.sys.IoError { .. } => false }
+    if has_records && has_key {
+        let _ = try { dotfiles_rebuild(cfg)? } catch { _ => (0u64, 0u64) }
+    }
+}
+
+// ---------- CLI entry points ----------
+
+pub fn run_dotfiles_alias_list(
+    cfg: Config,
+    sort_by: str,
+    reverse: bool,
+    name_filter: Option<str>,
+    value_filter: Option<str>,
+) -> u8 needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs, std.sys.Stdio } {
+    ensure_dotfiles_cache_synced(cfg)
+    let path = resolve_dotfiles_db_path(cfg)
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return 0u8 }
+    let ddb = try { open_dotfiles_db(path, true)? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin dotfiles alias list: ${message}")
+            return 1u8
+        },
+    }
+    defer ddb.close()
+    let items = try { dotfiles_db_list_aliases(ddb, sort_by, reverse, name_filter, value_filter)? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin dotfiles alias list: ${message}")
+            return 1u8
+        },
+    }
+    for a in items {
+        io_println("${a.name}=${a.value}")
+    }
+    0u8
+}
+
+pub fn run_dotfiles_alias_set(cfg: Config, name: str, value: str) -> u8
+    needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs, std.sys.Stdio }
+{
+    if name.len() == 0u64 {
+        std.sys.Stdio.eprintln("usage: batuin dotfiles alias set <NAME> <VALUE>")
+        return 2u8
+    }
+    try { dotfiles_alias_set(cfg, name, value)? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin dotfiles alias set: ${message}")
+            return 1u8
+        },
+    }
+    0u8
+}
+
+pub fn run_dotfiles_alias_delete(cfg: Config, name: str) -> u8
+    needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs, std.sys.Stdio }
+{
+    if name.len() == 0u64 {
+        std.sys.Stdio.eprintln("usage: batuin dotfiles alias delete <NAME>")
+        return 2u8
+    }
+    try { dotfiles_alias_delete(cfg, name)? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin dotfiles alias delete: ${message}")
+            return 1u8
+        },
+    }
+    0u8
+}
+
+pub fn run_dotfiles_var_list(
+    cfg: Config,
+    sort_by: str,
+    reverse: bool,
+    name_filter: Option<str>,
+    value_filter: Option<str>,
+    exports_only: bool,
+    shell_only: bool,
+) -> u8 needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs, std.sys.Stdio } {
+    ensure_dotfiles_cache_synced(cfg)
+    let path = resolve_dotfiles_db_path(cfg)
+    let exists = try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return 0u8 }
+    let ddb = try { open_dotfiles_db(path, true)? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin dotfiles var list: ${message}")
+            return 1u8
+        },
+    }
+    defer ddb.close()
+    let items = try {
+        dotfiles_db_list_vars(ddb, sort_by, reverse, name_filter, value_filter, exports_only, shell_only)?
+    } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin dotfiles var list: ${message}")
+            return 1u8
+        },
+    }
+    for v in items {
+        if v.export {
+            io_println("export ${v.name}=${v.value}")
+        } else {
+            io_println("${v.name}=${v.value}")
+        }
+    }
+    0u8
+}
+
+pub fn run_dotfiles_var_set(cfg: Config, name: str, value: str, export: bool) -> u8
+    needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs, std.sys.Stdio }
+{
+    if name.len() == 0u64 {
+        std.sys.Stdio.eprintln("usage: batuin dotfiles var set [-n|--no-export] <NAME> <VALUE>")
+        return 2u8
+    }
+    try { dotfiles_var_set(cfg, name, value, export)? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin dotfiles var set: ${message}")
+            return 1u8
+        },
+    }
+    0u8
+}
+
+pub fn run_dotfiles_var_delete(cfg: Config, name: str) -> u8
+    needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs, std.sys.Stdio }
+{
+    if name.len() == 0u64 {
+        std.sys.Stdio.eprintln("usage: batuin dotfiles var delete <NAME>")
+        return 2u8
+    }
+    try { dotfiles_var_delete(cfg, name)? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin dotfiles var delete: ${message}")
+            return 1u8
+        },
+    }
+    0u8
+}
+
+pub fn run_dotfiles_rebuild(cfg: Config) -> u8
+    needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs, std.sys.Stdio }
+{
+    let res = try { dotfiles_rebuild(cfg)? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin dotfiles rebuild: ${message}")
+            return 1u8
+        },
+    }
+    let (applied, failed) = res
+    io_println("Rebuilt dotfiles store: ${applied} operations applied (${failed} failed)")
+    if failed > 0u64 { 1u8 } else { 0u8 }
+}
+
+priv fn join_str_parts(parts: [str], start: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in start..parts.len() {
+        if i > start { out.push_byte(' ') }
+        out.push_str(parts[i])
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn print_dotfiles_help() needs { std.sys.Stdio } {
+    io_println("Manage synced dotfiles data (aliases & shell/env variables)\n")
+    io_println("Usage: batuin dotfiles <COMMAND>\n")
+    io_println("Commands:")
+    io_println("  alias <list|set|delete>  Manage shell aliases")
+    io_println("  var <list|set|delete>    Manage shell and environment variables")
+    io_println("  rebuild                  Rebuild dotfiles.db from records.db")
+}
+
+/// CLI dispatcher for `batuin dotfiles ...` (args[0] = program, args[1] = "dotfiles", args[2] = alias|var|rebuild).
+pub fn cmd_dotfiles(cfg: Config, args: [str]) -> u8
+    needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs, std.sys.Stdio }
+{
+    if args.len() < 3u64 || args[2] == "-h" || args[2] == "--help" || args[2] == "help" {
+        print_dotfiles_help()
+        return if args.len() < 3u64 { 2u8 } else { 0u8 }
+    }
+    let grp = args[2]
+    if grp == "rebuild" {
+        return run_dotfiles_rebuild(cfg)
+    }
+    if grp == "alias" {
+        if args.len() < 4u64 || args[3] == "-h" || args[3] == "--help" || args[3] == "help" {
+            io_println("Usage: batuin dotfiles alias <list|set|delete>")
+            return if args.len() < 4u64 { 2u8 } else { 0u8 }
+        }
+        let sub = args[3]
+        if sub == "list" {
+            let sort_by = "name"
+            let reverse = false
+            let name_f: Option<str> = .None
+            let val_f: Option<str> = .None
+            let i: u64 = 4u64
+            while i < args.len() {
+                let a = args[i]
+                if a == "-h" || a == "--help" {
+                    io_println("Usage: batuin dotfiles alias list [--sort-by name|value] [-r|--reverse] [-n|--name <NAME>] [-v|--value <VALUE>]")
+                    return 0u8
+                }
+                if a == "-r" || a == "--reverse" { reverse = true; i += 1u64; continue }
+                if a == "--sort-by" && i + 1u64 < args.len() { sort_by = args[i + 1u64].clone(); i += 2u64; continue }
+                if a.starts_with("--sort-by=") { sort_by = a[10..a.len()].clone(); i += 1u64; continue }
+                if (a == "-n" || a == "--name") && i + 1u64 < args.len() { name_f = .Some(args[i + 1u64].clone()); i += 2u64; continue }
+                if (a == "-v" || a == "--value") && i + 1u64 < args.len() { val_f = .Some(args[i + 1u64].clone()); i += 2u64; continue }
+                i += 1u64
+            }
+            return run_dotfiles_alias_list(cfg, sort_by, reverse, name_f, val_f)
+        }
+        if sub == "set" {
+            if args.len() < 6u64 {
+                std.sys.Stdio.eprintln("usage: batuin dotfiles alias set <NAME> <VALUE>")
+                return 2u8
+            }
+            let name = args[4]
+            let value = join_str_parts(args, 5u64)
+            return run_dotfiles_alias_set(cfg, name, value)
+        }
+        if sub == "delete" {
+            if args.len() < 5u64 {
+                std.sys.Stdio.eprintln("usage: batuin dotfiles alias delete <NAME>")
+                return 2u8
+            }
+            return run_dotfiles_alias_delete(cfg, args[4])
+        }
+        std.sys.Stdio.eprintln("batuin dotfiles alias: unknown subcommand '${sub}'")
+        return 2u8
+    }
+    if grp == "var" {
+        if args.len() < 4u64 || args[3] == "-h" || args[3] == "--help" || args[3] == "help" {
+            io_println("Usage: batuin dotfiles var <list|set|delete>")
+            return if args.len() < 4u64 { 2u8 } else { 0u8 }
+        }
+        let sub = args[3]
+        if sub == "list" {
+            let sort_by = "name"
+            let reverse = false
+            let name_f: Option<str> = .None
+            let val_f: Option<str> = .None
+            let exports_only = false
+            let shell_only = false
+            let i: u64 = 4u64
+            while i < args.len() {
+                let a = args[i]
+                if a == "-h" || a == "--help" {
+                    io_println("Usage: batuin dotfiles var list [--sort-by name|value] [-r|--reverse] [-n|--name <NAME>] [-v|--value <VALUE>] [--exports-only] [--shell-only]")
+                    return 0u8
+                }
+                if a == "-r" || a == "--reverse" { reverse = true; i += 1u64; continue }
+                if a == "--exports-only" { exports_only = true; i += 1u64; continue }
+                if a == "--shell-only" { shell_only = true; i += 1u64; continue }
+                if a == "--sort-by" && i + 1u64 < args.len() { sort_by = args[i + 1u64].clone(); i += 2u64; continue }
+                if a.starts_with("--sort-by=") { sort_by = a[10..a.len()].clone(); i += 1u64; continue }
+                if (a == "-n" || a == "--name") && i + 1u64 < args.len() { name_f = .Some(args[i + 1u64].clone()); i += 2u64; continue }
+                if (a == "-v" || a == "--value") && i + 1u64 < args.len() { val_f = .Some(args[i + 1u64].clone()); i += 2u64; continue }
+                i += 1u64
+            }
+            return run_dotfiles_var_list(cfg, sort_by, reverse, name_f, val_f, exports_only, shell_only)
+        }
+        if sub == "set" {
+            let export = true
+            let pos: Vec<str> = []
+            let after_dd = false
+            let i: u64 = 4u64
+            while i < args.len() {
+                let a = args[i]
+                if !after_dd && a == "--" { after_dd = true; i += 1u64; continue }
+                if !after_dd {
+                    if a == "-n" || a == "--no-export" || a == "--shell" { export = false; i += 1u64; continue }
+                    if a == "--export" { export = true; i += 1u64; continue }
+                }
+                pos.push(a.clone())
+                i += 1u64
+            }
+            if pos.len() < 2u64 {
+                std.sys.Stdio.eprintln("usage: batuin dotfiles var set [-n|--no-export] <NAME> <VALUE>")
+                return 2u8
+            }
+            let val = join_str_parts(pos.view_of(), 1u64)
+            return run_dotfiles_var_set(cfg, pos[0], val, export)
+        }
+        if sub == "delete" {
+            if args.len() < 5u64 {
+                std.sys.Stdio.eprintln("usage: batuin dotfiles var delete <NAME>")
+                return 2u8
+            }
+            return run_dotfiles_var_delete(cfg, args[4])
+        }
+        std.sys.Stdio.eprintln("batuin dotfiles var: unknown subcommand '${sub}'")
+        return 2u8
+    }
+    std.sys.Stdio.eprintln("batuin dotfiles: unknown subcommand '${grp}'")
+    2u8
+}

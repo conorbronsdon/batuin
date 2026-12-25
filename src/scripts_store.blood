@@ -1,0 +1,1226 @@
+/// Atuin 18.24.5 100%-compatible Scripts store (`scripts.db` + encrypted `records.db` `tag = "script"`, `version = "v0"`).
+/// Supports `scripts new|run|list|get|edit|delete|rebuild`, `{{ var }}` template substitution, `$EDITOR`, and shebang execution.
+/// Pure MIT clean-room implementation.
+namespace batuin
+
+pub const SCRIPT_RECORD_TAG: str = "script"
+pub const SCRIPT_RECORD_VERSION: str = "v0"
+pub const DEFAULT_SCRIPT_SHEBANG: str = "#!/usr/bin/env bash"
+
+pub struct TemplateVar {
+    pub key: str,
+    pub value: str,
+}
+
+pub fn resolve_scripts_db_path(cfg: Config) -> str needs { std.sys.Fs } {
+    let config_file = "${cfg.config_dir}/config.toml"
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(config_file)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if raw_opt is .Some(text) {
+        let parsed: Option<toml.Value> = try { .Some(toml.parse(text)?) } catch { toml.Error { .. } => .None }
+        if parsed is .Some(doc) {
+            if doc.get_table("scripts") is .Some(st) {
+                if st.get_str("db_path") is .Some(p) {
+                    if p.len() > 0u64 { return p }
+                }
+            }
+        }
+    }
+    "${cfg.data_dir}/scripts.db"
+}
+
+pub fn init_scripts_schema(db: SqliteDb) needs { SqliteNative } fails { SqliteError } {
+    let check = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='scripts' LIMIT 1")?
+    let exists = check.step()?
+    check.finalize()
+    if exists { return }
+    db.exec(
+        "PRAGMA journal_mode = WAL;
+        PRAGMA journal_size_limit = 4194304;
+        CREATE TABLE IF NOT EXISTS scripts (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            description TEXT NOT NULL,
+            shebang TEXT NOT NULL,
+            script TEXT NOT NULL,
+            inserted_at INTEGER NOT NULL DEFAULT (strftime('%s', 'now'))
+        );
+        CREATE TABLE IF NOT EXISTS script_tags (
+            id INTEGER PRIMARY KEY,
+            script_id TEXT NOT NULL,
+            tag TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_script_tags ON script_tags (script_id, tag);
+        CREATE UNIQUE INDEX IF NOT EXISTS name_uniq_idx ON scripts(name);
+        CREATE TABLE IF NOT EXISTS _sqlx_migrations (
+            version BIGINT PRIMARY KEY,
+            description TEXT NOT NULL,
+            installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            success BOOLEAN NOT NULL,
+            checksum BLOB NOT NULL,
+            execution_time BIGINT NOT NULL
+        );
+        INSERT OR IGNORE INTO _sqlx_migrations(version, description, success, checksum, execution_time) VALUES
+            (20250326160051, 'create scripts', 1, X'6E0AAC4DDC1EBC423F00559218F91CFE90B999DFFC10EED75A63140A3A27FCC1FFCDAFD4248098398E52B0097AA7D0D3', 0),
+            (20250402170430, 'unique names', 1, X'FB5488B6A01B878CCED5DA97423E1FD87F15B799B201655CC00633A0A77B0521A8D4B62C4ED80E8A7F1CEABA5EB69CA6', 0);"
+    )?
+}
+
+pub fn open_scripts_db(path: str, readonly: bool) -> SqliteDb needs { SqliteNative, std.sys.Fs } fails { SqliteError } {
+    if !readonly { ensure_parent_dir(path) }
+    let db = SqliteDb.open(path, readonly, !readonly)?
+    if !readonly { init_scripts_schema(db)? }
+    db
+}
+
+priv fn load_tags_for_script(db: SqliteDb, script_id: str) -> Vec<str> needs { SqliteNative } fails { SqliteError } {
+    let stmt = db.prepare("SELECT tag FROM script_tags WHERE script_id = ?1 ORDER BY id ASC")?
+    defer stmt.finalize()
+    stmt.bind_text(1i32, script_id)?
+    let out: Vec<str> = []
+    while stmt.step()? {
+        out.push(stmt.col_text(0i32))
+    }
+    out
+}
+
+pub fn scripts_db_save(db: SqliteDb, s: ScriptRecord) needs { SqliteNative } fails { SqliteError } {
+    let stmt = db.prepare(
+        "INSERT INTO scripts(id, name, description, shebang, script, inserted_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, strftime('%s', 'now'))
+         ON CONFLICT(id) DO UPDATE SET
+             name = excluded.name,
+             description = excluded.description,
+             shebang = excluded.shebang,
+             script = excluded.script"
+    )?
+    defer stmt.finalize()
+    stmt.bind_text(1i32, s.id)?
+    stmt.bind_text(2i32, s.name)?
+    stmt.bind_text(3i32, s.description)?
+    stmt.bind_text(4i32, s.shebang)?
+    stmt.bind_text(5i32, s.script)?
+    let _ = stmt.step()?
+
+    let dstmt = db.prepare("DELETE FROM script_tags WHERE script_id = ?1")?
+    defer dstmt.finalize()
+    dstmt.bind_text(1i32, s.id)?
+    let _ = dstmt.step()?
+
+    if s.tags.len() > 0u64 {
+        let tstmt = db.prepare("INSERT OR IGNORE INTO script_tags(script_id, tag) VALUES(?1, ?2)")?
+        defer tstmt.finalize()
+        for i in 0u64..s.tags.len() {
+            let tg = s.tags[i].trim()
+            if tg.len() == 0u64 { continue }
+            tstmt.reset()?
+            tstmt.clear_bindings()?
+            tstmt.bind_text(1i32, s.id)?
+            tstmt.bind_text(2i32, tg)?
+            let _ = tstmt.step()?
+        }
+    }
+}
+
+pub fn scripts_db_delete_by_id(db: SqliteDb, id: str) needs { SqliteNative } fails { SqliteError } {
+    let s1 = db.prepare("DELETE FROM script_tags WHERE script_id = ?1")?
+    defer s1.finalize()
+    s1.bind_text(1i32, id)?
+    let _ = s1.step()?
+
+    let s2 = db.prepare("DELETE FROM scripts WHERE id = ?1")?
+    defer s2.finalize()
+    s2.bind_text(1i32, id)?
+    let _ = s2.step()?
+}
+
+pub fn scripts_db_get_by_name(db: SqliteDb, name: str) -> Option<ScriptRecord> needs { SqliteNative } fails { SqliteError } {
+    let stmt = db.prepare("SELECT id, name, description, shebang, script FROM scripts WHERE name = ?1 LIMIT 1")?
+    defer stmt.finalize()
+    stmt.bind_text(1i32, name)?
+    if !stmt.step()? { return .None }
+    let id = stmt.col_text(0i32)
+    let sname = stmt.col_text(1i32)
+    let desc = stmt.col_text(2i32)
+    let shebang = stmt.col_text(3i32)
+    let body = stmt.col_text(4i32)
+    let tags = load_tags_for_script(db, id)?
+    .Some(ScriptRecord { id, name: sname, description: desc, shebang, tags, script: body })
+}
+
+pub fn scripts_db_list(db: SqliteDb) -> Vec<ScriptRecord> needs { SqliteNative } fails { SqliteError } {
+    let stmt = db.prepare("SELECT id, name, description, shebang, script FROM scripts ORDER BY name ASC")?
+    defer stmt.finalize()
+    let ids: Vec<str> = []
+    let names: Vec<str> = []
+    let descs: Vec<str> = []
+    let shebangs: Vec<str> = []
+    let bodies: Vec<str> = []
+    while stmt.step()? {
+        ids.push(stmt.col_text(0i32))
+        names.push(stmt.col_text(1i32))
+        descs.push(stmt.col_text(2i32))
+        shebangs.push(stmt.col_text(3i32))
+        bodies.push(stmt.col_text(4i32))
+    }
+    let out: Vec<ScriptRecord> = Vec.with_capacity(ids.len())
+    for i in 0u64..ids.len() {
+        let tags = load_tags_for_script(db, ids[i])?
+        out.push(ScriptRecord {
+            id: ids[i].clone(),
+            name: names[i].clone(),
+            description: descs[i].clone(),
+            shebang: shebangs[i].clone(),
+            tags,
+            script: bodies[i].clone(),
+        })
+    }
+    out
+}
+
+priv fn store_append_script_record(cfg: Config, payload: [u8]) needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs } fails { SyncError } {
+    let master_key = try { load_or_create_key(cfg.key_path)? } catch {
+        CryptoError { message } => fail SyncError { message },
+    }
+    let host_id = try { resolve_host_id_fast(cfg)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    ensure_parent_dir(cfg.record_store_path)
+    let rdb = try { open_records_db(cfg.record_store_path, false)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    defer rdb.close()
+
+    let next_idx = try { store_next_idx(rdb, host_id, SCRIPT_RECORD_TAG)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    let rec_id = uuid_v7_hyphenated()
+    let ts_ns = sys_wall_time_ns()
+    let rec = try {
+        encrypt_store_record(rec_id, next_idx, host_id, SCRIPT_RECORD_TAG, ts_ns, SCRIPT_RECORD_VERSION, payload, master_key[0..32])?
+    } catch {
+        CryptoError { message } => fail SyncError { message },
+    }
+    try { store_insert_record(rdb, rec)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+}
+
+pub fn script_create(cfg: Config, s: ScriptRecord) needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs } fails { SyncError } {
+    let spath = resolve_scripts_db_path(cfg)
+    let sdb = try { open_scripts_db(spath, false)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    defer sdb.close()
+
+    let existing = try { scripts_db_get_by_name(sdb, s.name)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    if existing.is_some() {
+        fail SyncError { message: "script '${s.name}' already exists" }
+    }
+    let mp = try { encode_script_create_msgpack(s)? } catch {
+        CryptoError { message } => fail SyncError { message },
+    }
+    store_append_script_record(cfg, mp.view_of())?
+    try { scripts_db_save(sdb, s)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+}
+
+pub fn script_update(cfg: Config, s: ScriptRecord) needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs } fails { SyncError } {
+    let spath = resolve_scripts_db_path(cfg)
+    let sdb = try { open_scripts_db(spath, false)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    defer sdb.close()
+
+    let mp = try { encode_script_update_msgpack(s)? } catch {
+        CryptoError { message } => fail SyncError { message },
+    }
+    store_append_script_record(cfg, mp.view_of())?
+    try { scripts_db_save(sdb, s)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+}
+
+pub fn script_delete(cfg: Config, name: str) needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs } fails { SyncError } {
+    let spath = resolve_scripts_db_path(cfg)
+    let sdb = try { open_scripts_db(spath, false)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    defer sdb.close()
+
+    let existing = try { scripts_db_get_by_name(sdb, name)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    let .Some(found) = existing else {
+        fail SyncError { message: "script '${name}' not found" }
+    }
+    let mp = try { encode_script_delete_msgpack(found.id)? } catch {
+        CryptoError { message } => fail SyncError { message },
+    }
+    store_append_script_record(cfg, mp.view_of())?
+    try { scripts_db_delete_by_id(sdb, found.id)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+}
+
+/// Replays all encrypted `tag = "script"` records in `records.db` into `scripts.db`.
+/// Returns `(applied_ops, failed_records)`.
+pub fn scripts_rebuild(cfg: Config) -> (u64, u64) needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs } fails { SyncError } {
+    let master_key = try { load_or_create_key(cfg.key_path)? } catch {
+        CryptoError { message } => fail SyncError { message },
+    }
+    let rdb = try { open_records_db(cfg.record_store_path, false)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    defer rdb.close()
+
+    let spath = resolve_scripts_db_path(cfg)
+    let sdb = try { open_scripts_db(spath, false)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    defer sdb.close()
+
+    let recs = try { store_load_all(rdb, .Some(SCRIPT_RECORD_TAG))? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+
+    let applied: u64 = 0u64
+    let failed: u64 = 0u64
+    try { sdb.exec("BEGIN IMMEDIATE")? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    let clr_ok = try {
+        sdb.exec("DELETE FROM script_tags; DELETE FROM scripts;")?
+        true
+    } catch { _ => false }
+    if !clr_ok {
+        let _ = try { sdb.exec("ROLLBACK")? } catch { _ => () }
+        fail SyncError { message: "failed to clear scripts.db during rebuild" }
+    }
+
+    for r in recs {
+        let pt_opt: Option<Vec<u8>> = try { .Some(decrypt_store_record(r, master_key[0..32])?) } catch {
+            _ => { failed += 1u64; .None },
+        }
+        let .Some(pt) = pt_opt else { continue }
+        let ev_opt: Option<ScriptRecordEvent> = try { .Some(decode_script_event_msgpack(pt.view_of())?) } catch {
+            _ => { failed += 1u64; .None },
+        }
+        let .Some(ev) = ev_opt else { continue }
+        match ev {
+            ScriptRecordEvent.Create { script: sc } => {
+                let ok = try { scripts_db_save(sdb, sc)?; true } catch { _ => false }
+                if ok { applied += 1u64 } else { failed += 1u64 }
+            },
+            ScriptRecordEvent.Update { script: sc } => {
+                let ok = try { scripts_db_save(sdb, sc)?; true } catch { _ => false }
+                if ok { applied += 1u64 } else { failed += 1u64 }
+            },
+            ScriptRecordEvent.Delete { id } => {
+                let ok = try { scripts_db_delete_by_id(sdb, id)?; true } catch { _ => false }
+                if ok { applied += 1u64 } else { failed += 1u64 }
+            },
+        }
+    }
+
+    try { sdb.exec("COMMIT")? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    (applied, failed)
+}
+
+// ---------- Template substitution (`{{ var }}` & `{{ var | default("...") }}`) ----------
+
+priv fn lookup_template_var(vars: [TemplateVar], key: str) -> Option<str> {
+    // Last occurrence wins when a flag is repeated
+    let i = vars.len()
+    while i > 0u64 {
+        i -= 1u64
+        if vars[i].key == key {
+            return .Some(vars[i].value.clone())
+        }
+    }
+    .None
+}
+
+priv fn parse_template_expr(expr: str) -> (str, Option<str>) {
+    let trimmed = expr.trim()
+    let pipe_opt: Option<u64> = try { .Some(trimmed.find("|")?) } catch { std.NotFound { .. } => .None }
+    let .Some(ppos) = pipe_opt else {
+        return (trimmed, .None)
+    }
+    let var_name = trimmed[0..ppos].trim()
+    let rest = trimmed[(ppos + 1u64)..trimmed.len()].trim()
+    if rest.starts_with("default(") && rest.ends_with(")") && rest.len() >= 9u64 {
+        let inner = rest[8..(rest.len() - 1u64)].trim()
+        if inner.len() >= 2u64 {
+            let first = inner.byte(0u64)
+            let last = inner.byte(inner.len() - 1u64)
+            if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+                return (var_name, .Some(inner[1..(inner.len() - 1u64)].clone()))
+            }
+        }
+        return (var_name, .Some(inner))
+    }
+    (var_name, .None)
+}
+
+/// Renders Jinja/MiniJinja-style `{{ var }}` and `{{ var | default("val") }}` placeholders.
+/// Fails with `SyncError` listing the missing variable name if an unsubstituted placeholder has no default.
+pub fn render_script_template(template: str, vars: [TemplateVar]) -> str fails { SyncError } {
+    let raw: [u8] = template
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n + 64u64)
+    let i: u64 = 0u64
+    while i < n {
+        if i + 1u64 < n && raw[i] == '{' && raw[i + 1u64] == '{' {
+            // Find matching `}}`
+            let j = i + 2u64
+            let found = false
+            while j + 1u64 < n {
+                if raw[j] == '}' && raw[j + 1u64] == '}' {
+                    found = true
+                    break
+                }
+                j += 1u64
+            }
+            if found {
+                let expr = try { std.text.from_utf8_slice(raw[(i + 2u64)..j])? } catch {
+                    std.Malformed { .. } => "",
+                }
+                let (vname, def_opt) = parse_template_expr(expr)
+                if lookup_template_var(vars, vname) is .Some(val) {
+                    out.push_str(val)
+                } else if def_opt is .Some(defv) {
+                    out.push_str(defv)
+                } else {
+                    fail SyncError { message: "missing template variable '${vname}' (pass -v ${vname}=VALUE)" }
+                }
+                i = j + 2u64
+                continue
+            }
+        }
+        out.push_byte(raw[i])
+        i += 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => template.clone() }
+}
+
+/// Extracts all unique template variable names referenced in `{{ ... }}` placeholders.
+pub fn extract_template_vars(template: str) -> Vec<str> {
+    let raw: [u8] = template
+    let n = raw.len()
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i + 1u64 < n {
+        if raw[i] == '{' && raw[i + 1u64] == '{' {
+            let j = i + 2u64
+            let found = false
+            while j + 1u64 < n {
+                if raw[j] == '}' && raw[j + 1u64] == '}' {
+                    found = true
+                    break
+                }
+                j += 1u64
+            }
+            if found {
+                let expr = try { std.text.from_utf8_slice(raw[(i + 2u64)..j])? } catch {
+                    std.Malformed { .. } => "",
+                }
+                let (vname, _def_opt) = parse_template_expr(expr)
+                if vname.len() > 0u64 {
+                    let dup = false
+                    for k in 0u64..out.len() {
+                        if out[k] == vname { dup = true; break }
+                    }
+                    if !dup { out.push(vname) }
+                }
+                i = j + 2u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    out
+}
+
+// ---------- $EDITOR and Shebang execution ----------
+
+priv fn split_shell_words(cmd_str: str) -> Vec<str> {
+    let parts = cmd_str.trim().split(" ")
+    let out: Vec<str> = []
+    for p in parts {
+        let t = p.trim()
+        if t.len() > 0u64 { out.push(t) }
+    }
+    out
+}
+
+/// Opens `initial_content` in `$VISUAL` / `$EDITOR` / `vi` using a private temporary file,
+/// returning the edited content after the editor exits cleanly.
+pub fn edit_text_in_editor(initial_content: str) -> str
+    needs { SodiumNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { SyncError }
+{
+    let editor_str: str = match std.sys.Env.var("VISUAL") {
+        .Some(v) => if v.trim().len() > 0u64 { v } else { std.sys.Env.var("EDITOR") ?? "vi" },
+        .None => std.sys.Env.var("EDITOR") ?? "vi",
+    }
+    let argv = split_shell_words(editor_str)
+    if argv.len() == 0u64 { fail SyncError { message: "empty $$EDITOR command" } }
+
+    let tmp_dir = std.sys.temp_dir()
+    let tmp_path = "${tmp_dir}/batuin-script-${uuid_v7_compact()}.sh"
+    try { std.sys.write_text(tmp_path, initial_content)? } catch {
+        std.sys.IoError { .. } => fail SyncError { message: "failed to write temp script for editor" },
+    }
+    sys_chmod_0600(tmp_path)
+    defer {
+        let _ = try { std.sys.Fs.remove(tmp_path)? } catch { std.sys.IoError { .. } => () }
+    }
+
+    let cmd = std.sys.command(argv[0])
+    for i in 1u64..argv.len() {
+        std.sys.arg(mut cmd, argv[i])
+    }
+    std.sys.arg(mut cmd, tmp_path)
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.Inherit
+
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch {
+        std.sys.IoError { .. } => fail SyncError { message: "failed to launch editor '${argv[0]}'" },
+    }
+    let exit = try { std.sys.IoChild.wait(move child)? } catch {
+        std.sys.IoError { .. } => fail SyncError { message: "failed waiting for editor" },
+    }
+    match exit {
+        std.sys.Exit.Code { code } => {
+            if code != 0u8 {
+                fail SyncError { message: "editor exited with status ${code}" }
+            }
+        },
+        _ => fail SyncError { message: "editor terminated abnormally" },
+    }
+
+    try { std.sys.Fs.read_text(tmp_path)? } catch {
+        std.sys.IoError { .. } => fail SyncError { message: "failed to read edited script" },
+        std.Malformed { .. } => fail SyncError { message: "edited script is not valid UTF-8" },
+    }
+}
+
+/// Parses a `#!<program> [arg...]` shebang line into `(program, args)`.
+pub fn parse_shebang_line(shebang: str) -> (str, Vec<str>) {
+    let trimmed = shebang.trim()
+    let line: str = if trimmed.starts_with("#!") {
+        trimmed[2..trimmed.len()].trim()
+    } else {
+        trimmed
+    }
+    let parts = split_shell_words(line)
+    if parts.len() == 0u64 {
+        let def_args: Vec<str> = ["bash"]
+        return ("/usr/bin/env", def_args)
+    }
+    let prog = parts[0].clone()
+    let args: Vec<str> = []
+    for i in 1u64..parts.len() {
+        args.push(parts[i].clone())
+    }
+    (prog, args)
+}
+
+/// Executes a rendered script body using its shebang interpreter with inherited stdio.
+/// Returns the child process exit code.
+pub fn execute_script_with_shebang(shebang: str, rendered_body: str) -> u8
+    needs { SodiumNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Process }
+    fails { SyncError }
+{
+    let eff_shebang = if shebang.trim().len() == 0u64 { DEFAULT_SCRIPT_SHEBANG } else { shebang.trim() }
+    let (prog, prog_args) = parse_shebang_line(eff_shebang)
+
+    let tmp_dir = std.sys.temp_dir()
+    let tmp_path = "${tmp_dir}/batuin-run-${uuid_v7_compact()}.sh"
+    let full_text = "${eff_shebang}\n${rendered_body}"
+    try { std.sys.write_text(tmp_path, full_text)? } catch {
+        std.sys.IoError { .. } => fail SyncError { message: "failed to write temp executable script" },
+    }
+    sys_chmod_0600(tmp_path)
+    defer {
+        let _ = try { std.sys.Fs.remove(tmp_path)? } catch { std.sys.IoError { .. } => () }
+    }
+
+    let cmd = std.sys.command(prog)
+    for i in 0u64..prog_args.len() {
+        std.sys.arg(mut cmd, prog_args[i])
+    }
+    std.sys.arg(mut cmd, tmp_path)
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.Inherit
+
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Inherit,
+        stderr: std.sys.Stream.Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch {
+        std.sys.IoError { .. } => fail SyncError { message: "failed to execute '${prog}'" },
+    }
+    let exit = try { std.sys.IoChild.wait(move child)? } catch {
+        std.sys.IoError { .. } => fail SyncError { message: "failed waiting for script execution" },
+    }
+    match exit {
+        std.sys.Exit.Code { code } => code,
+        std.sys.Exit.Signal { number } => 128u8 + number,
+        std.sys.Exit.Unknown => 1u8,
+    }
+}
+
+// ---------- Formatting helpers ----------
+
+priv fn push_indented_lines(mut out: std.bytes.Bytes, text: str) {
+    let lines = text.split("\n")
+    let count = lines.len()
+    // Drop single trailing empty line if text ended with '\n'
+    if count > 0u64 && lines[count - 1u64].len() == 0u64 {
+        count -= 1u64
+    }
+    for i in 0u64..count {
+        out.push_str("  ")
+        out.push_str(lines[i])
+        out.push_byte('\n')
+    }
+}
+
+pub fn format_script_yaml(s: ScriptRecord) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64 + s.script.len())
+    out.push_str("---\n")
+    out.push_str("name: ${s.name}\n")
+    out.push_str("id: ${s.id}\n")
+    if s.description.len() > 0u64 {
+        out.push_str("description: |\n")
+        push_indented_lines(mut out, s.description)
+    } else {
+        out.push_str("description: \"\"\n")
+    }
+    if s.tags.len() > 0u64 {
+        out.push_str("tags:\n")
+        for i in 0u64..s.tags.len() {
+            out.push_str("  - ${s.tags[i]}\n")
+        }
+    } else {
+        out.push_str("tags: []\n")
+    }
+    out.push_str("shebang: ${s.shebang}\n")
+    out.push_str("script: |\n")
+    push_indented_lines(mut out, s.script)
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn parse_tags_arg(raw: str, mut tags: Vec<str>) {
+    let parts = raw.split(",")
+    for p in parts {
+        let t = p.trim()
+        if t.len() > 0u64 { tags.push(t) }
+    }
+}
+
+priv fn load_last_n_history_cmds(cfg: Config, n: u64) -> str needs { SqliteNative, std.sys.Fs } fails { SyncError } {
+    let db = try { open_history_db(cfg.db_path, true)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    defer db.close()
+    let rows = try { history_list(db, .None, .None, true, n)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    let k = rows.len()
+    while k > 0u64 {
+        k -= 1u64
+        out.push_str(rows[k].command)
+        out.push_byte('\n')
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+// ---------- CLI entry points ----------
+
+pub fn run_scripts_list(cfg: Config) -> u8 needs { SqliteNative, std.sys.Fs, std.sys.Stdio } {
+    let spath = resolve_scripts_db_path(cfg)
+    let exists = try { std.sys.Fs.exists(spath)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        io_println("No scripts found")
+        return 0u8
+    }
+    let sdb = try { open_scripts_db(spath, true)? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin scripts list: ${message}")
+            return 1u8
+        },
+    }
+    defer sdb.close()
+    let items = try { scripts_db_list(sdb)? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin scripts list: ${message}")
+            return 1u8
+        },
+    }
+    if items.len() == 0u64 {
+        io_println("No scripts found")
+        return 0u8
+    }
+    io_println("Available scripts:")
+    for s in items {
+        if s.tags.len() > 0u64 {
+            let tbuf = std.bytes.Bytes.with_capacity(32u64)
+            for i in 0u64..s.tags.len() {
+                if i > 0u64 { tbuf.push_str(", ") }
+                tbuf.push_str(s.tags[i])
+            }
+            let tstr = try { tbuf.to_str()? } catch { std.Malformed { .. } => "" }
+            io_println("- ${s.name} [tags: ${tstr}]")
+        } else {
+            io_println("- ${s.name}")
+        }
+        if s.description.len() > 0u64 {
+            io_println("  Description: ${s.description}")
+        }
+    }
+    0u8
+}
+
+pub fn run_scripts_get(cfg: Config, name: str, script_only: bool) -> u8 needs { SqliteNative, std.sys.Fs, std.sys.Stdio } {
+    if name.len() == 0u64 {
+        std.sys.Stdio.eprintln("usage: batuin scripts get [-s|--script] <NAME>")
+        return 2u8
+    }
+    let spath = resolve_scripts_db_path(cfg)
+    let exists = try { std.sys.Fs.exists(spath)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        std.sys.Stdio.eprintln("Error: script '${name}' not found")
+        return 1u8
+    }
+    let sdb = try { open_scripts_db(spath, true)? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin scripts get: ${message}")
+            return 1u8
+        },
+    }
+    defer sdb.close()
+    let found_opt = try { scripts_db_get_by_name(sdb, name)? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin scripts get: ${message}")
+            return 1u8
+        },
+    }
+    let .Some(s) = found_opt else {
+        std.sys.Stdio.eprintln("Error: script '${name}' not found")
+        return 1u8
+    }
+    if script_only {
+        if s.shebang.len() > 0u64 {
+            io_println(s.shebang)
+        }
+        io_print(s.script)
+        if s.script.len() > 0u64 && !s.script.ends_with("\n") {
+            io_print("\n")
+        }
+    } else {
+        io_print(format_script_yaml(s))
+    }
+    0u8
+}
+
+pub fn run_scripts_new(
+    cfg: Config,
+    name: str,
+    description: str,
+    tags: Vec<str>,
+    shebang: str,
+    script_path_opt: Option<str>,
+    last_n_opt: Option<u64>,
+    no_edit: bool,
+) -> u8 needs { SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    if name.len() == 0u64 {
+        std.sys.Stdio.eprintln("usage: batuin scripts new [OPTIONS] <NAME>")
+        return 2u8
+    }
+    let eff_shebang = if shebang.trim().len() == 0u64 { DEFAULT_SCRIPT_SHEBANG } else { shebang.trim() }
+    let body = ""
+
+    if script_path_opt is .Some(sp) {
+        if sp == "-" {
+            let bs = try { std.sys.Stdio.read_all_bytes(4096u64)? } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("batuin scripts new: failed to read script from stdin")
+                    return 1u8
+                },
+            }
+            body = try { bs.to_str()? } catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("batuin scripts new: stdin is not valid UTF-8")
+                    return 1u8
+                },
+            }
+        } else {
+            body = try { std.sys.Fs.read_text(sp)? } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("batuin scripts new: cannot read script file '${sp}'")
+                    return 1u8
+                },
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("batuin scripts new: script file '${sp}' is not valid UTF-8")
+                    return 1u8
+                },
+            }
+        }
+    } else if last_n_opt is .Some(n) {
+        let count = if n == 0u64 { 1u64 } else { n }
+        let initial = try { load_last_n_history_cmds(cfg, count)? } catch {
+            SyncError { message } => {
+                std.sys.Stdio.eprintln("batuin scripts new: ${message}")
+                return 1u8
+            },
+        }
+        if no_edit {
+            body = initial
+        } else {
+            body = try { edit_text_in_editor(initial)? } catch {
+                SyncError { message } => {
+                    std.sys.Stdio.eprintln("batuin scripts new: ${message}")
+                    return 1u8
+                },
+            }
+        }
+    } else if !sys_isatty_stdin() {
+        let bs = try { std.sys.Stdio.read_all_bytes(4096u64)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("batuin scripts new: failed reading stdin")
+                return 1u8
+            },
+        }
+        body = try { bs.to_str()? } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("batuin scripts new: stdin is not valid UTF-8")
+                return 1u8
+            },
+        }
+    } else {
+        body = try { edit_text_in_editor("")? } catch {
+            SyncError { message } => {
+                std.sys.Stdio.eprintln("batuin scripts new: ${message}")
+                return 1u8
+            },
+        }
+    }
+
+    let rec = ScriptRecord {
+        id: uuid_v7_hyphenated(),
+        name: name.clone(),
+        description: description.clone(),
+        shebang: eff_shebang,
+        tags: tags.clone(),
+        script: body,
+    }
+    try { script_create(cfg, rec)? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin scripts new: ${message}")
+            return 1u8
+        },
+    }
+    0u8
+}
+
+pub fn run_scripts_run(cfg: Config, name: str, vars: [TemplateVar]) -> u8
+    needs { SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process }
+{
+    if name.len() == 0u64 {
+        std.sys.Stdio.eprintln("usage: batuin scripts run [-v KEY=VALUE]... <NAME>")
+        return 2u8
+    }
+    let spath = resolve_scripts_db_path(cfg)
+    let exists = try { std.sys.Fs.exists(spath)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        std.sys.Stdio.eprintln("Error: script '${name}' not found")
+        return 1u8
+    }
+    let sdb = try { open_scripts_db(spath, true)? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin scripts run: ${message}")
+            return 1u8
+        },
+    }
+    defer sdb.close()
+    let found_opt = try { scripts_db_get_by_name(sdb, name)? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin scripts run: ${message}")
+            return 1u8
+        },
+    }
+    let .Some(s) = found_opt else {
+        std.sys.Stdio.eprintln("Error: script '${name}' not found")
+        return 1u8
+    }
+    let rendered = try { render_script_template(s.script, vars)? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin scripts run: ${message}")
+            return 1u8
+        },
+    }
+    let rc = try { execute_script_with_shebang(s.shebang, rendered)? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin scripts run: ${message}")
+            return 1u8
+        },
+    }
+    rc
+}
+
+pub fn run_scripts_edit(
+    cfg: Config,
+    name: str,
+    desc_opt: Option<str>,
+    tags_opt: Option<Vec<str>>,
+    no_tags: bool,
+    rename_opt: Option<str>,
+    shebang_opt: Option<str>,
+    script_path_opt: Option<str>,
+    no_edit: bool,
+) -> u8 needs { SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    if name.len() == 0u64 {
+        std.sys.Stdio.eprintln("usage: batuin scripts edit [OPTIONS] <NAME>")
+        return 2u8
+    }
+    let spath = resolve_scripts_db_path(cfg)
+    let exists = try { std.sys.Fs.exists(spath)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        std.sys.Stdio.eprintln("Error: script '${name}' not found")
+        return 1u8
+    }
+    let sdb = try { open_scripts_db(spath, true)? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin scripts edit: ${message}")
+            return 1u8
+        },
+    }
+    let found_opt = try { scripts_db_get_by_name(sdb, name)? } catch {
+        SqliteError { message, .. } => {
+            sdb.close()
+            std.sys.Stdio.eprintln("batuin scripts edit: ${message}")
+            return 1u8
+        },
+    }
+    sdb.close()
+
+    let .Some(cur) = found_opt else {
+        std.sys.Stdio.eprintln("Error: script '${name}' not found")
+        return 1u8
+    }
+
+    let new_name = match rename_opt { .Some(v) => v.clone(), .None => cur.name.clone() }
+    let new_desc = match desc_opt { .Some(v) => v.clone(), .None => cur.description.clone() }
+    let new_shebang = match shebang_opt { .Some(v) => v.clone(), .None => cur.shebang.clone() }
+    let new_tags: Vec<str> = if no_tags {
+        []
+    } else if tags_opt is .Some(t) {
+        t.clone()
+    } else {
+        cur.tags
+    }
+
+    let new_body = cur.script.clone()
+    if script_path_opt is .Some(sp) {
+        if sp == "-" {
+            let bs = try { std.sys.Stdio.read_all_bytes(4096u64)? } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("batuin scripts edit: failed reading stdin")
+                    return 1u8
+                },
+            }
+            new_body = try { bs.to_str()? } catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("batuin scripts edit: invalid utf8 from stdin")
+                    return 1u8
+                },
+            }
+        } else {
+            new_body = try { std.sys.Fs.read_text(sp)? } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("batuin scripts edit: cannot read script file '${sp}'")
+                    return 1u8
+                },
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("batuin scripts edit: script file '${sp}' is not valid UTF-8")
+                    return 1u8
+                },
+            }
+        }
+    } else if !no_edit {
+        new_body = try { edit_text_in_editor(cur.script)? } catch {
+            SyncError { message } => {
+                std.sys.Stdio.eprintln("batuin scripts edit: ${message}")
+                return 1u8
+            },
+        }
+    }
+
+    let updated = ScriptRecord {
+        id: cur.id,
+        name: new_name.clone(),
+        description: new_desc,
+        shebang: new_shebang,
+        tags: new_tags,
+        script: new_body,
+    }
+    try { script_update(cfg, updated)? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin scripts edit: ${message}")
+            return 1u8
+        },
+    }
+    io_println("Script '${new_name}' updated successfully!")
+    0u8
+}
+
+pub fn run_scripts_delete(cfg: Config, name: str, _force: bool) -> u8
+    needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs, std.sys.Stdio }
+{
+    if name.len() == 0u64 {
+        std.sys.Stdio.eprintln("usage: batuin scripts delete [-f|--force] <NAME>")
+        return 2u8
+    }
+    try { script_delete(cfg, name)? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin scripts delete: ${message}")
+            return 1u8
+        },
+    }
+    io_println("Script '${name}' deleted successfully")
+    0u8
+}
+
+pub fn run_scripts_rebuild(cfg: Config) -> u8
+    needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs, std.sys.Stdio }
+{
+    let res = try { scripts_rebuild(cfg)? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin scripts rebuild: ${message}")
+            return 1u8
+        },
+    }
+    let (applied, failed) = res
+    io_println("Rebuilt scripts store: ${applied} operations applied (${failed} failed)")
+    if failed > 0u64 { 1u8 } else { 0u8 }
+}
+
+priv fn parse_var_kv(spec: str) -> Option<TemplateVar> {
+    let eq_opt: Option<u64> = try { .Some(spec.find("=")?) } catch { std.NotFound { .. } => .None }
+    let .Some(eq) = eq_opt else { return .None }
+    let k = spec[0..eq].trim()
+    let v = spec[(eq + 1u64)..spec.len()].clone()
+    if k.len() == 0u64 { return .None }
+    .Some(TemplateVar { key: k, value: v })
+}
+
+priv fn print_scripts_help() needs { std.sys.Stdio } {
+    io_println("Manage your scripts with batuin\n")
+    io_println("Usage: batuin scripts <COMMAND>\n")
+    io_println("Commands:")
+    io_println("  new      Create a new script")
+    io_println("  run      Run a saved script (with -v KEY=VALUE template vars)")
+    io_println("  list     List all saved scripts")
+    io_println("  get      Display a script's metadata or executable content (-s)")
+    io_println("  edit     Edit an existing script")
+    io_println("  delete   Delete a script")
+    io_println("  rebuild  Rebuild scripts.db from records.db")
+}
+
+/// CLI dispatcher for `batuin scripts ...` (args[0] = program, args[1] = "scripts", args[2] = subcmd).
+pub fn cmd_scripts(cfg: Config, args: [str]) -> u8
+    needs { SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process }
+{
+    if args.len() < 3u64 || args[2] == "-h" || args[2] == "--help" || args[2] == "help" {
+        print_scripts_help()
+        return if args.len() < 3u64 { 2u8 } else { 0u8 }
+    }
+    let sub = args[2]
+    if sub == "list" {
+        return run_scripts_list(cfg)
+    }
+    if sub == "rebuild" {
+        return run_scripts_rebuild(cfg)
+    }
+    if sub == "get" {
+        let script_only = false
+        let name = ""
+        let i: u64 = 3u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "-h" || a == "--help" {
+                io_println("Usage: batuin scripts get [-s|--script] <NAME>")
+                return 0u8
+            }
+            if a == "-s" || a == "--script" { script_only = true; i += 1u64; continue }
+            if !a.starts_with("-") && name.len() == 0u64 { name = a.clone() }
+            i += 1u64
+        }
+        return run_scripts_get(cfg, name, script_only)
+    }
+    if sub == "delete" {
+        let force = false
+        let name = ""
+        let i: u64 = 3u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "-h" || a == "--help" {
+                io_println("Usage: batuin scripts delete [-f|--force] <NAME>")
+                return 0u8
+            }
+            if a == "-f" || a == "--force" { force = true; i += 1u64; continue }
+            if !a.starts_with("-") && name.len() == 0u64 { name = a.clone() }
+            i += 1u64
+        }
+        return run_scripts_delete(cfg, name, force)
+    }
+    if sub == "run" {
+        let name = ""
+        let vars: Vec<TemplateVar> = []
+        let after_dd = false
+        let i: u64 = 3u64
+        while i < args.len() {
+            let a = args[i]
+            if !after_dd && a == "--" { after_dd = true; i += 1u64; continue }
+            if !after_dd {
+                if a == "-h" || a == "--help" {
+                    io_println("Usage: batuin scripts run [-v|--var KEY=VALUE]... <NAME>")
+                    return 0u8
+                }
+                if (a == "-v" || a == "--var") && i + 1u64 < args.len() {
+                    if parse_var_kv(args[i + 1u64]) is .Some(tv) {
+                        vars.push(tv)
+                    } else {
+                        std.sys.Stdio.eprintln("batuin scripts run: invalid --var '${args[i + 1u64]}' (expected KEY=VALUE)")
+                        return 2u8
+                    }
+                    i += 2u64
+                    continue
+                }
+                if a.starts_with("--var=") {
+                    let spec = a[6..a.len()]
+                    if parse_var_kv(spec) is .Some(tv) {
+                        vars.push(tv)
+                    } else {
+                        std.sys.Stdio.eprintln("batuin scripts run: invalid --var '${spec}' (expected KEY=VALUE)")
+                        return 2u8
+                    }
+                    i += 1u64
+                    continue
+                }
+            }
+            if name.len() == 0u64 { name = a.clone() }
+            i += 1u64
+        }
+        return run_scripts_run(cfg, name, vars.view_of())
+    }
+    if sub == "new" {
+        let name = ""
+        let desc = ""
+        let tags: Vec<str> = []
+        let shebang = DEFAULT_SCRIPT_SHEBANG
+        let script_path: Option<str> = .None
+        let last_n: Option<u64> = .None
+        let no_edit = false
+        let after_dd = false
+        let i: u64 = 3u64
+        while i < args.len() {
+            let a = args[i]
+            if !after_dd && a == "--" { after_dd = true; i += 1u64; continue }
+            if !after_dd {
+                if a == "-h" || a == "--help" {
+                    io_println("Usage: batuin scripts new [-d DESC] [-t TAG]... [-s SHEBANG] [--script FILE] [--last [N]] [--no-edit] <NAME>")
+                    return 0u8
+                }
+                if (a == "-d" || a == "--description") && i + 1u64 < args.len() { desc = args[i + 1u64].clone(); i += 2u64; continue }
+                if (a == "-t" || a == "--tags") && i + 1u64 < args.len() { parse_tags_arg(args[i + 1u64], mut tags); i += 2u64; continue }
+                if (a == "-s" || a == "--shebang") && i + 1u64 < args.len() { shebang = args[i + 1u64].clone(); i += 2u64; continue }
+                if a == "--script" && i + 1u64 < args.len() { script_path = .Some(args[i + 1u64].clone()); i += 2u64; continue }
+                if a == "--no-edit" { no_edit = true; i += 1u64; continue }
+                if a == "--last" {
+                    let parsed_n: u64 = 1u64
+                    if i + 1u64 < args.len() {
+                        let cand: Option<u64> = try { .Some(std.num.parse_u64(args[i + 1u64])?) } catch { _ => .None }
+                        if cand is .Some(n) {
+                            parsed_n = n
+                            i += 1u64
+                        }
+                    }
+                    last_n = .Some(parsed_n)
+                    i += 1u64
+                    continue
+                }
+                if a.starts_with("--last=") {
+                    let n = try { std.num.parse_u64(a[7..a.len()])? } catch { _ => 1u64 }
+                    last_n = .Some(n)
+                    i += 1u64
+                    continue
+                }
+            }
+            if name.len() == 0u64 { name = a.clone() }
+            i += 1u64
+        }
+        return run_scripts_new(cfg, name, desc, tags, shebang, script_path, last_n, no_edit)
+    }
+    if sub == "edit" {
+        let name = ""
+        let desc_opt: Option<str> = .None
+        let tags_acc: Vec<str> = []
+        let has_tags = false
+        let no_tags = false
+        let rename_opt: Option<str> = .None
+        let shebang_opt: Option<str> = .None
+        let script_path: Option<str> = .None
+        let no_edit = false
+        let after_dd = false
+        let i: u64 = 3u64
+        while i < args.len() {
+            let a = args[i]
+            if !after_dd && a == "--" { after_dd = true; i += 1u64; continue }
+            if !after_dd {
+                if a == "-h" || a == "--help" {
+                    io_println("Usage: batuin scripts edit [-d DESC] [-t TAG]... [--no-tags] [--rename NEW] [-s SHEBANG] [--script FILE] [--no-edit] <NAME>")
+                    return 0u8
+                }
+                if (a == "-d" || a == "--description") && i + 1u64 < args.len() { desc_opt = .Some(args[i + 1u64].clone()); i += 2u64; continue }
+                if (a == "-t" || a == "--tags") && i + 1u64 < args.len() { has_tags = true; parse_tags_arg(args[i + 1u64], mut tags_acc); i += 2u64; continue }
+                if a == "--no-tags" { no_tags = true; i += 1u64; continue }
+                if a == "--rename" && i + 1u64 < args.len() { rename_opt = .Some(args[i + 1u64].clone()); i += 2u64; continue }
+                if (a == "-s" || a == "--shebang") && i + 1u64 < args.len() { shebang_opt = .Some(args[i + 1u64].clone()); i += 2u64; continue }
+                if a == "--script" && i + 1u64 < args.len() { script_path = .Some(args[i + 1u64].clone()); i += 2u64; continue }
+                if a == "--no-edit" { no_edit = true; i += 1u64; continue }
+            }
+            if name.len() == 0u64 { name = a.clone() }
+            i += 1u64
+        }
+        let tags_opt: Option<Vec<str>> = if has_tags { .Some(tags_acc) } else { .None }
+        return run_scripts_edit(cfg, name, desc_opt, tags_opt, no_tags, rename_opt, shebang_opt, script_path, no_edit)
+    }
+    std.sys.Stdio.eprintln("batuin scripts: unknown subcommand '${sub}'")
+    2u8
+}
