@@ -210,6 +210,192 @@ pub fn parse_stats_period(period: str, now_ns: i64, tz_offset_secs: i64) -> (Opt
     (.None, .None)
 }
 
+priv fn stats_str_list_contains(list: [str], needle: str) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == needle { return true }
+    }
+    false
+}
+
+priv fn stats_split_tokens(cmd: str) -> Vec<str> {
+    let b: [u8] = cmd
+    let n = b.len()
+    let out: Vec<str> = []
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') {
+            i += 1u64
+        }
+        if i >= n { break }
+        let start = i
+        while i < n && b[i] != ' ' && b[i] != '\t' && b[i] != '\r' && b[i] != '\n' {
+            i += 1u64
+        }
+        out.push(cmd[start..i].clone())
+    }
+    out
+}
+
+priv fn stats_is_env_assignment(tok: str) -> bool {
+    let b: [u8] = tok
+    if b.len() < 2u64 { return false }
+    if b[0] == '-' || b[0] == '=' { return false }
+    for i in 1u64..b.len() {
+        if b[i] == '=' { return true }
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+        if !ok { return false }
+    }
+    false
+}
+
+/// Normalizes a command string for `batuin stats` honoring `cfg.stats_common_prefix`,
+/// `cfg.stats_common_subcommands`, and `cfg.stats_ignored_commands`.
+/// Returns `.None` when empty or ignored.
+pub fn stats_command_key(cfg: Config, cmd: str) -> Option<str> {
+    let toks = stats_split_tokens(cmd)
+    if toks.len() == 0u64 { return .None }
+    let idx: u64 = 0u64
+    while idx < toks.len() {
+        let p = toks[idx]
+        if stats_is_env_assignment(p) || stats_str_list_contains(cfg.stats_common_prefix.view_of(), p) {
+            idx += 1u64
+            continue
+        }
+        break
+    }
+    if idx >= toks.len() { return .None }
+    let first = toks[idx]
+    if stats_str_list_contains(cfg.stats_ignored_commands.view_of(), first) {
+        return .None
+    }
+    if stats_str_list_contains(cfg.stats_common_subcommands.view_of(), first) && idx + 1u64 < toks.len() {
+        let second = toks[idx + 1u64]
+        let combined = "${first} ${second}"
+        if stats_str_list_contains(cfg.stats_ignored_commands.view_of(), combined) {
+            return .None
+        }
+        return .Some(combined)
+    }
+    .Some(first.clone())
+}
+
+priv fn stats_decimal_width(n: u64) -> u64 {
+    let v = n
+    let w: u64 = 1u64
+    while v >= 10u64 {
+        v = v / 10u64
+        w += 1u64
+    }
+    w
+}
+
+/// Formats `batuin stats` output matching Atuin 18.24.5:
+/// `[▮▮▮▮▮▮▮▮▮▮] 2 git status` with right-aligned counts, padded commands,
+/// and `Total commands:` / `Unique commands:` summary lines.
+pub fn format_stats_table(cfg: Config, table: HistoryTable, top_count: u64, ngram_size: u64) -> str {
+    let counts = Map.new<str, u64>()
+    let counted_total: u64 = 0u64
+    let total = table.rows
+
+    if ngram_size <= 1u64 {
+        for i in 0u64..total {
+            if stats_command_key(cfg, table.cmd_str(i)) is .Some(key) {
+                counted_total += 1u64
+                let cur = counts.lookup(key) ?? 0u64
+                counts.insert(move key, cur + 1u64)
+            }
+        }
+    } else {
+        let norm_cmds: Vec<str> = []
+        // `table` is newest-first; iterate oldest-first to build chronological n-grams
+        let i: u64 = total
+        while i > 0u64 {
+            i -= 1u64
+            if stats_command_key(cfg, table.cmd_str(i)) is .Some(key) {
+                counted_total += 1u64
+                norm_cmds.push(move key)
+            }
+        }
+        if norm_cmds.len() >= ngram_size {
+            let j: u64 = 0u64
+            while j + ngram_size <= norm_cmds.len() {
+                let buf = std.bytes.Bytes.with_capacity(64u64)
+                for k in 0u64..ngram_size {
+                    if k > 0u64 { buf.push_str(" -> ") }
+                    buf.push_str(norm_cmds[j + k])
+                }
+                let key = try { buf.to_str()? } catch { std.Malformed { .. } => "" }
+                if key.len() > 0u64 {
+                    let cur = counts.lookup(key) ?? 0u64
+                    counts.insert(move key, cur + 1u64)
+                }
+                j += 1u64
+            }
+        }
+    }
+
+    let items: Vec<CmdCount> = []
+    counts.for_each({ k, v => items.push(CmdCount { cmd: k.clone(), count: v }) })
+    items.sort_by({ a, b =>
+        if a.count > b.count { std.Ordering.Less }
+        else if a.count < b.count { std.Ordering.Greater }
+        else if a.cmd < b.cmd { std.Ordering.Less }
+        else if a.cmd > b.cmd { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+
+    let show_n = std.num.min(top_count, items.len())
+    let max_c: u64 = if show_n > 0u64 { items[0].count } else { 1u64 }
+    let max_count_width = stats_decimal_width(max_c)
+    let max_cmd_len: u64 = 0u64
+    for i in 0u64..show_n {
+        if items[i].cmd.len() > max_cmd_len {
+            max_cmd_len = items[i].cmd.len()
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    for i in 0u64..show_n {
+        let c = items[i].count
+        let bar_len = if max_c > 0u64 { (c * 10u64) / max_c } else { 0u64 }
+        out.push_byte('[')
+        for b in 0u64..10u64 {
+            if b < bar_len {
+                // Unicode BLACK VERTICAL RECTANGLE U+25AE (`▮`) in UTF-8: E2 96 AE
+                out.push_byte(0xe2u8)
+                out.push_byte(0x96u8)
+                out.push_byte(0xaeu8)
+            } else {
+                out.push_byte(' ')
+            }
+        }
+        out.push_str("] ")
+        let cw = stats_decimal_width(c)
+        if max_count_width > cw {
+            for _p in 0u64..(max_count_width - cw) {
+                out.push_byte(' ')
+            }
+        }
+        out.push_u64(c)
+        out.push_byte(' ')
+        out.push_str(items[i].cmd)
+        if max_cmd_len > items[i].cmd.len() {
+            for _sp in 0u64..(max_cmd_len - items[i].cmd.len()) {
+                out.push_byte(' ')
+            }
+        }
+        out.push_byte('\n')
+    }
+    out.push_str("Total commands:   ")
+    out.push_u64(counted_total)
+    out.push_byte('\n')
+    out.push_str("Unique commands:  ")
+    out.push_u64(counts.len())
+    out.push_byte('\n')
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
 pub fn command_head(cmd: str) -> str {
     let t = cmd.trim()
     if t.len() == 0u64 { return "" }
@@ -270,77 +456,9 @@ pub fn run_stats_period(
         },
     }
 
-    let counts = Map.new<str, u64>()
-    let unique_cmds = Set.new<str>()
-    let total = table.rows
-
-    if ngram_size <= 1u64 {
-        for i in 0u64..total {
-            let full = table.cmd_str(i)
-            let _ = unique_cmds.insert(full.clone())
-            let key = command_head(full)
-            if key.len() == 0u64 { continue }
-            let cur = counts.lookup(key) ?? 0u64
-            counts.insert(move key, cur + 1u64)
-        }
-    } else {
-        for i in 0u64..total {
-            let _ = unique_cmds.insert(table.cmd_str(i))
-        }
-        if total >= ngram_size {
-            let i: u64 = 0u64
-            while i + ngram_size <= total {
-                let buf = std.bytes.Bytes.with_capacity(64u64)
-                let k: u64 = ngram_size
-                while k > 0u64 {
-                    k -= 1u64
-                    if k + 1u64 < ngram_size { buf.push_str(" -> ") }
-                    buf.push_str(command_head(table.cmd_str(i + k)))
-                }
-                let key = try { buf.to_str()? } catch { std.Malformed { .. } => "" }
-                if key.len() > 0u64 {
-                    let cur = counts.lookup(key) ?? 0u64
-                    counts.insert(move key, cur + 1u64)
-                }
-                i += 1u64
-            }
-        }
-    }
-
-    let items: Vec<CmdCount> = []
-    counts.for_each({ k, v => items.push(CmdCount { cmd: k.clone(), count: v }) })
-    items.sort_by({ a, b =>
-        if a.count > b.count { std.Ordering.Less }
-        else if a.count < b.count { std.Ordering.Greater }
-        else if a.cmd < b.cmd { std.Ordering.Less }
-        else if a.cmd > b.cmd { std.Ordering.Greater }
-        else { std.Ordering.Equal }
-    })
-
-    let show_n = std.num.min(top_count, items.len())
-    let max_c: u64 = if show_n > 0u64 { items[0].count } else { 1u64 }
-    let out = std.bytes.Bytes.with_capacity(1024u64)
-    for i in 0u64..show_n {
-        let c = items[i].count
-        let bar_len = if max_c > 0u64 { (c * 10u64 + max_c - 1u64) / max_c } else { 0u64 }
-        out.push_byte('[')
-        for b in 0u64..10u64 {
-            if b < bar_len { out.push_str("#") } else { out.push_byte(' ') }
-        }
-        out.push_str("] ")
-        out.push_u64(c)
-        out.push_str("\t")
-        out.push_str(items[i].cmd)
-        out.push_byte('\n')
-    }
-    out.push_str("Total commands:   ")
-    out.push_u64(total)
-    out.push_byte('\n')
-    out.push_str("Unique commands:  ")
-    out.push_u64(unique_cmds.len())
-    out.push_byte('\n')
-
-    let _ = try { std.sys.Stdio.write_out(out.view_of())? } catch { std.sys.IoError { .. } => () }
+    let rendered = format_stats_table(cfg, table, top_count, ngram_size)
+    let out_bytes: [u8] = rendered
+    let _ = try { std.sys.Stdio.write_out(out_bytes)? } catch { std.sys.IoError { .. } => () }
     0u8
 }
 

@@ -1,0 +1,522 @@
+/// Unit & integration tests for Track 2:
+/// - 100% Atuin 18.24.5 `config.toml` 81/81 key parsing + defaults + `config_resolved_value` + `default_config_toml`
+/// - `stats` Unicode `▮` bar, alignment, `common_prefix`, `common_subcommands`, `ignored_commands`, `--ngram-size`
+/// - `store_failed = false` enforcement in `cmd_history_end`
+/// - `doctor` & `info` Atuin 18.24.5 schema parity
+/// All tests run strictly in isolated `std.r#test.TempDir` paths — NEVER touching `~/.local/share/atuin/*`.
+namespace batuin
+
+test "track2_config: all 81/81 Atuin 18.24.5 keys parse from config.toml + Config.default()" {
+    provide { std.sys.Host } {
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-t2-cfg")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let cfg_dir = "${root}/cfg"
+        let data_dir = "${root}/data"
+        let cfg_file = "${cfg_dir}/config.toml"
+        ensure_parent_dir(cfg_file)
+
+        // 1. Verify Config.default() defaults
+        let def = Config.default()
+        assert def.dialect == "us"
+        assert def.update_channel == "stable"
+        assert def.search_mode_shell_up_key_binding.is_none()
+        assert def.inline_height_shell_up_key_binding.is_none()
+        assert def.word_jump_mode == "emacs"
+        assert def.word_chars == "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+        assert def.scroll_context_lines == 1u64
+        assert !def.ctrl_n_shortcuts
+        assert def.show_numeric_shortcuts
+        assert def.auto_hide_height == 8u64
+        assert !def.command_chaining
+        assert def.keymap_cursor_emacs == "default"
+        assert def.keymap_cursor_vim_insert == "default"
+        assert def.keymap_cursor_vim_normal == "default"
+        assert def.network_connect_timeout == 5u64
+        assert def.network_timeout == 5u64
+        assert def.extra_headers.len() == 0u64
+        assert def.local_timeout == 2.0
+        assert !def.prefers_reduced_motion
+        assert def.store_failed
+        assert def.stats_common_subcommands.len() == 22u64
+        assert def.stats_common_prefix.len() == 1u64 && def.stats_common_prefix[0] == "sudo"
+        assert def.stats_ignored_commands.len() == 0u64
+        assert def.keys_scroll_exits
+        assert def.keys_exit_past_line_start
+        assert def.keys_accept_past_line_end
+        assert !def.keys_accept_past_line_start
+        assert !def.keys_accept_with_backspace
+        assert def.preview_strategy == "auto"
+        assert !def.daemon_autostart
+        assert def.daemon_pidfile_path == ""
+        assert !def.daemon_systemd_socket
+        assert def.daemon_tcp_port == 8889u64
+        assert !def.pty_proxy_enabled
+        assert def.theme_name == ""
+        assert !def.theme_debug
+        assert def.search_filters.len() == 5u64
+        assert def.search_shells.len() == 0u64
+        assert def.threads_capture
+        assert def.threads_capture_tools
+        assert def.threads_resume_chooser == ""
+        assert !def.threads_mouse
+        assert def.threads_resume_claude == "claude --resume {id}"
+        assert def.threads_resume_codex == "codex resume {id}"
+        assert def.threads_resume_grok == "grok --resume {id}"
+        assert def.threads_resume_opencode == "opencode --session {id}"
+        assert def.threads_resume_pi == "pi --session {id}"
+        assert !def.tmux_enabled
+        assert def.tmux_width == "80%"
+        assert def.tmux_height == "60%"
+        assert def.ui_columns.len() == 3u64
+        assert def.ui_syntax_highlight
+
+        // 2. Write a comprehensive config.toml setting ALL 81 keys across every section
+        let full_toml = std.bytes.Bytes.with_capacity(4096u64)
+        full_toml.push_str("dialect = \"uk\"\n")
+        full_toml.push_str("timezone = \"+09:00\"\n")
+        full_toml.push_str("auto_sync = true\n")
+        full_toml.push_str("update_check = true\n")
+        full_toml.push_str("update_channel = \"nightly\"\n")
+        full_toml.push_str("sync_address = \"https://sync.example.test\"\n")
+        full_toml.push_str("sync_frequency = \"5m\"\n")
+        full_toml.push_str("search_mode = \"fulltext\"\n")
+        full_toml.push_str("bind_ctrl_r = false\n")
+        full_toml.push_str("bind_up_arrow = false\n")
+        full_toml.push_str("search_mode_shell_up_key_binding = \"prefix\"\n")
+        full_toml.push_str("filter_mode = \"directory\"\n")
+        full_toml.push_str("filter_mode_shell_up_key_binding = \"session\"\n")
+        full_toml.push_str("workspaces = false\n")
+        full_toml.push_str("style = \"compact\"\n")
+        full_toml.push_str("inline_height = 24\n")
+        full_toml.push_str("inline_height_shell_up_key_binding = 12\n")
+        full_toml.push_str("invert = true\n")
+        full_toml.push_str("show_preview = false\n")
+        full_toml.push_str("exit_mode = \"return-query\"\n")
+        full_toml.push_str("word_jump_mode = \"subl\"\n")
+        full_toml.push_str("word_chars = \"abc123_\"\n")
+        full_toml.push_str("scroll_context_lines = 3\n")
+        full_toml.push_str("ctrl_n_shortcuts = true\n")
+        full_toml.push_str("show_numeric_shortcuts = false\n")
+        full_toml.push_str("history_format = \"{time} {command}\"\n")
+        full_toml.push_str("strip_trailing_whitespace = false\n")
+        full_toml.push_str("history_filter = [\"^secret\", \"^private\"]\n")
+        full_toml.push_str("cwd_filter = [\"^/tmp/secret\"]\n")
+        full_toml.push_str("max_preview_height = 7\n")
+        full_toml.push_str("show_help = false\n")
+        full_toml.push_str("show_tabs = false\n")
+        full_toml.push_str("auto_hide_height = 10\n")
+        full_toml.push_str("secrets_filter = false\n")
+        full_toml.push_str("enter_accept = false\n")
+        full_toml.push_str("command_chaining = true\n")
+        full_toml.push_str("keymap_mode = \"vim-normal\"\n")
+        full_toml.push_str("keymap_cursor = { emacs = \"blink-bar\", vim_insert = \"steady-bar\", vim_normal = \"steady-block\" }\n")
+        full_toml.push_str("network_connect_timeout = 9\n")
+        full_toml.push_str("network_timeout = 30\n")
+        full_toml.push_str("extra_headers = { \"CF-Access-Client-Id\" = \"cid-1\", \"X-Custom\" = \"val-2\" }\n")
+        full_toml.push_str("local_timeout = 3.5\n")
+        full_toml.push_str("prefers_reduced_motion = true\n")
+        full_toml.push_str("store_failed = false\n\n")
+        full_toml.push_str("[stats]\n")
+        full_toml.push_str("common_subcommands = [\"git\", \"cargo\", \"kubectl\"]\n")
+        full_toml.push_str("common_prefix = [\"sudo\", \"doas\"]\n")
+        full_toml.push_str("ignored_commands = [\"ls\", \"cd\"]\n\n")
+        full_toml.push_str("[keys]\n")
+        full_toml.push_str("scroll_exits = false\n")
+        full_toml.push_str("exit_past_line_start = false\n")
+        full_toml.push_str("accept_past_line_end = false\n")
+        full_toml.push_str("accept_past_line_start = true\n")
+        full_toml.push_str("accept_with_backspace = true\n\n")
+        full_toml.push_str("[preview]\n")
+        full_toml.push_str("strategy = \"fixed\"\n\n")
+        full_toml.push_str("[daemon]\n")
+        full_toml.push_str("enabled = true\n")
+        full_toml.push_str("autostart = true\n")
+        full_toml.push_str("sync_frequency = 180\n")
+        full_toml.push_str("socket_path = \"~/run/atuin.sock\"\n")
+        full_toml.push_str("pidfile_path = \"~/run/atuin.pid\"\n")
+        full_toml.push_str("systemd_socket = true\n")
+        full_toml.push_str("tcp_port = 9991\n\n")
+        full_toml.push_str("[pty_proxy]\n")
+        full_toml.push_str("enabled = true\n\n")
+        full_toml.push_str("[theme]\n")
+        full_toml.push_str("name = \"autumn\"\n")
+        full_toml.push_str("debug = true\n\n")
+        full_toml.push_str("[search]\n")
+        full_toml.push_str("filters = [\"workspace\", \"directory\", \"global\"]\n")
+        full_toml.push_str("shells = [\"zsh\", \"bash\"]\n\n")
+        full_toml.push_str("[sync]\n")
+        full_toml.push_str("records = false\n\n")
+        full_toml.push_str("[threads]\n")
+        full_toml.push_str("capture = false\n")
+        full_toml.push_str("capture_tools = false\n")
+        full_toml.push_str("filter_mode = \"workspace\"\n")
+        full_toml.push_str("inline_height = 28\n")
+        full_toml.push_str("resume_chooser = \"always\"\n")
+        full_toml.push_str("mouse = true\n\n")
+        full_toml.push_str("[threads.resume]\n")
+        full_toml.push_str("claude = \"claude -r {id}\"\n")
+        full_toml.push_str("codex = \"codex -r {id}\"\n")
+        full_toml.push_str("grok = \"grok -r {id}\"\n")
+        full_toml.push_str("opencode = \"opencode -s {id}\"\n")
+        full_toml.push_str("pi = \"pi -s {id}\"\n\n")
+        full_toml.push_str("[tmux]\n")
+        full_toml.push_str("enabled = true\n")
+        full_toml.push_str("width = \"90%\"\n")
+        full_toml.push_str("height = \"70%\"\n\n")
+        full_toml.push_str("[ui]\n")
+        full_toml.push_str("columns = [\"exit\", { type = \"directory\", width = 30 }, \"command\"]\n")
+        full_toml.push_str("syntax_highlight = false\n")
+
+        let toml_str = try { full_toml.to_str()? } catch { _ => "" }
+        let wrote = try { std.sys.write_text(cfg_file, toml_str)?; true } catch { _ => false }
+        assert wrote
+
+        let cfg = load_config_from_dirs("/tmp/t2home", cfg_dir, data_dir)
+
+        // Assert every single top-level key
+        assert cfg.dialect == "uk"
+        assert cfg.timezone == "+09:00"
+        assert cfg.auto_sync
+        assert cfg.update_check
+        assert cfg.update_channel == "nightly"
+        assert cfg.sync_address == "https://sync.example.test"
+        assert cfg.sync_frequency == "5m"
+        assert cfg.search_mode == "fulltext"
+        assert !cfg.bind_ctrl_r
+        assert !cfg.bind_up_arrow
+        assert cfg.search_mode_shell_up_key_binding == .Some(SearchMode.Prefix)
+        assert cfg.filter_mode == "directory"
+        assert cfg.filter_mode_shell_up_key_binding == .Some("session")
+        assert !cfg.workspaces
+        assert cfg.style == "compact"
+        assert cfg.inline_height == 24u64
+        assert cfg.inline_height_shell_up_key_binding == .Some(12u64)
+        assert cfg.invert
+        assert !cfg.show_preview
+        assert cfg.exit_mode == "return-query"
+        assert cfg.word_jump_mode == "subl"
+        assert cfg.word_chars == "abc123_"
+        assert cfg.scroll_context_lines == 3u64
+        assert cfg.ctrl_n_shortcuts
+        assert !cfg.show_numeric_shortcuts
+        assert cfg.history_format == "{time} {command}"
+        assert !cfg.strip_trailing_whitespace
+        assert cfg.history_filter.len() == 2u64 && cfg.history_filter[0] == "^secret"
+        assert cfg.cwd_filter.len() == 1u64 && cfg.cwd_filter[0] == "^/tmp/secret"
+        assert cfg.max_preview_height == 7u64
+        assert !cfg.show_help
+        assert !cfg.show_tabs
+        assert cfg.auto_hide_height == 10u64
+        assert !cfg.secrets_filter
+        assert !cfg.enter_accept
+        assert cfg.command_chaining
+        assert cfg.keymap_mode == "vim-normal"
+        assert cfg.keymap_cursor_emacs == "blink-bar"
+        assert cfg.keymap_cursor_vim_insert == "steady-bar"
+        assert cfg.keymap_cursor_vim_normal == "steady-block"
+        assert cfg.network_connect_timeout == 9u64
+        assert cfg.network_timeout == 30u64
+        assert cfg.extra_headers.len() == 2u64
+        let (h0k, h0v) = cfg.extra_headers[0]
+        assert h0k == "CF-Access-Client-Id" && h0v == "cid-1"
+        assert cfg.local_timeout == 3.5
+        assert cfg.prefers_reduced_motion
+        assert !cfg.store_failed
+
+        // [stats]
+        assert cfg.stats_common_subcommands.len() == 3u64 && cfg.stats_common_subcommands[2] == "kubectl"
+        assert cfg.stats_common_prefix.len() == 2u64 && cfg.stats_common_prefix[1] == "doas"
+        assert cfg.stats_ignored_commands.len() == 2u64 && cfg.stats_ignored_commands[0] == "ls"
+
+        // [keys]
+        assert !cfg.keys_scroll_exits
+        assert !cfg.keys_exit_past_line_start
+        assert !cfg.keys_accept_past_line_end
+        assert cfg.keys_accept_past_line_start
+        assert cfg.keys_accept_with_backspace
+
+        // [preview]
+        assert cfg.preview_strategy == "fixed"
+
+        // [daemon]
+        assert cfg.daemon_enabled
+        assert cfg.daemon_autostart
+        assert cfg.daemon_sync_frequency == 180u64
+        assert cfg.daemon_socket_path == "/tmp/t2home/run/atuin.sock"
+        assert cfg.daemon_pidfile_path == "/tmp/t2home/run/atuin.pid"
+        assert cfg.daemon_systemd_socket
+        assert cfg.daemon_tcp_port == 9991u64
+
+        // [pty_proxy]
+        assert cfg.pty_proxy_enabled
+
+        // [theme]
+        assert cfg.theme_name == "autumn"
+        assert cfg.theme_debug
+
+        // [search]
+        assert cfg.search_filters.len() == 3u64 && cfg.search_filters[0] == "workspace"
+        assert cfg.search_shells.len() == 2u64 && cfg.search_shells[0] == "zsh"
+
+        // [sync]
+        assert !cfg.sync_records
+
+        // [threads] & [threads.resume]
+        assert !cfg.threads_capture
+        assert !cfg.threads_capture_tools
+        assert cfg.threads_filter_mode == .Some("workspace")
+        assert cfg.threads_inline_height == .Some(28u64)
+        assert cfg.threads_resume_chooser == "always"
+        assert cfg.threads_mouse
+        assert cfg.threads_resume_claude == "claude -r {id}"
+        assert cfg.threads_resume_codex == "codex -r {id}"
+        assert cfg.threads_resume_grok == "grok -r {id}"
+        assert cfg.threads_resume_opencode == "opencode -s {id}"
+        assert cfg.threads_resume_pi == "pi -s {id}"
+
+        // [tmux]
+        assert cfg.tmux_enabled
+        assert cfg.tmux_width == "90%"
+        assert cfg.tmux_height == "70%"
+
+        // [ui]
+        assert cfg.ui_columns.len() == 3u64
+        assert cfg.ui_columns[0] == "exit"
+        assert cfg.ui_columns[1] == "directory"
+        assert cfg.ui_columns[2] == "command"
+        assert !cfg.ui_syntax_highlight
+
+        // config_resolved_value & default_config_toml coverage
+        assert config_resolved_value(cfg, "dialect") == .Some("uk")
+        assert config_resolved_value(cfg, "search_mode_shell_up_key_binding") == .Some("prefix")
+        assert config_resolved_value(cfg, "inline_height_shell_up_key_binding") == .Some("12")
+        assert config_resolved_value(cfg, "store_failed") == .Some("false")
+        assert config_resolved_value(cfg, "keys.accept_with_backspace") == .Some("true")
+        assert config_resolved_value(cfg, "preview.strategy") == .Some("fixed")
+        assert config_resolved_value(cfg, "daemon.tcp_port") == .Some("9991")
+        assert config_resolved_value(cfg, "theme.name") == .Some("autumn")
+        assert config_resolved_value(cfg, "threads.resume.pi") == .Some("pi -s {id}")
+        assert config_resolved_value(cfg, "tmux.width") == .Some("90%")
+        assert config_resolved_value(cfg, "ui.syntax_highlight") == .Some("false")
+
+        let dcfg = default_config_toml()
+        assert dcfg.contains("[stats]")
+        assert dcfg.contains("[keys]")
+        assert dcfg.contains("[preview]")
+        assert dcfg.contains("[daemon]")
+        assert dcfg.contains("[theme]")
+        assert dcfg.contains("[search]")
+        assert dcfg.contains("[sync]")
+        assert dcfg.contains("[threads]")
+        assert dcfg.contains("[threads.resume]")
+        assert dcfg.contains("[tmux]")
+        assert dcfg.contains("[ui]")
+        assert dcfg.contains("store_failed")
+    }
+}
+
+test "track2_stats: Unicode ▮ bar, common_subcommands, common_prefix, ignored_commands, and ngram parity" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-t2-stats")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+
+        let cfg = Config.default_with_dirs("${root}/cfg", "${root}/data")
+        cfg.stats_ignored_commands = ["ls"]
+
+        // Unit-test command normalization directly
+        assert stats_command_key(cfg, "git status --short") == .Some("git status")
+        assert stats_command_key(cfg, "sudo cargo test --all") == .Some("cargo test")
+        assert stats_command_key(cfg, "RUST_LOG=debug cargo build") == .Some("cargo build")
+        assert stats_command_key(cfg, "echo hello world") == .Some("echo")
+        assert stats_command_key(cfg, "ls -la").is_none()
+
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, false)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { assert false; return }
+        defer db.close()
+
+        let base_ts: i64 = 1_750_000_000_000_000_000i64
+        let cmds: [str; 5] = [
+            "git status",
+            "git status -s",
+            "sudo cargo test",
+            "echo hello",
+            "ls -la",
+        ]
+        for idx in 0u64..5u64 {
+            let ent = HistoryEntry {
+                id: "t2stats${idx}",
+                timestamp: base_ts + idx.to_i64() * 1_000_000_000i64,
+                duration: 10_000_000i64,
+                exit: 0i64,
+                command: cmds[idx].clone(),
+                cwd: "/tmp",
+                session: "s1",
+                hostname: "h:u",
+                deleted_at: .None,
+                author: .None,
+                intent: .None,
+                shell: .None,
+                author_kind: .None,
+            }
+            let _ = try { history_save(db, ent)? } catch { _ => () }
+        }
+
+        let tbl_opt: Option<HistoryTable> = try {
+            .Some(history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, false, 0u64)?)
+        } catch { _ => .None }
+        let .Some(tbl) = tbl_opt else { assert false; return }
+
+        let out = format_stats_table(cfg, tbl, 10u64, 1u64)
+        // Must use Unicode `▮` (NOT `#`) and single-space formatting (NOT `\t`)
+        assert out.contains("[▮▮▮▮▮▮▮▮▮▮] 2 git status\n")
+        assert out.contains("[▮▮▮▮▮     ] 1 cargo test\n")
+        assert out.contains("[▮▮▮▮▮     ] 1 echo      \n")
+        assert !out.contains("#")
+        assert !out.contains("\t")
+        assert !out.contains("ls")
+        assert out.contains("Total commands:   4\n")
+        assert out.contains("Unique commands:  3\n")
+
+        // Verify ngram_size = 2 works cleanly with normalized keys
+        let out_ng = format_stats_table(cfg, tbl, 10u64, 2u64)
+        assert out_ng.contains("git status -> cargo test")
+        assert out_ng.contains("cargo test -> echo")
+        assert out_ng.contains("Total commands:   4\n")
+    }
+}
+
+test "track2_store_failed: store_failed=false drops non-zero exit commands while keeping exit=0" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative, DaemonNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-t2-sf")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+
+        let cfg = Config.default_with_dirs("${root}/cfg", "${root}/data")
+        cfg.sync_records = false
+        cfg.auto_sync = false
+        cfg.store_failed = false
+
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, false)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { assert false; return }
+        let now_ns = sys_wall_time_ns()
+        let e_fail = HistoryEntry {
+            id: "fail-id-1",
+            timestamp: now_ns,
+            duration: -1i64,
+            exit: -1i64,
+            command: "false_cmd",
+            cwd: "/tmp",
+            session: "sess-sf",
+            hostname: "h:u",
+            deleted_at: .None,
+            author: .None,
+            intent: .None,
+            shell: .None,
+            author_kind: .None,
+        }
+        let e_ok = HistoryEntry {
+            id: "ok-id-2",
+            timestamp: now_ns + 1_000_000i64,
+            duration: -1i64,
+            exit: -1i64,
+            command: "true_cmd",
+            cwd: "/tmp",
+            session: "sess-sf",
+            hostname: "h:u",
+            deleted_at: .None,
+            author: .None,
+            intent: .None,
+            shell: .None,
+            author_kind: .None,
+        }
+        let _ = try { history_save(db, e_fail)? } catch { _ => () }
+        let _ = try { history_save(db, e_ok)? } catch { _ => () }
+        db.close()
+
+        // End failing command with exit=1 -> must be removed when store_failed=false
+        let rc1 = cmd_history_end(cfg, ["batuin", "history", "end", "--exit", "1", "fail-id-1"])
+        assert rc1 == 0u8
+
+        // End succeeding command with exit=0 -> must remain
+        let rc2 = cmd_history_end(cfg, ["batuin", "history", "end", "--exit", "0", "ok-id-2"])
+        assert rc2 == 0u8
+
+        let db2_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, true)?) } catch { _ => .None }
+        let .Some(db2) = db2_opt else { assert false; return }
+        defer db2.close()
+        let cnt = try { history_count(db2)? } catch { _ => -1i64 }
+        assert cnt == 1i64
+        let fail_row = try { history_load_by_id(db2, "fail-id-1")? } catch { _ => .None }
+        assert fail_row.is_none()
+        let ok_row = try { history_load_by_id(db2, "ok-id-2")? } catch { _ => .None }
+        assert ok_row.is_some()
+        if ok_row is .Some(r) {
+            assert r.exit == 0i64
+            assert r.command == "true_cmd"
+        }
+    }
+}
+
+test "track2_doctor_info: Atuin 18.24.5 doctor JSON schema and info output sections" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-t2-doc")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+
+        let cfg = Config.default_with_dirs("${root}/cfg", "${root}/data")
+
+        // 1. Verify `info` output sections & 32-hex host_id
+        let info_txt = format_info_output(cfg)
+        assert info_txt.contains("Config files:\n")
+        assert info_txt.contains("client config: \"${root}/cfg/config.toml\"\n")
+        assert info_txt.contains("server config: \"${root}/cfg/server.toml\"\n")
+        assert info_txt.contains("client db path: ${root}/data/history.db\n")
+        assert info_txt.contains("key path: ${root}/data/key\n")
+        assert info_txt.contains("meta db path: ${root}/data/meta.db\n")
+        assert info_txt.contains("\nEnv Vars:\n")
+        assert info_txt.contains("ATUIN_HOME = ")
+        assert info_txt.contains("ATUIN_CONFIG_DIR = ")
+        assert info_txt.contains("\nVersion info:\n")
+        assert info_txt.contains("version: ${BATUIN_VERSION}\n")
+        assert info_txt.contains("commit:  batuin-cleanroom\n")
+        assert info_txt.contains("\nHost info:\n")
+        assert info_txt.contains("host id: ")
+
+        // 2. Verify `doctor` header + valid JSON with `"atuin"`, `"shell"`, `"system"`
+        let doc_out = format_doctor_output(cfg)
+        assert doc_out.starts_with("Batuin Doctor\nChecking for diagnostics\n\nPlease include the output below with any bug reports or issues\n\n{")
+
+        let json_txt = format_doctor_json(cfg)
+        let parsed_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(json_txt)?) } catch { _ => .None }
+        let .Some(root_v) = parsed_opt else { assert false; return }
+
+        let .Some(atuin_v) = root_v.get_view("atuin") else { assert false; return }
+        let .Some(shell_v) = root_v.get_view("shell") else { assert false; return }
+        let .Some(sys_v) = root_v.get_view("system") else { assert false; return }
+
+        assert atuin_v.get_view("version").is_some()
+        assert atuin_v.get_view("commit").is_some()
+        assert atuin_v.get_view("sync").is_some()
+        assert atuin_v.get_view("sqlite_version").is_some()
+        assert atuin_v.get_view("daemon_enabled").is_some()
+
+        assert shell_v.get_view("name").is_some()
+        assert shell_v.get_view("default").is_some()
+        assert shell_v.get_view("plugins").is_some()
+        assert shell_v.get_view("preexec").is_some()
+
+        assert sys_v.get_view("os").is_some()
+        assert sys_v.get_view("arch").is_some()
+        assert sys_v.get_view("version").is_some()
+        assert sys_v.get_view("disks").is_some()
+    }
+}

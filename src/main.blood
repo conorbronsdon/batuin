@@ -196,7 +196,7 @@ priv fn cmd_history_start(cfg: Config, args: [str]) -> u8 needs { DaemonNative, 
     0u8
 }
 
-priv fn cmd_history_end(cfg: Config, args: [str]) -> u8 needs { DaemonNative, SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+pub fn cmd_history_end(cfg: Config, args: [str]) -> u8 needs { DaemonNative, SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     let exit_code: i64 = 0i64
     let duration_opt: Option<i64> = .None
     let id = ""
@@ -232,6 +232,31 @@ priv fn cmd_history_end(cfg: Config, args: [str]) -> u8 needs { DaemonNative, Sq
         i += 1u64
     }
     if id.len() == 0u64 { return 0u8 }
+
+    // Enforce Atuin `store_failed = false`: remove failed commands from history.db instead of persisting them.
+    if !cfg.store_failed && exit_code != 0i64 {
+        let db = try { open_history_db(cfg.db_path, false)? } catch {
+            SqliteError { message, .. } => {
+                std.sys.Stdio.eprintln("batuin history end: ${message}")
+                return 1u8
+            },
+        }
+        defer db.close()
+        let del_ok = try {
+            let stmt = db.prepare("DELETE FROM history WHERE id = ?1")?
+            defer stmt.finalize()
+            stmt.bind_text(1i32, id)?
+            let _ = stmt.step()?
+            true
+        } catch {
+            SqliteError { .. } => false,
+        }
+        if !del_ok {
+            let now_ns = sys_wall_time_ns()
+            let _ = try { history_soft_delete(db, id, now_ns)? } catch { _ => () }
+        }
+        return 0u8
+    }
 
     let dur_arg = duration_opt ?? -1i64
     if daemon_try_history_end(cfg, id.clone(), exit_code, dur_arg) {
@@ -572,41 +597,8 @@ priv fn cmd_store(cfg: Config, args: [str]) -> u8
     cmd_store_full(cfg, args)
 }
 
-priv fn cmd_doctor(cfg: Config) -> u8 needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs, std.sys.Stdio } {
-    let sq_ver = sqlite_libversion()
-    let sodium_ok = SodiumNative.init() >= 0i32
-    let hcount: i64 = 0i64
-    let hdb_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, true)?) } catch { _ => .None }
-    if hdb_opt is .Some(hdb) {
-        defer hdb.close()
-        hcount = try { history_count(hdb)? } catch { _ => 0i64 }
-    }
-    let logged_in = read_session_token(cfg).is_some()
-
-    let out = std.bytes.Bytes.with_capacity(512u64)
-    out.push_str("{\n")
-    out.push_str("  \"batuin\": {\n")
-    out.push_str("    \"version\": \"${BATUIN_VERSION}\",\n")
-    out.push_str("    \"license\": \"MIT\",\n")
-    out.push_str("    \"sqlite_version\": ")
-    std.json.push_str(mut out, sq_ver)
-    out.push_str(",\n    \"crypto_backend\": \"libsodium (C FFI)\",\n")
-    out.push_str("    \"crypto_ready\": ")
-    out.push_str(if sodium_ok { "true" } else { "false" })
-    out.push_str(",\n    \"tls_backend\": \"OpenSSL 3.x (C FFI)\",\n")
-    out.push_str("    \"db_path\": ")
-    std.json.push_str(mut out, cfg.db_path)
-    out.push_str(",\n    \"record_store_path\": ")
-    std.json.push_str(mut out, cfg.record_store_path)
-    out.push_str(",\n    \"history_count\": ")
-    out.push_i64(hcount)
-    out.push_str(",\n    \"sync_address\": ")
-    std.json.push_str(mut out, cfg.sync_address)
-    out.push_str(",\n    \"logged_in\": ")
-    out.push_str(if logged_in { "true" } else { "false" })
-    out.push_str("\n  }\n}")
-    let s = try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
-    io_println(s)
+priv fn cmd_doctor(cfg: Config) -> u8 needs { SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    io_print(format_doctor_output(cfg))
     0u8
 }
 

@@ -2,6 +2,26 @@
 /// and clean-room default secret detection for shell history filtering.
 namespace batuin
 
+pub fn default_stats_common_subcommands() -> Vec<str> {
+    [
+        "apt", "cargo", "composer", "dnf", "docker", "dotnet", "git", "go",
+        "ip", "jj", "kubectl", "nix", "nmcli", "npm", "pecl", "pnpm",
+        "podman", "port", "spring", "systemctl", "tmux", "yarn",
+    ]
+}
+
+pub fn default_stats_common_prefix() -> Vec<str> {
+    ["sudo"]
+}
+
+pub fn default_search_filters() -> Vec<str> {
+    ["global", "host", "session", "workspace", "directory"]
+}
+
+pub fn default_ui_columns() -> Vec<str> {
+    ["duration", "time", "command"]
+}
+
 pub struct Config {
     pub config_dir: str,
     pub data_dir: str,
@@ -40,6 +60,175 @@ pub struct Config {
     pub show_help: bool = true,
     pub show_tabs: bool = true,
     pub max_preview_height: u64 = 4u64,
+    // Top-level Atuin 18.24.5 parity fields
+    pub dialect: str = "us",
+    pub update_channel: str = "stable",
+    pub search_mode_shell_up_key_binding: Option<SearchMode> = .None,
+    pub inline_height_shell_up_key_binding: Option<u64> = .None,
+    pub word_jump_mode: str = "emacs",
+    pub word_chars: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+    pub scroll_context_lines: u64 = 1u64,
+    pub ctrl_n_shortcuts: bool = false,
+    pub show_numeric_shortcuts: bool = true,
+    pub auto_hide_height: u64 = 8u64,
+    pub command_chaining: bool = false,
+    pub keymap_cursor_emacs: str = "default",
+    pub keymap_cursor_vim_insert: str = "default",
+    pub keymap_cursor_vim_normal: str = "default",
+    pub network_connect_timeout: u64 = 5u64,
+    pub network_timeout: u64 = 5u64,
+    pub extra_headers: Vec<(str, str)> = [],
+    pub local_timeout: f64 = 2.0,
+    pub prefers_reduced_motion: bool = false,
+    pub store_failed: bool = true,
+    // [stats]
+    pub stats_common_subcommands: Vec<str> = [
+        "apt", "cargo", "composer", "dnf", "docker", "dotnet", "git", "go",
+        "ip", "jj", "kubectl", "nix", "nmcli", "npm", "pecl", "pnpm",
+        "podman", "port", "spring", "systemctl", "tmux", "yarn",
+    ],
+    pub stats_common_prefix: Vec<str> = ["sudo"],
+    pub stats_ignored_commands: Vec<str> = [],
+    // [keys]
+    pub keys_scroll_exits: bool = true,
+    pub keys_exit_past_line_start: bool = true,
+    pub keys_accept_past_line_end: bool = true,
+    pub keys_accept_past_line_start: bool = false,
+    pub keys_accept_with_backspace: bool = false,
+    // [preview]
+    pub preview_strategy: str = "auto",
+    // [daemon]
+    pub daemon_autostart: bool = false,
+    pub daemon_pidfile_path: str = "",
+    pub daemon_systemd_socket: bool = false,
+    pub daemon_tcp_port: u64 = 8889u64,
+    // [pty_proxy]
+    pub pty_proxy_enabled: bool = false,
+    // [theme]
+    pub theme_name: str = "",
+    pub theme_debug: bool = false,
+    // [search]
+    pub search_filters: Vec<str> = ["global", "host", "session", "workspace", "directory"],
+    pub search_shells: Vec<str> = [],
+    // [threads] & [threads.resume]
+    pub threads_capture: bool = true,
+    pub threads_capture_tools: bool = true,
+    pub threads_filter_mode: Option<str> = .None,
+    pub threads_inline_height: Option<u64> = .None,
+    pub threads_resume_chooser: str = "",
+    pub threads_mouse: bool = false,
+    pub threads_resume_claude: str = "claude --resume {id}",
+    pub threads_resume_codex: str = "codex resume {id}",
+    pub threads_resume_grok: str = "grok --resume {id}",
+    pub threads_resume_opencode: str = "opencode --session {id}",
+    pub threads_resume_pi: str = "pi --session {id}",
+    // [tmux]
+    pub tmux_enabled: bool = false,
+    pub tmux_width: str = "80%",
+    pub tmux_height: str = "60%",
+    // [ui]
+    pub ui_columns: Vec<str> = ["duration", "time", "command"],
+    pub ui_syntax_highlight: bool = true,
+}
+
+pub fn Config.default_with_dirs(config_dir: str, data_dir: str) -> Config {
+    Config {
+        config_dir: config_dir.clone(),
+        data_dir: data_dir.clone(),
+        db_path: "${data_dir}/history.db",
+        record_store_path: "${data_dir}/records.db",
+        meta_store_path: "${data_dir}/meta.db",
+        key_path: "${data_dir}/key",
+        session_path: "${data_dir}/session",
+        sync_address: "https://api.atuin.sh",
+        search_mode: "fuzzy",
+        filter_mode: "global",
+        inline_height: 40u64,
+        style: "auto",
+        invert: false,
+        show_preview: true,
+        history_format: "{time}\t{command}\t{duration}",
+        strip_trailing_whitespace: true,
+        workspaces: true,
+        sync_records: true,
+        auto_sync: false,
+        exit_mode: "return-original",
+        timezone: "local",
+        history_filter: [],
+        cwd_filter: [],
+        bind_ctrl_r: true,
+        bind_up_arrow: true,
+        enter_accept: true,
+        secrets_filter: true,
+        filter_mode_shell_up_key_binding: .None,
+        keymap_mode: "emacs",
+        update_check: false,
+        sync_frequency: "10m",
+        daemon_enabled: false,
+        daemon_socket_path: if data_dir.len() > 0u64 { "${data_dir}/atuin.sock" } else { "" },
+        daemon_sync_frequency: 300u64,
+        show_help: true,
+        show_tabs: true,
+        max_preview_height: 4u64,
+        dialect: "us",
+        update_channel: "stable",
+        search_mode_shell_up_key_binding: .None,
+        inline_height_shell_up_key_binding: .None,
+        word_jump_mode: "emacs",
+        word_chars: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+        scroll_context_lines: 1u64,
+        ctrl_n_shortcuts: false,
+        show_numeric_shortcuts: true,
+        auto_hide_height: 8u64,
+        command_chaining: false,
+        keymap_cursor_emacs: "default",
+        keymap_cursor_vim_insert: "default",
+        keymap_cursor_vim_normal: "default",
+        network_connect_timeout: 5u64,
+        network_timeout: 5u64,
+        extra_headers: [],
+        local_timeout: 2.0,
+        prefers_reduced_motion: false,
+        store_failed: true,
+        stats_common_subcommands: default_stats_common_subcommands(),
+        stats_common_prefix: default_stats_common_prefix(),
+        stats_ignored_commands: [],
+        keys_scroll_exits: true,
+        keys_exit_past_line_start: true,
+        keys_accept_past_line_end: true,
+        keys_accept_past_line_start: false,
+        keys_accept_with_backspace: false,
+        preview_strategy: "auto",
+        daemon_autostart: false,
+        daemon_pidfile_path: "",
+        daemon_systemd_socket: false,
+        daemon_tcp_port: 8889u64,
+        pty_proxy_enabled: false,
+        theme_name: "",
+        theme_debug: false,
+        search_filters: default_search_filters(),
+        search_shells: [],
+        threads_capture: true,
+        threads_capture_tools: true,
+        threads_filter_mode: .None,
+        threads_inline_height: .None,
+        threads_resume_chooser: "",
+        threads_mouse: false,
+        threads_resume_claude: "claude --resume {id}",
+        threads_resume_codex: "codex resume {id}",
+        threads_resume_grok: "grok --resume {id}",
+        threads_resume_opencode: "opencode --session {id}",
+        threads_resume_pi: "pi --session {id}",
+        tmux_enabled: false,
+        tmux_width: "80%",
+        tmux_height: "60%",
+        ui_columns: default_ui_columns(),
+        ui_syntax_highlight: true,
+    }
+}
+
+pub fn Config.default() -> Config {
+    Config.default_with_dirs("", "")
 }
 
 priv fn expand_tilde(path: str, home: str) -> str {
@@ -84,7 +273,37 @@ priv fn extract_str_array(doc: toml.Value, key: str) -> Vec<str> {
     out
 }
 
+priv fn extract_ui_columns(doc: toml.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if doc.get_array(key) is .Some(items) {
+        for item in items {
+            if item is toml.Value.Str(s) {
+                out.push(s.clone())
+            } else if item is toml.Value.Table { .. } {
+                if item.get_str("type") is .Some(t) {
+                    if t.len() > 0u64 { out.push(t.clone()) }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn extract_str_pairs_table(tbl: toml.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if tbl is toml.Value.Table { entries } {
+        for i in 0u64..entries.len() {
+            let ent = entries[i]
+            if ent.value is toml.Value.Str(v) {
+                out.push((ent.key.clone(), v.clone()))
+            }
+        }
+    }
+    out
+}
+
 /// Applies parsed `config.toml` text onto `cfg` (with `~` expanded using `home`).
+/// Parses all 81/81 Atuin 18.24.5 configuration keys plus local path overrides and `[sync]`.
 pub fn parse_config_toml_into(mut cfg: Config, text: str, home: str) {
     let parsed: Option<toml.Value> = try {
         .Some(toml.parse(text)?)
@@ -92,95 +311,206 @@ pub fn parse_config_toml_into(mut cfg: Config, text: str, home: str) {
         toml.Error { .. } => .None,
     }
     if parsed is .Some(doc) {
+        // Local storage paths
         if doc.get_str("db_path") is .Some(v) { cfg.db_path = expand_tilde(v, home) }
         if doc.get_str("record_store_path") is .Some(v) { cfg.record_store_path = expand_tilde(v, home) }
         if doc.get_str("meta_store_path") is .Some(v) { cfg.meta_store_path = expand_tilde(v, home) }
         if doc.get_str("key_path") is .Some(v) { cfg.key_path = expand_tilde(v, home) }
         if doc.get_str("session_path") is .Some(v) { cfg.session_path = expand_tilde(v, home) }
-        if doc.get_str("sync_address") is .Some(v) { cfg.sync_address = v }
-        if doc.get_str("search_mode") is .Some(v) { cfg.search_mode = v }
-        if doc.get_str("filter_mode") is .Some(v) { cfg.filter_mode = v }
-        if doc.get_int("inline_height") is .Some(v) { if v >= 0i64 { cfg.inline_height = v.to_u64() } }
-        if doc.get_str("style") is .Some(v) { cfg.style = v }
-        if doc.get_bool("invert") is .Some(v) { cfg.invert = v }
-        if doc.get_bool("show_preview") is .Some(v) { cfg.show_preview = v }
-        if doc.get_str("history_format") is .Some(v) { cfg.history_format = v }
-        if doc.get_bool("strip_trailing_whitespace") is .Some(v) { cfg.strip_trailing_whitespace = v }
-        if doc.get_bool("workspaces") is .Some(v) { cfg.workspaces = v }
-        if doc.get_bool("auto_sync") is .Some(v) { cfg.auto_sync = v }
-        if doc.get_str("exit_mode") is .Some(v) { cfg.exit_mode = v }
+
+        // Top-level Atuin 18.24.5 keys
+        if doc.get_str("dialect") is .Some(v) { cfg.dialect = v }
         if doc.get_str("timezone") is .Some(v) { cfg.timezone = v }
+        if doc.get_bool("auto_sync") is .Some(v) { cfg.auto_sync = v }
+        if doc.get_bool("update_check") is .Some(v) { cfg.update_check = v }
+        if doc.get_str("update_channel") is .Some(v) { cfg.update_channel = v }
+        if doc.get_str("sync_address") is .Some(v) { cfg.sync_address = v }
+        if doc.get_str("sync_frequency") is .Some(v) { cfg.sync_frequency = v }
+        if doc.get_str("search_mode") is .Some(v) { cfg.search_mode = v }
         if doc.get_bool("bind_ctrl_r") is .Some(v) { cfg.bind_ctrl_r = v }
         if doc.get_bool("bind_up_arrow") is .Some(v) { cfg.bind_up_arrow = v }
-        if doc.get_bool("enter_accept") is .Some(v) { cfg.enter_accept = v }
-        if doc.get_bool("secrets_filter") is .Some(v) { cfg.secrets_filter = v }
+        if doc.get_str("search_mode_shell_up_key_binding") is .Some(v) {
+            if v.len() > 0u64 { cfg.search_mode_shell_up_key_binding = .Some(parse_search_mode(v)) }
+        }
+        if doc.get_str("filter_mode") is .Some(v) { cfg.filter_mode = v }
         if doc.get_str("filter_mode_shell_up_key_binding") is .Some(v) {
             if v.len() > 0u64 { cfg.filter_mode_shell_up_key_binding = .Some(v) }
         }
-        if doc.get_str("keymap_mode") is .Some(v) { cfg.keymap_mode = v }
-        if doc.get_bool("update_check") is .Some(v) { cfg.update_check = v }
-        if doc.get_str("sync_frequency") is .Some(v) { cfg.sync_frequency = v }
+        if doc.get_bool("workspaces") is .Some(v) { cfg.workspaces = v }
+        if doc.get_str("style") is .Some(v) { cfg.style = v }
+        if doc.get_int("inline_height") is .Some(v) { if v >= 0i64 { cfg.inline_height = v.to_u64() } }
+        if doc.get_int("inline_height_shell_up_key_binding") is .Some(v) {
+            if v >= 0i64 { cfg.inline_height_shell_up_key_binding = .Some(v.to_u64()) }
+        }
+        if doc.get_bool("invert") is .Some(v) { cfg.invert = v }
+        if doc.get_bool("show_preview") is .Some(v) { cfg.show_preview = v }
+        if doc.get_str("exit_mode") is .Some(v) { cfg.exit_mode = v }
+        if doc.get_str("word_jump_mode") is .Some(v) { cfg.word_jump_mode = v }
+        if doc.get_str("word_chars") is .Some(v) { cfg.word_chars = v }
+        if doc.get_int("scroll_context_lines") is .Some(v) { if v >= 0i64 { cfg.scroll_context_lines = v.to_u64() } }
+        if doc.get_bool("ctrl_n_shortcuts") is .Some(v) { cfg.ctrl_n_shortcuts = v }
+        if doc.get_bool("show_numeric_shortcuts") is .Some(v) { cfg.show_numeric_shortcuts = v }
+        if doc.get_str("history_format") is .Some(v) { cfg.history_format = v }
+        if doc.get_bool("strip_trailing_whitespace") is .Some(v) { cfg.strip_trailing_whitespace = v }
+        if doc.get_array("history_filter") is .Some(_) { cfg.history_filter = extract_str_array(doc, "history_filter") }
+        if doc.get_array("cwd_filter") is .Some(_) { cfg.cwd_filter = extract_str_array(doc, "cwd_filter") }
+        if doc.get_int("max_preview_height") is .Some(v) { if v >= 0i64 { cfg.max_preview_height = v.to_u64() } }
         if doc.get_bool("show_help") is .Some(v) { cfg.show_help = v }
         if doc.get_bool("show_tabs") is .Some(v) { cfg.show_tabs = v }
-        if doc.get_int("max_preview_height") is .Some(v) { if v >= 0i64 { cfg.max_preview_height = v.to_u64() } }
-        cfg.history_filter = extract_str_array(doc, "history_filter")
-        cfg.cwd_filter = extract_str_array(doc, "cwd_filter")
-        if doc.get_table("sync") is .Some(st) {
-            if st.get_bool("records") is .Some(b) { cfg.sync_records = b }
+        if doc.get_int("auto_hide_height") is .Some(v) { if v >= 0i64 { cfg.auto_hide_height = v.to_u64() } }
+        if doc.get_bool("secrets_filter") is .Some(v) { cfg.secrets_filter = v }
+        if doc.get_bool("enter_accept") is .Some(v) { cfg.enter_accept = v }
+        if doc.get_bool("command_chaining") is .Some(v) { cfg.command_chaining = v }
+        if doc.get_str("keymap_mode") is .Some(v) { cfg.keymap_mode = v }
+        if doc.get_table("keymap_cursor") is .Some(kct) {
+            if kct.get_str("emacs") is .Some(v) { cfg.keymap_cursor_emacs = v }
+            if kct.get_str("vim_insert") is .Some(v) { cfg.keymap_cursor_vim_insert = v }
+            if kct.get_str("vim_normal") is .Some(v) { cfg.keymap_cursor_vim_normal = v }
         }
+        if doc.get_int("network_connect_timeout") is .Some(v) { if v >= 0i64 { cfg.network_connect_timeout = v.to_u64() } }
+        if doc.get_int("network_timeout") is .Some(v) { if v >= 0i64 { cfg.network_timeout = v.to_u64() } }
+        if doc.get_table("extra_headers") is .Some(eht) {
+            cfg.extra_headers = extract_str_pairs_table(eht)
+        }
+        if doc.get_float("local_timeout") is .Some(fv) {
+            cfg.local_timeout = fv
+        } else if doc.get_int("local_timeout") is .Some(iv) {
+            cfg.local_timeout = iv.to_f64()
+        }
+        if doc.get_bool("prefers_reduced_motion") is .Some(v) { cfg.prefers_reduced_motion = v }
+        if doc.get_bool("store_failed") is .Some(v) { cfg.store_failed = v }
+
+        // [stats]
+        if doc.get_table("stats") is .Some(stt) {
+            if stt.get_array("common_subcommands") is .Some(_) {
+                cfg.stats_common_subcommands = extract_str_array(stt, "common_subcommands")
+            }
+            if stt.get_array("common_prefix") is .Some(_) {
+                cfg.stats_common_prefix = extract_str_array(stt, "common_prefix")
+            }
+            if stt.get_array("ignored_commands") is .Some(_) {
+                cfg.stats_ignored_commands = extract_str_array(stt, "ignored_commands")
+            }
+        }
+
+        // [keys]
+        if doc.get_table("keys") is .Some(kt) {
+            if kt.get_bool("scroll_exits") is .Some(b) { cfg.keys_scroll_exits = b }
+            if kt.get_bool("exit_past_line_start") is .Some(b) { cfg.keys_exit_past_line_start = b }
+            if kt.get_bool("accept_past_line_end") is .Some(b) { cfg.keys_accept_past_line_end = b }
+            if kt.get_bool("accept_past_line_start") is .Some(b) { cfg.keys_accept_past_line_start = b }
+            if kt.get_bool("accept_with_backspace") is .Some(b) { cfg.keys_accept_with_backspace = b }
+        }
+
+        // [preview]
+        if doc.get_table("preview") is .Some(pt) {
+            if pt.get_str("strategy") is .Some(s) { cfg.preview_strategy = s }
+        }
+
+        // [daemon]
         if doc.get_table("daemon") is .Some(dt) {
             if dt.get_bool("enabled") is .Some(b) { cfg.daemon_enabled = b }
+            if dt.get_bool("autostart") is .Some(b) { cfg.daemon_autostart = b }
             if dt.get_str("socket_path") is .Some(sp) {
                 if sp.len() > 0u64 { cfg.daemon_socket_path = expand_tilde(sp, home) }
+            }
+            if dt.get_str("pidfile_path") is .Some(pp) {
+                if pp.len() > 0u64 { cfg.daemon_pidfile_path = expand_tilde(pp, home) }
             }
             if dt.get_int("sync_frequency") is .Some(sf) {
                 if sf >= 0i64 { cfg.daemon_sync_frequency = sf.to_u64() }
             }
+            if dt.get_bool("systemd_socket") is .Some(b) { cfg.daemon_systemd_socket = b }
+            if dt.get_int("tcp_port") is .Some(tp) {
+                if tp >= 0i64 { cfg.daemon_tcp_port = tp.to_u64() }
+            }
+        }
+
+        // [pty_proxy]
+        if doc.get_table("pty_proxy") is .Some(ppt) {
+            if ppt.get_bool("enabled") is .Some(b) { cfg.pty_proxy_enabled = b }
+        }
+
+        // [theme]
+        if doc.get_table("theme") is .Some(tt) {
+            if tt.get_str("name") is .Some(s) { cfg.theme_name = s }
+            if tt.get_bool("debug") is .Some(b) { cfg.theme_debug = b }
+        }
+
+        // [search]
+        if doc.get_table("search") is .Some(srt) {
+            if srt.get_array("filters") is .Some(_) {
+                cfg.search_filters = extract_str_array(srt, "filters")
+            }
+            if srt.get_array("shells") is .Some(_) {
+                cfg.search_shells = extract_str_array(srt, "shells")
+            } else if srt.get_str("shells") is .Some(s) {
+                if s.len() > 0u64 { cfg.search_shells = [s] }
+            }
+        }
+
+        // [sync]
+        if doc.get_table("sync") is .Some(st) {
+            if st.get_bool("records") is .Some(b) { cfg.sync_records = b }
+        }
+
+        // [threads] & [threads.resume]
+        if doc.get_table("threads") is .Some(tht) {
+            if tht.get_bool("capture") is .Some(b) {
+                cfg.threads_capture = b
+            } else if tht.get_bool("enabled") is .Some(b) {
+                cfg.threads_capture = b
+            }
+            if tht.get_bool("capture_tools") is .Some(b) { cfg.threads_capture_tools = b }
+            if tht.get_str("filter_mode") is .Some(v) {
+                if v.len() > 0u64 { cfg.threads_filter_mode = .Some(v) }
+            }
+            if tht.get_int("inline_height") is .Some(v) {
+                if v >= 0i64 { cfg.threads_inline_height = .Some(v.to_u64()) }
+            }
+            if tht.get_str("resume_chooser") is .Some(v) {
+                cfg.threads_resume_chooser = v
+            } else if tht.get_bool("resume_chooser") is .Some(b) {
+                cfg.threads_resume_chooser = if b { "true" } else { "false" }
+            }
+            if tht.get_bool("mouse") is .Some(b) { cfg.threads_mouse = b }
+            if tht.get_table("resume") is .Some(rt) {
+                if rt.get_str("claude") is .Some(s) { cfg.threads_resume_claude = s }
+                if rt.get_str("codex") is .Some(s) { cfg.threads_resume_codex = s }
+                if rt.get_str("grok") is .Some(s) { cfg.threads_resume_grok = s }
+                if rt.get_str("opencode") is .Some(s) { cfg.threads_resume_opencode = s }
+                if rt.get_str("pi") is .Some(s) { cfg.threads_resume_pi = s }
+            }
+        }
+
+        // [tmux]
+        if doc.get_table("tmux") is .Some(tmt) {
+            if tmt.get_bool("enabled") is .Some(b) { cfg.tmux_enabled = b }
+            if tmt.get_str("width") is .Some(s) {
+                cfg.tmux_width = s
+            } else if tmt.get_int("width") is .Some(n) {
+                cfg.tmux_width = "${n}"
+            }
+            if tmt.get_str("height") is .Some(s) {
+                cfg.tmux_height = s
+            } else if tmt.get_int("height") is .Some(n) {
+                cfg.tmux_height = "${n}"
+            }
+        }
+
+        // [ui]
+        if doc.get_table("ui") is .Some(uit) {
+            if uit.get_array("columns") is .Some(_) {
+                cfg.ui_columns = extract_ui_columns(uit, "columns")
+            }
+            if uit.get_bool("syntax_highlight") is .Some(b) { cfg.ui_syntax_highlight = b }
         }
     }
 }
 
 /// Loads `Config` from explicit `(home, config_dir, data_dir)` paths (without reading process env overrides).
 pub fn load_config_from_dirs(home: str, config_dir: str, data_dir: str) -> Config needs { std.sys.Fs } {
-    let cfg = Config {
-        config_dir: config_dir.clone(),
-        data_dir: data_dir.clone(),
-        db_path: "${data_dir}/history.db",
-        record_store_path: "${data_dir}/records.db",
-        meta_store_path: "${data_dir}/meta.db",
-        key_path: "${data_dir}/key",
-        session_path: "${data_dir}/session",
-        sync_address: "https://api.atuin.sh",
-        search_mode: "fuzzy",
-        filter_mode: "global",
-        inline_height: 40u64,
-        style: "auto",
-        invert: false,
-        show_preview: true,
-        history_format: "{time}\t{command}\t{duration}",
-        strip_trailing_whitespace: true,
-        workspaces: true,
-        sync_records: true,
-        auto_sync: false,
-        exit_mode: "return-original",
-        timezone: "local",
-        history_filter: [],
-        cwd_filter: [],
-        bind_ctrl_r: true,
-        bind_up_arrow: true,
-        enter_accept: true,
-        secrets_filter: true,
-        filter_mode_shell_up_key_binding: .None,
-        keymap_mode: "emacs",
-        update_check: false,
-        sync_frequency: "10m",
-        daemon_enabled: false,
-        daemon_socket_path: "${data_dir}/atuin.sock",
-        daemon_sync_frequency: 300u64,
-        show_help: true,
-        show_tabs: true,
-        max_preview_height: 4u64,
-    }
+    let cfg = Config.default_with_dirs(config_dir, data_dir)
 
     let config_file = "${config_dir}/config.toml"
     let raw_opt: Option<str> = try {
@@ -220,6 +550,9 @@ pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
     }
     if std.sys.Env.var("ATUIN_SYNC_ADDRESS") is .Some(v) {
         if v.len() > 0u64 { cfg.sync_address = v }
+    }
+    if std.sys.Env.var("NO_MOTION") is .Some(v) {
+        if v == "true" || v == "1" { cfg.prefers_reduced_motion = true }
     }
 
     cfg

@@ -130,46 +130,167 @@ pub fn encode_toml_typed_literal(val: str, ty: str) -> str {
     escape_toml_string(val)
 }
 
-/// Looks up a resolved configuration value from `Config` for well-known keys.
+priv fn format_str_vec_toml(items: [str]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_byte('[')
+    for i in 0u64..items.len() {
+        if i > 0u64 { out.push_str(", ") }
+        out.push_str(escape_toml_string(items[i]))
+    }
+    out.push_byte(']')
+    try { out.to_str()? } catch { std.Malformed { .. } => "[]" }
+}
+
+priv fn format_pairs_toml(pairs: [(str, str)]) -> str {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    out.push_str("{ ")
+    for i in 0u64..pairs.len() {
+        if i > 0u64 { out.push_str(", ") }
+        let (k, v) = pairs[i]
+        out.push_str(escape_toml_string(k))
+        out.push_str(" = ")
+        out.push_str(escape_toml_string(v))
+    }
+    out.push_str(" }")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn bool_str(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+/// Looks up a resolved configuration value from `Config` for all 81/81 Atuin 18.24.5 keys + path overrides.
 pub fn config_resolved_value(cfg: Config, key: str) -> Option<str> {
+    // Local paths
     if key == "db_path" { return .Some(cfg.db_path.clone()) }
     if key == "record_store_path" { return .Some(cfg.record_store_path.clone()) }
     if key == "meta_store_path" { return .Some(cfg.meta_store_path.clone()) }
     if key == "key_path" { return .Some(cfg.key_path.clone()) }
     if key == "session_path" { return .Some(cfg.session_path.clone()) }
-    if key == "sync_address" { return .Some(cfg.sync_address.clone()) }
-    if key == "search_mode" { return .Some(cfg.search_mode.clone()) }
-    if key == "filter_mode" { return .Some(cfg.filter_mode.clone()) }
-    if key == "inline_height" { return .Some("${cfg.inline_height}") }
-    if key == "style" { return .Some(cfg.style.clone()) }
-    if key == "invert" { return .Some(if cfg.invert { "true" } else { "false" }) }
-    if key == "show_preview" { return .Some(if cfg.show_preview { "true" } else { "false" }) }
-    if key == "history_format" { return .Some(cfg.history_format.clone()) }
-    if key == "strip_trailing_whitespace" { return .Some(if cfg.strip_trailing_whitespace { "true" } else { "false" }) }
-    if key == "workspaces" { return .Some(if cfg.workspaces { "true" } else { "false" }) }
-    if key == "sync.records" { return .Some(if cfg.sync_records { "true" } else { "false" }) }
-    if key == "auto_sync" { return .Some(if cfg.auto_sync { "true" } else { "false" }) }
-    if key == "exit_mode" { return .Some(cfg.exit_mode.clone()) }
+    // Top-level keys
+    if key == "dialect" { return .Some(cfg.dialect.clone()) }
     if key == "timezone" { return .Some(cfg.timezone.clone()) }
-    if key == "bind_ctrl_r" { return .Some(if cfg.bind_ctrl_r { "true" } else { "false" }) }
-    if key == "bind_up_arrow" { return .Some(if cfg.bind_up_arrow { "true" } else { "false" }) }
-    if key == "enter_accept" { return .Some(if cfg.enter_accept { "true" } else { "false" }) }
-    if key == "secrets_filter" { return .Some(if cfg.secrets_filter { "true" } else { "false" }) }
+    if key == "auto_sync" { return .Some(bool_str(cfg.auto_sync)) }
+    if key == "update_check" { return .Some(bool_str(cfg.update_check)) }
+    if key == "update_channel" { return .Some(cfg.update_channel.clone()) }
+    if key == "sync_address" { return .Some(cfg.sync_address.clone()) }
+    if key == "sync_frequency" { return .Some(cfg.sync_frequency.clone()) }
+    if key == "search_mode" { return .Some(cfg.search_mode.clone()) }
+    if key == "bind_ctrl_r" { return .Some(bool_str(cfg.bind_ctrl_r)) }
+    if key == "bind_up_arrow" { return .Some(bool_str(cfg.bind_up_arrow)) }
+    if key == "search_mode_shell_up_key_binding" {
+        return match cfg.search_mode_shell_up_key_binding {
+            .Some(m) => .Some(search_mode_name(m)),
+            .None => .None,
+        }
+    }
+    if key == "filter_mode" { return .Some(cfg.filter_mode.clone()) }
     if key == "filter_mode_shell_up_key_binding" {
         return match cfg.filter_mode_shell_up_key_binding {
             .Some(v) => .Some(v.clone()),
             .None => .None,
         }
     }
-    if key == "keymap_mode" { return .Some(cfg.keymap_mode.clone()) }
-    if key == "update_check" { return .Some(if cfg.update_check { "true" } else { "false" }) }
-    if key == "sync_frequency" { return .Some(cfg.sync_frequency.clone()) }
-    if key == "daemon.enabled" { return .Some(if cfg.daemon_enabled { "true" } else { "false" }) }
-    if key == "daemon.socket_path" { return .Some(cfg.daemon_socket_path.clone()) }
-    if key == "daemon.sync_frequency" { return .Some("${cfg.daemon_sync_frequency}") }
-    if key == "show_help" { return .Some(if cfg.show_help { "true" } else { "false" }) }
-    if key == "show_tabs" { return .Some(if cfg.show_tabs { "true" } else { "false" }) }
+    if key == "workspaces" { return .Some(bool_str(cfg.workspaces)) }
+    if key == "style" { return .Some(cfg.style.clone()) }
+    if key == "inline_height" { return .Some("${cfg.inline_height}") }
+    if key == "inline_height_shell_up_key_binding" {
+        return match cfg.inline_height_shell_up_key_binding {
+            .Some(h) => .Some("${h}"),
+            .None => .None,
+        }
+    }
+    if key == "invert" { return .Some(bool_str(cfg.invert)) }
+    if key == "show_preview" { return .Some(bool_str(cfg.show_preview)) }
+    if key == "exit_mode" { return .Some(cfg.exit_mode.clone()) }
+    if key == "word_jump_mode" { return .Some(cfg.word_jump_mode.clone()) }
+    if key == "word_chars" { return .Some(cfg.word_chars.clone()) }
+    if key == "scroll_context_lines" { return .Some("${cfg.scroll_context_lines}") }
+    if key == "ctrl_n_shortcuts" { return .Some(bool_str(cfg.ctrl_n_shortcuts)) }
+    if key == "show_numeric_shortcuts" { return .Some(bool_str(cfg.show_numeric_shortcuts)) }
+    if key == "history_format" { return .Some(cfg.history_format.clone()) }
+    if key == "strip_trailing_whitespace" { return .Some(bool_str(cfg.strip_trailing_whitespace)) }
+    if key == "history_filter" { return .Some(format_str_vec_toml(cfg.history_filter.view_of())) }
+    if key == "cwd_filter" { return .Some(format_str_vec_toml(cfg.cwd_filter.view_of())) }
     if key == "max_preview_height" { return .Some("${cfg.max_preview_height}") }
+    if key == "show_help" { return .Some(bool_str(cfg.show_help)) }
+    if key == "show_tabs" { return .Some(bool_str(cfg.show_tabs)) }
+    if key == "auto_hide_height" { return .Some("${cfg.auto_hide_height}") }
+    if key == "secrets_filter" { return .Some(bool_str(cfg.secrets_filter)) }
+    if key == "enter_accept" { return .Some(bool_str(cfg.enter_accept)) }
+    if key == "command_chaining" { return .Some(bool_str(cfg.command_chaining)) }
+    if key == "keymap_mode" { return .Some(cfg.keymap_mode.clone()) }
+    if key == "keymap_cursor" {
+        return .Some("{ emacs = ${escape_toml_string(cfg.keymap_cursor_emacs)}, vim_insert = ${escape_toml_string(cfg.keymap_cursor_vim_insert)}, vim_normal = ${escape_toml_string(cfg.keymap_cursor_vim_normal)} }")
+    }
+    if key == "keymap_cursor.emacs" { return .Some(cfg.keymap_cursor_emacs.clone()) }
+    if key == "keymap_cursor.vim_insert" { return .Some(cfg.keymap_cursor_vim_insert.clone()) }
+    if key == "keymap_cursor.vim_normal" { return .Some(cfg.keymap_cursor_vim_normal.clone()) }
+    if key == "network_connect_timeout" { return .Some("${cfg.network_connect_timeout}") }
+    if key == "network_timeout" { return .Some("${cfg.network_timeout}") }
+    if key == "extra_headers" { return .Some(format_pairs_toml(cfg.extra_headers.view_of())) }
+    if key == "local_timeout" { return .Some("${cfg.local_timeout}") }
+    if key == "prefers_reduced_motion" { return .Some(bool_str(cfg.prefers_reduced_motion)) }
+    if key == "store_failed" { return .Some(bool_str(cfg.store_failed)) }
+    // [stats]
+    if key == "stats.common_subcommands" { return .Some(format_str_vec_toml(cfg.stats_common_subcommands.view_of())) }
+    if key == "stats.common_prefix" { return .Some(format_str_vec_toml(cfg.stats_common_prefix.view_of())) }
+    if key == "stats.ignored_commands" { return .Some(format_str_vec_toml(cfg.stats_ignored_commands.view_of())) }
+    // [keys]
+    if key == "keys.scroll_exits" { return .Some(bool_str(cfg.keys_scroll_exits)) }
+    if key == "keys.exit_past_line_start" { return .Some(bool_str(cfg.keys_exit_past_line_start)) }
+    if key == "keys.accept_past_line_end" { return .Some(bool_str(cfg.keys_accept_past_line_end)) }
+    if key == "keys.accept_past_line_start" { return .Some(bool_str(cfg.keys_accept_past_line_start)) }
+    if key == "keys.accept_with_backspace" { return .Some(bool_str(cfg.keys_accept_with_backspace)) }
+    // [preview]
+    if key == "preview.strategy" { return .Some(cfg.preview_strategy.clone()) }
+    // [daemon]
+    if key == "daemon.enabled" { return .Some(bool_str(cfg.daemon_enabled)) }
+    if key == "daemon.autostart" { return .Some(bool_str(cfg.daemon_autostart)) }
+    if key == "daemon.sync_frequency" { return .Some("${cfg.daemon_sync_frequency}") }
+    if key == "daemon.socket_path" { return .Some(cfg.daemon_socket_path.clone()) }
+    if key == "daemon.pidfile_path" { return .Some(cfg.daemon_pidfile_path.clone()) }
+    if key == "daemon.systemd_socket" { return .Some(bool_str(cfg.daemon_systemd_socket)) }
+    if key == "daemon.tcp_port" { return .Some("${cfg.daemon_tcp_port}") }
+    // [pty_proxy]
+    if key == "pty_proxy.enabled" { return .Some(bool_str(cfg.pty_proxy_enabled)) }
+    // [theme]
+    if key == "theme.name" { return .Some(cfg.theme_name.clone()) }
+    if key == "theme.debug" { return .Some(bool_str(cfg.theme_debug)) }
+    // [search]
+    if key == "search.filters" { return .Some(format_str_vec_toml(cfg.search_filters.view_of())) }
+    if key == "search.shells" { return .Some(format_str_vec_toml(cfg.search_shells.view_of())) }
+    // [sync]
+    if key == "sync.records" { return .Some(bool_str(cfg.sync_records)) }
+    // [threads] & [threads.resume]
+    if key == "threads.capture" || key == "threads.enabled" { return .Some(bool_str(cfg.threads_capture)) }
+    if key == "threads.capture_tools" { return .Some(bool_str(cfg.threads_capture_tools)) }
+    if key == "threads.filter_mode" {
+        return match cfg.threads_filter_mode {
+            .Some(v) => .Some(v.clone()),
+            .None => .None,
+        }
+    }
+    if key == "threads.inline_height" {
+        return match cfg.threads_inline_height {
+            .Some(h) => .Some("${h}"),
+            .None => .None,
+        }
+    }
+    if key == "threads.resume_chooser" { return .Some(cfg.threads_resume_chooser.clone()) }
+    if key == "threads.mouse" { return .Some(bool_str(cfg.threads_mouse)) }
+    if key == "threads.resume.claude" { return .Some(cfg.threads_resume_claude.clone()) }
+    if key == "threads.resume.codex" { return .Some(cfg.threads_resume_codex.clone()) }
+    if key == "threads.resume.grok" { return .Some(cfg.threads_resume_grok.clone()) }
+    if key == "threads.resume.opencode" { return .Some(cfg.threads_resume_opencode.clone()) }
+    if key == "threads.resume.pi" { return .Some(cfg.threads_resume_pi.clone()) }
+    // [tmux]
+    if key == "tmux.enabled" { return .Some(bool_str(cfg.tmux_enabled)) }
+    if key == "tmux.width" { return .Some(cfg.tmux_width.clone()) }
+    if key == "tmux.height" { return .Some(cfg.tmux_height.clone()) }
+    // [ui]
+    if key == "ui.columns" { return .Some(format_str_vec_toml(cfg.ui_columns.view_of())) }
+    if key == "ui.syntax_highlight" { return .Some(bool_str(cfg.ui_syntax_highlight)) }
     .None
 }
 
@@ -191,11 +312,14 @@ pub fn config_file_set_raw(config_file: str, key: str, raw_literal: str) -> bool
             if existing.len() > 0u64 && !existing.ends_with("\n") { out.push_byte('\n') }
             if key.contains(".") {
                 let parts = key.split(".")
-                if parts.len() == 2u64 {
+                if parts.len() >= 2u64 {
                     out.push_byte('[')
-                    out.push_str(parts[0])
+                    for pi in 0u64..(parts.len() - 1u64) {
+                        if pi > 0u64 { out.push_byte('.') }
+                        out.push_str(parts[pi])
+                    }
                     out.push_str("]\n")
-                    out.push_str(parts[1])
+                    out.push_str(parts[parts.len() - 1u64])
                     out.push_str(" = ")
                     out.push_str(raw_literal)
                     out.push_byte('\n')
@@ -351,7 +475,7 @@ pub fn cmd_config_entry(cfg: Config, args: [str]) -> u8 needs { std.sys.Env, std
         if feat == "threads" {
             let _ = config_file_set_raw(config_file, "daemon.enabled", "true")
             let _ = config_file_set_raw(config_file, "daemon.autostart", "true")
-            let _ = config_file_set_raw(config_file, "threads.enabled", "true")
+            let _ = config_file_set_raw(config_file, "threads.capture", "true")
             io_println("Enabled threads (and daemon dependency).")
             return 0u8
         }
@@ -378,7 +502,7 @@ pub fn cmd_config_entry(cfg: Config, args: [str]) -> u8 needs { std.sys.Env, std
             return 0u8
         }
         if feat == "threads" {
-            let _ = config_file_set_raw(config_file, "threads.enabled", "false")
+            let _ = config_file_set_raw(config_file, "threads.capture", "false")
             io_println("Disabled threads.")
             return 0u8
         }
@@ -418,18 +542,89 @@ pub fn cmd_config_entry(cfg: Config, args: [str]) -> u8 needs { std.sys.Env, std
                 if txt.len() > 0u64 && !txt.ends_with("\n") { io_println("") }
             },
             .None => {
+                io_println("dialect = ${escape_toml_string(cfg.dialect)}")
+                io_println("timezone = ${escape_toml_string(cfg.timezone)}")
+                io_println("auto_sync = ${bool_str(cfg.auto_sync)}")
+                io_println("update_check = ${bool_str(cfg.update_check)}")
+                io_println("update_channel = ${escape_toml_string(cfg.update_channel)}")
+                io_println("sync_address = ${escape_toml_string(cfg.sync_address)}")
+                io_println("sync_frequency = ${escape_toml_string(cfg.sync_frequency)}")
                 io_println("search_mode = ${escape_toml_string(cfg.search_mode)}")
                 io_println("filter_mode = ${escape_toml_string(cfg.filter_mode)}")
+                io_println("workspaces = ${bool_str(cfg.workspaces)}")
                 io_println("style = ${escape_toml_string(cfg.style)}")
                 io_println("inline_height = ${cfg.inline_height}")
-                io_println("invert = ${if cfg.invert { "true" } else { "false" }}")
-                io_println("show_preview = ${if cfg.show_preview { "true" } else { "false" }}")
-                io_println("workspaces = ${if cfg.workspaces { "true" } else { "false" }}")
-                io_println("auto_sync = ${if cfg.auto_sync { "true" } else { "false" }}")
-                io_println("sync_address = ${escape_toml_string(cfg.sync_address)}")
-                io_println("timezone = ${escape_toml_string(cfg.timezone)}")
+                io_println("invert = ${bool_str(cfg.invert)}")
+                io_println("show_preview = ${bool_str(cfg.show_preview)}")
+                io_println("exit_mode = ${escape_toml_string(cfg.exit_mode)}")
+                io_println("word_jump_mode = ${escape_toml_string(cfg.word_jump_mode)}")
+                io_println("word_chars = ${escape_toml_string(cfg.word_chars)}")
+                io_println("scroll_context_lines = ${cfg.scroll_context_lines}")
+                io_println("ctrl_n_shortcuts = ${bool_str(cfg.ctrl_n_shortcuts)}")
+                io_println("show_numeric_shortcuts = ${bool_str(cfg.show_numeric_shortcuts)}")
+                io_println("history_format = ${escape_toml_string(cfg.history_format)}")
+                io_println("strip_trailing_whitespace = ${bool_str(cfg.strip_trailing_whitespace)}")
+                io_println("max_preview_height = ${cfg.max_preview_height}")
+                io_println("show_help = ${bool_str(cfg.show_help)}")
+                io_println("show_tabs = ${bool_str(cfg.show_tabs)}")
+                io_println("auto_hide_height = ${cfg.auto_hide_height}")
+                io_println("secrets_filter = ${bool_str(cfg.secrets_filter)}")
+                io_println("enter_accept = ${bool_str(cfg.enter_accept)}")
+                io_println("command_chaining = ${bool_str(cfg.command_chaining)}")
+                io_println("keymap_mode = ${escape_toml_string(cfg.keymap_mode)}")
+                io_println("network_connect_timeout = ${cfg.network_connect_timeout}")
+                io_println("network_timeout = ${cfg.network_timeout}")
+                io_println("local_timeout = ${cfg.local_timeout}")
+                io_println("prefers_reduced_motion = ${bool_str(cfg.prefers_reduced_motion)}")
+                io_println("store_failed = ${bool_str(cfg.store_failed)}")
+                io_println("\n[stats]")
+                io_println("common_subcommands = ${format_str_vec_toml(cfg.stats_common_subcommands.view_of())}")
+                io_println("common_prefix = ${format_str_vec_toml(cfg.stats_common_prefix.view_of())}")
+                io_println("ignored_commands = ${format_str_vec_toml(cfg.stats_ignored_commands.view_of())}")
+                io_println("\n[keys]")
+                io_println("scroll_exits = ${bool_str(cfg.keys_scroll_exits)}")
+                io_println("exit_past_line_start = ${bool_str(cfg.keys_exit_past_line_start)}")
+                io_println("accept_past_line_end = ${bool_str(cfg.keys_accept_past_line_end)}")
+                io_println("accept_past_line_start = ${bool_str(cfg.keys_accept_past_line_start)}")
+                io_println("accept_with_backspace = ${bool_str(cfg.keys_accept_with_backspace)}")
+                io_println("\n[preview]")
+                io_println("strategy = ${escape_toml_string(cfg.preview_strategy)}")
+                io_println("\n[daemon]")
+                io_println("enabled = ${bool_str(cfg.daemon_enabled)}")
+                io_println("autostart = ${bool_str(cfg.daemon_autostart)}")
+                io_println("sync_frequency = ${cfg.daemon_sync_frequency}")
+                io_println("socket_path = ${escape_toml_string(cfg.daemon_socket_path)}")
+                io_println("pidfile_path = ${escape_toml_string(cfg.daemon_pidfile_path)}")
+                io_println("systemd_socket = ${bool_str(cfg.daemon_systemd_socket)}")
+                io_println("tcp_port = ${cfg.daemon_tcp_port}")
+                io_println("\n[pty_proxy]")
+                io_println("enabled = ${bool_str(cfg.pty_proxy_enabled)}")
+                io_println("\n[theme]")
+                io_println("name = ${escape_toml_string(cfg.theme_name)}")
+                io_println("debug = ${bool_str(cfg.theme_debug)}")
+                io_println("\n[search]")
+                io_println("filters = ${format_str_vec_toml(cfg.search_filters.view_of())}")
+                io_println("shells = ${format_str_vec_toml(cfg.search_shells.view_of())}")
                 io_println("\n[sync]")
-                io_println("records = ${if cfg.sync_records { "true" } else { "false" }}")
+                io_println("records = ${bool_str(cfg.sync_records)}")
+                io_println("\n[threads]")
+                io_println("capture = ${bool_str(cfg.threads_capture)}")
+                io_println("capture_tools = ${bool_str(cfg.threads_capture_tools)}")
+                io_println("resume_chooser = ${escape_toml_string(cfg.threads_resume_chooser)}")
+                io_println("mouse = ${bool_str(cfg.threads_mouse)}")
+                io_println("\n[threads.resume]")
+                io_println("claude = ${escape_toml_string(cfg.threads_resume_claude)}")
+                io_println("codex = ${escape_toml_string(cfg.threads_resume_codex)}")
+                io_println("grok = ${escape_toml_string(cfg.threads_resume_grok)}")
+                io_println("opencode = ${escape_toml_string(cfg.threads_resume_opencode)}")
+                io_println("pi = ${escape_toml_string(cfg.threads_resume_pi)}")
+                io_println("\n[tmux]")
+                io_println("enabled = ${bool_str(cfg.tmux_enabled)}")
+                io_println("width = ${escape_toml_string(cfg.tmux_width)}")
+                io_println("height = ${escape_toml_string(cfg.tmux_height)}")
+                io_println("\n[ui]")
+                io_println("columns = ${format_str_vec_toml(cfg.ui_columns.view_of())}")
+                io_println("syntax_highlight = ${bool_str(cfg.ui_syntax_highlight)}")
             },
         }
         return 0u8
@@ -442,48 +637,53 @@ pub fn cmd_config_entry(cfg: Config, args: [str]) -> u8 needs { std.sys.Env, std
 // ---------- `batuin default-config` ----------
 
 pub fn default_config_toml() -> str {
-    let out = std.bytes.Bytes.with_capacity(2048u64)
-    out.push_str("## Default batuin configuration (Atuin 18.24.5 compatible, MIT)\n\n")
+    let out = std.bytes.Bytes.with_capacity(6144u64)
+    out.push_str("## Default batuin configuration (Atuin 18.24.5 81/81 key parity, MIT)\n\n")
+    out.push_str("## Date format dialect: \"us\" or \"uk\"\n")
+    out.push_str("# dialect = \"us\"\n\n")
     out.push_str("## Default timezone: \"local\" / \"l\" or UTC offset like \"+9\", \"-05:30\"\n")
     out.push_str("# timezone = \"local\"\n\n")
     out.push_str("## Enable or disable automatic sync\n")
     out.push_str("# auto_sync = false\n\n")
+    out.push_str("## Check for updates automatically and release channel (\"stable\" or \"nightly\")\n")
+    out.push_str("# update_check = false\n")
+    out.push_str("# update_channel = \"stable\"\n\n")
     out.push_str("## Address of the Atuin Sync v2 server\n")
     out.push_str("# sync_address = \"https://api.atuin.sh\"\n\n")
-    out.push_str("## Sync interval (e.g. \"10m\", \"1h\", \"0\")\n")
+    out.push_str("## Sync interval (e.g. \"5m\", \"10m\", \"1h\", \"0\")\n")
     out.push_str("# sync_frequency = \"10m\"\n\n")
-    out.push_str("## Check for updates automatically\n")
-    out.push_str("# update_check = false\n\n")
-    out.push_str("## Search mode: \"prefix\", \"fulltext\", \"fuzzy\", \"daemon-fuzzy\"\n")
+    out.push_str("## Search mode: \"prefix\", \"fulltext\", \"fuzzy\", \"skim\", \"daemon-fuzzy\"\n")
     out.push_str("# search_mode = \"fuzzy\"\n\n")
-    out.push_str("## Filter mode: \"global\", \"host\", \"session\", \"directory\", \"workspace\"\n")
+    out.push_str("## Keybindings enabled by `batuin init`\n")
+    out.push_str("# bind_ctrl_r = true\n")
+    out.push_str("# bind_up_arrow = true\n\n")
+    out.push_str("## Optional search mode override for Up arrow key binding\n")
+    out.push_str("# search_mode_shell_up_key_binding = \"fuzzy\"\n\n")
+    out.push_str("## Filter mode: \"global\", \"host\", \"session\", \"session-preload\", \"directory\", \"workspace\"\n")
     out.push_str("# filter_mode = \"global\"\n\n")
     out.push_str("## Optional filter mode override for Up arrow key binding\n")
-    out.push_str("# filter_mode_shell_up_key_binding = \"session\"\n\n")
-    out.push_str("## Keymap mode: \"emacs\", \"vim-insert\", \"vim-normal\"\n")
-    out.push_str("# keymap_mode = \"emacs\"\n\n")
-    out.push_str("## Immediately execute command on Enter (false = insert for editing)\n")
-    out.push_str("# enter_accept = true\n\n")
-    out.push_str("## Filter out commands containing common secrets/tokens automatically\n")
-    out.push_str("# secrets_filter = true\n\n")
+    out.push_str("# filter_mode_shell_up_key_binding = \"global\"\n\n")
     out.push_str("## Enable git workspace filtering\n")
     out.push_str("# workspaces = true\n\n")
     out.push_str("## TUI style: \"auto\", \"full\", \"compact\"\n")
     out.push_str("# style = \"auto\"\n\n")
     out.push_str("## Maximum lines for inline TUI (0 = fullscreen alt-screen)\n")
-    out.push_str("# inline_height = 40\n\n")
-    out.push_str("## Invert UI layout (prompt at top)\n")
+    out.push_str("# inline_height = 40\n")
+    out.push_str("# inline_height_shell_up_key_binding = 0\n\n")
+    out.push_str("## Invert UI layout (search bar at top)\n")
     out.push_str("# invert = false\n\n")
-    out.push_str("## Show selected command preview bar, help hints, and tabs\n")
-    out.push_str("# show_preview = true\n")
-    out.push_str("# max_preview_height = 4\n")
-    out.push_str("# show_help = true\n")
-    out.push_str("# show_tabs = true\n\n")
-    out.push_str("## Keybindings enabled by `batuin init`\n")
-    out.push_str("# bind_ctrl_r = true\n")
-    out.push_str("# bind_up_arrow = true\n\n")
+    out.push_str("## Show selected command preview bar\n")
+    out.push_str("# show_preview = true\n\n")
     out.push_str("## Exit mode on Esc: \"return-original\" or \"return-query\"\n")
     out.push_str("# exit_mode = \"return-original\"\n\n")
+    out.push_str("## Word jump mode (\"emacs\" or \"subl\") and word characters\n")
+    out.push_str("# word_jump_mode = \"emacs\"\n")
+    out.push_str("# word_chars = \"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\"\n\n")
+    out.push_str("## Context lines when scrolling by pages\n")
+    out.push_str("# scroll_context_lines = 1\n\n")
+    out.push_str("## Shortcut key modifier & numeric shortcut display\n")
+    out.push_str("# ctrl_n_shortcuts = false\n")
+    out.push_str("# show_numeric_shortcuts = true\n\n")
     out.push_str("## Output format for `history list` and `search`\n")
     out.push_str("# history_format = \"{time}\\t{command}\\t{duration}\"\n\n")
     out.push_str("## Strip trailing whitespace before saving commands\n")
@@ -491,17 +691,83 @@ pub fn default_config_toml() -> str {
     out.push_str("## POSIX extended regexes excluding matching commands or directories\n")
     out.push_str("# history_filter = [\n#   \"^secret-cmd\",\n# ]\n")
     out.push_str("# cwd_filter = [\n#   \"^/private\",\n# ]\n\n")
-    out.push_str("[sync]\n")
-    out.push_str("# records = true\n\n")
+    out.push_str("## Preview height, help row, tabs row, and compact auto-hide threshold\n")
+    out.push_str("# max_preview_height = 4\n")
+    out.push_str("# show_help = true\n")
+    out.push_str("# show_tabs = true\n")
+    out.push_str("# auto_hide_height = 8\n\n")
+    out.push_str("## Filter out commands containing common secrets/tokens automatically\n")
+    out.push_str("# secrets_filter = true\n\n")
+    out.push_str("## Immediately execute command on Enter (false = insert for editing)\n")
+    out.push_str("enter_accept = true\n\n")
+    out.push_str("## Chain completions after &&, ||, or |\n")
+    out.push_str("# command_chaining = false\n\n")
+    out.push_str("## Keymap mode (\"auto\", \"emacs\", \"vim-insert\", \"vim-normal\") and per-mode cursors\n")
+    out.push_str("# keymap_mode = \"emacs\"\n")
+    out.push_str("# keymap_cursor = { emacs = \"default\", vim_insert = \"default\", vim_normal = \"default\" }\n\n")
+    out.push_str("## Network and local SQLite timeouts (seconds) and optional proxy headers\n")
+    out.push_str("# network_connect_timeout = 5\n")
+    out.push_str("# network_timeout = 5\n")
+    out.push_str("# extra_headers = { \"CF-Access-Client-Id\" = \"...\" }\n")
+    out.push_str("# local_timeout = 2\n\n")
+    out.push_str("## Minimize live UI motion (also respects NO_MOTION=true)\n")
+    out.push_str("# prefers_reduced_motion = false\n\n")
+    out.push_str("## Store commands that exited with non-zero status\n")
+    out.push_str("# store_failed = true\n\n")
+    out.push_str("[stats]\n")
+    out.push_str("# common_subcommands = [\n")
+    out.push_str("#   \"apt\", \"cargo\", \"composer\", \"dnf\", \"docker\", \"dotnet\", \"git\", \"go\",\n")
+    out.push_str("#   \"ip\", \"jj\", \"kubectl\", \"nix\", \"nmcli\", \"npm\", \"pecl\", \"pnpm\",\n")
+    out.push_str("#   \"podman\", \"port\", \"spring\", \"systemctl\", \"tmux\", \"yarn\",\n")
+    out.push_str("# ]\n")
+    out.push_str("# common_prefix = [\"sudo\"]\n")
+    out.push_str("# ignored_commands = []\n\n")
+    out.push_str("[keys]\n")
+    out.push_str("# scroll_exits = true\n")
+    out.push_str("# exit_past_line_start = true\n")
+    out.push_str("# accept_past_line_end = true\n")
+    out.push_str("# accept_past_line_start = false\n")
+    out.push_str("# accept_with_backspace = false\n\n")
+    out.push_str("[preview]\n")
+    out.push_str("# strategy = \"auto\"\n\n")
     out.push_str("[daemon]\n")
     out.push_str("# enabled = false\n")
     out.push_str("# autostart = false\n")
     out.push_str("# sync_frequency = 300\n")
-    out.push_str("# socket_path = \"~/.local/share/atuin/atuin.sock\"\n\n")
+    out.push_str("# socket_path = \"~/.local/share/atuin/atuin.sock\"\n")
+    out.push_str("# pidfile_path = \"~/.local/share/atuin/atuin-daemon.pid\"\n")
+    out.push_str("# systemd_socket = false\n")
+    out.push_str("# tcp_port = 8889\n\n")
     out.push_str("[pty_proxy]\n")
     out.push_str("# enabled = false\n\n")
+    out.push_str("[theme]\n")
+    out.push_str("# name = \"\"\n")
+    out.push_str("# debug = false\n\n")
+    out.push_str("[search]\n")
+    out.push_str("# filters = [\"global\", \"host\", \"session\", \"workspace\", \"directory\"]\n")
+    out.push_str("# shells = \"auto\"\n\n")
+    out.push_str("[sync]\n")
+    out.push_str("# records = true\n\n")
     out.push_str("[threads]\n")
+    out.push_str("# capture = true\n")
+    out.push_str("# capture_tools = true\n")
+    out.push_str("# filter_mode = \"global\"\n")
+    out.push_str("# inline_height = 40\n")
+    out.push_str("# resume_chooser = true\n")
+    out.push_str("# mouse = false\n\n")
+    out.push_str("[threads.resume]\n")
+    out.push_str("# claude = \"claude --resume {id}\"\n")
+    out.push_str("# codex = \"codex resume {id}\"\n")
+    out.push_str("# grok = \"grok --resume {id}\"\n")
+    out.push_str("# opencode = \"opencode --session {id}\"\n")
+    out.push_str("# pi = \"pi --session {id}\"\n\n")
+    out.push_str("[tmux]\n")
     out.push_str("# enabled = false\n")
+    out.push_str("# width = \"80%\"\n")
+    out.push_str("# height = \"60%\"\n\n")
+    out.push_str("[ui]\n")
+    out.push_str("# columns = [\"duration\", \"time\", \"command\"]\n")
+    out.push_str("# syntax_highlight = true\n")
     try { out.to_str()? } catch { std.Malformed { .. } => "" }
 }
 
@@ -510,7 +776,7 @@ pub fn cmd_default_config() -> u8 needs { std.sys.Stdio } {
     0u8
 }
 
-// ---------- `batuin info` ----------
+// ---------- `batuin info` & `batuin doctor` (Atuin 18.24.5 schema parity) ----------
 
 priv fn env_display(name: str) -> str needs { std.sys.Env } {
     match std.sys.Env.var(name) {
@@ -519,28 +785,244 @@ priv fn env_display(name: str) -> str needs { std.sys.Env } {
     }
 }
 
+priv fn strip_uuid_hyphens(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        if b[i] != '-' { out.push_byte(b[i]) }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Formats `batuin info` output matching Atuin 18.24.5's exact section headings and fields.
+pub fn format_info_output(cfg: Config) -> str needs { SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs } {
+    let raw_hid = try { resolve_host_id_fast(cfg)? } catch { _ => "unavailable" }
+    let host_id = strip_uuid_hyphens(raw_hid)
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("Config files:\n")
+    out.push_str("client config: \"${cfg.config_dir}/config.toml\"\n")
+    out.push_str("server config: \"${cfg.config_dir}/server.toml\"\n")
+    out.push_str("client db path: ${cfg.db_path}\n")
+    out.push_str("key path: ${cfg.key_path}\n")
+    out.push_str("meta db path: ${cfg.meta_store_path}\n")
+    out.push_str("\nEnv Vars:\n")
+    out.push_str("ATUIN_HOME = ${env_display("ATUIN_HOME")}\n")
+    out.push_str("ATUIN_CONFIG_DIR = ${env_display("ATUIN_CONFIG_DIR")}\n")
+    out.push_str("\nVersion info:\n")
+    out.push_str("version: ${BATUIN_VERSION}\n")
+    out.push_str("commit:  batuin-cleanroom\n")
+    out.push_str("\nHost info:\n")
+    out.push_str("host id: ${host_id}\n")
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
 pub fn cmd_info(cfg: Config) -> u8 needs { SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let host_id = try { resolve_host_id_fast(cfg)? } catch { _ => "unavailable" }
-    io_println("Config files:")
-    io_println("client config: \"${cfg.config_dir}/config.toml\"")
-    io_println("server config: \"${cfg.config_dir}/server.toml\"")
-    io_println("client db path: ${cfg.db_path}")
-    io_println("record store path: ${cfg.record_store_path}")
-    io_println("key path: ${cfg.key_path}")
-    io_println("meta db path: ${cfg.meta_store_path}")
-    io_println("\nEnv Vars:")
-    io_println("ATUIN_HOME = ${env_display("ATUIN_HOME")}")
-    io_println("ATUIN_CONFIG_DIR = ${env_display("ATUIN_CONFIG_DIR")}")
-    io_println("ATUIN_DB_PATH = ${env_display("ATUIN_DB_PATH")}")
-    io_println("ATUIN_SYNC_ADDRESS = ${env_display("ATUIN_SYNC_ADDRESS")}")
-    io_println("ATUIN_SESSION = ${env_display("ATUIN_SESSION")}")
-    io_println("ATUIN_SHELL = ${env_display("ATUIN_SHELL")}")
-    io_println("\nVersion info:")
-    io_println("version: ${BATUIN_VERSION} (Atuin 18.24.5 compatible)")
-    io_println("license: MIT")
-    io_println("\nHost info:")
-    io_println("host id: ${host_id}")
+    io_print(format_info_output(cfg))
     0u8
+}
+
+priv fn doctor_strip_quotes(s: str) -> str {
+    let t = s.trim()
+    if t.len() >= 2u64 {
+        let first = t.byte(0u64)
+        let last = t.byte(t.len() - 1u64)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            return t[1..(t.len() - 1u64)].clone()
+        }
+    }
+    t.clone()
+}
+
+priv fn doctor_basename(path: str) -> str {
+    let t = path.trim()
+    if t.len() == 0u64 { return "unknown" }
+    let parts = t.split("/")
+    let last = ""
+    for i in 0u64..parts.len() {
+        if parts[i].len() > 0u64 { last = parts[i].clone() }
+    }
+    if last.len() == 0u64 { "unknown" } else { last }
+}
+
+priv fn doctor_run_uname(flag: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("uname")
+    std.sys.arg(mut cmd, flag)
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    let res_opt: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(cmd)?) } catch { _ => .None }
+    if res_opt is .Some(res) {
+        let s = res.stdout.trim()
+        if s.len() > 0u64 { return s.clone() }
+    }
+    "unknown"
+}
+
+priv fn doctor_read_os_release() -> (str, str) needs { std.sys.Fs, std.sys.Process } {
+    let os_name = ""
+    let os_ver = ""
+    let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text("/etc/os-release")?) } catch { _ => .None }
+    if txt_opt is .Some(txt) {
+        let lines = txt.split("\n")
+        for i in 0u64..lines.len() {
+            let line = lines[i].trim()
+            if line.starts_with("NAME=") && os_name.len() == 0u64 {
+                os_name = doctor_strip_quotes(line[5..line.len()])
+            } else if line.starts_with("VERSION_ID=") && os_ver.len() == 0u64 {
+                os_ver = doctor_strip_quotes(line[11..line.len()])
+            }
+        }
+    }
+    if os_name.len() == 0u64 { os_name = doctor_run_uname("-s") }
+    if os_ver.len() == 0u64 { os_ver = doctor_run_uname("-r") }
+    (os_name, os_ver)
+}
+
+priv fn doctor_is_pseudo_fs(fs: str) -> bool {
+    fs == "proc" || fs == "sysfs" || fs == "devtmpfs" || fs == "devpts"
+        || fs == "tmpfs" || fs == "cgroup" || fs == "cgroup2" || fs == "pstore"
+        || fs == "efivarfs" || fs == "securityfs" || fs == "debugfs" || fs == "tracefs"
+        || fs == "fusectl" || fs == "configfs" || fs == "mqueue" || fs == "hugetlbfs"
+        || fs == "autofs" || fs == "binfmt_misc" || fs == "bpf" || fs == "rpc_pipefs"
+        || fs == "nsfs" || fs == "ramfs" || fs == "squashfs"
+}
+
+priv fn doctor_read_disks() -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    let txt_opt: Option<str> = try { .Some(std.sys.Fs.read_text("/proc/mounts")?) } catch { _ => .None }
+    if txt_opt is .Some(txt) {
+        let lines = txt.split("\n")
+        for i in 0u64..lines.len() {
+            let line = lines[i].trim()
+            if line.len() == 0u64 { continue }
+            let parts = line.split(" ")
+            if parts.len() >= 3u64 {
+                let dev = parts[0]
+                let fstype = parts[2]
+                if !doctor_is_pseudo_fs(fstype) {
+                    out.push((dev.clone(), fstype.clone()))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Builds the Atuin 18.24.5-compatible JSON diagnostic payload (`atuin`, `shell`, `system`).
+pub fn format_doctor_json(cfg: Config) -> str needs { SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let sq_ver = sqlite_libversion()
+    let logged_in = read_session_token(cfg).is_some()
+    let last_sync_str = "1970-01-01 00:00:00 +00:00:00"
+    if logged_in {
+        let ls_opt: Option<str> = try {
+            let mdb = SqliteDb.open(cfg.meta_store_path, true, false)?
+            defer mdb.close()
+            meta_get(mdb, "last_sync_time")?
+        } catch { _ => .None }
+        if ls_opt is .Some(ts_raw) {
+            let ts_i: Option<i64> = try { .Some(std.num.parse_i64(ts_raw.trim())?) } catch { _ => .None }
+            if ts_i is .Some(secs) {
+                let fmt = format_timestamp_ns(secs * 1_000_000_000i64, 0i64)
+                last_sync_str = "${fmt} +00:00:00"
+            } else if ts_raw.trim().len() > 0u64 {
+                last_sync_str = ts_raw.trim().clone()
+            }
+        }
+    }
+
+    let default_shell = doctor_basename(std.sys.Env.var("SHELL") ?? "unknown")
+    let shell_name = match std.sys.Env.var("ATUIN_SHELL") {
+        .Some(v) => if v.len() > 0u64 { doctor_basename(v) } else { default_shell.clone() },
+        .None => default_shell.clone(),
+    }
+    let plugins: Vec<str> = []
+    if std.sys.Env.var("ZSH") is .Some(v) { if v.len() > 0u64 { plugins.push("oh-my-zsh") } }
+    if std.sys.Env.var("STARSHIP_SHELL") is .Some(v) { if v.len() > 0u64 { plugins.push("starship") } }
+    if std.sys.Env.var("BLE_VERSION") is .Some(v) { if v.len() > 0u64 { plugins.push("blesh") } }
+
+    let preexec_opt: Option<str> = if std.sys.Env.var("bash_preexec_imported") is .Some(v) && v.len() > 0u64 {
+        .Some("bash-preexec")
+    } else if std.sys.Env.var("BLE_VERSION") is .Some(v) && v.len() > 0u64 {
+        .Some("blesh")
+    } else if shell_name == "zsh" {
+        .Some("zsh-hooks")
+    } else {
+        .None
+    }
+
+    let (os_name, os_ver) = doctor_read_os_release()
+    let arch = doctor_run_uname("-m")
+    let disks = doctor_read_disks()
+
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\n")
+    out.push_str("  \"atuin\": {\n")
+    out.push_str("    \"version\": ")
+    std.json.push_str(mut out, BATUIN_VERSION)
+    out.push_str(",\n    \"commit\": \"batuin-cleanroom\",\n")
+    if logged_in {
+        let is_cloud = cfg.sync_address == "https://api.atuin.sh"
+        out.push_str("    \"sync\": {\n")
+        out.push_str("      \"cloud\": ")
+        out.push_str(bool_str(is_cloud))
+        out.push_str(",\n      \"records\": ")
+        out.push_str(bool_str(cfg.sync_records))
+        out.push_str(",\n      \"auto_sync\": ")
+        out.push_str(bool_str(cfg.auto_sync))
+        out.push_str(",\n      \"last_sync\": ")
+        std.json.push_str(mut out, last_sync_str)
+        out.push_str("\n    },\n")
+    } else {
+        out.push_str("    \"sync\": null,\n")
+    }
+    out.push_str("    \"sqlite_version\": ")
+    std.json.push_str(mut out, sq_ver)
+    out.push_str(",\n    \"daemon_enabled\": ")
+    out.push_str(bool_str(cfg.daemon_enabled))
+    out.push_str("\n  },\n")
+
+    out.push_str("  \"shell\": {\n")
+    out.push_str("    \"name\": ")
+    std.json.push_str(mut out, shell_name)
+    out.push_str(",\n    \"default\": ")
+    std.json.push_str(mut out, default_shell)
+    out.push_str(",\n    \"plugins\": [")
+    for pi in 0u64..plugins.len() {
+        if pi > 0u64 { out.push_str(", ") }
+        std.json.push_str(mut out, plugins[pi])
+    }
+    out.push_str("],\n    \"preexec\": ")
+    match preexec_opt {
+        .Some(pe) => std.json.push_str(mut out, pe),
+        .None => out.push_str("null"),
+    }
+    out.push_str("\n  },\n")
+
+    out.push_str("  \"system\": {\n")
+    out.push_str("    \"os\": ")
+    std.json.push_str(mut out, os_name)
+    out.push_str(",\n    \"arch\": ")
+    std.json.push_str(mut out, arch)
+    out.push_str(",\n    \"version\": ")
+    std.json.push_str(mut out, os_ver)
+    out.push_str(",\n    \"disks\": [")
+    for di in 0u64..disks.len() {
+        let (dname, dfs) = disks[di]
+        if di > 0u64 { out.push_byte(',') }
+        out.push_str("\n      {\n        \"name\": ")
+        std.json.push_str(mut out, dname)
+        out.push_str(",\n        \"filesystem\": ")
+        std.json.push_str(mut out, dfs)
+        out.push_str("\n      }")
+    }
+    if disks.len() > 0u64 { out.push_str("\n    ") }
+    out.push_str("]\n  }\n}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+/// Formats complete `batuin doctor` output matching Atuin 18.24.5 header + JSON schema.
+pub fn format_doctor_output(cfg: Config) -> str needs { SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let payload = format_doctor_json(cfg)
+    "Batuin Doctor\nChecking for diagnostics\n\nPlease include the output below with any bug reports or issues\n\n${payload}\n"
 }
 
 // ---------- `batuin gen-completions` ----------
