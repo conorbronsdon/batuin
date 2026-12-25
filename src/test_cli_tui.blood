@@ -273,6 +273,13 @@ test "cli_tui: shell init for all 6 shells and flags" {
     let z_ai_off = generate_init_zsh_opts(InitOptions { disable_ctrl_r: true, disable_up_arrow: true, disable_ai: true, bind_ai_resume: false })
     assert !z_ai_off.contains("self-batuin-ai-question-mark")
     assert !z_ai_off.contains("batuin-ai-resume")
+
+    let b_opts = generate_init_bash_opts(InitOptions { disable_ctrl_r: false, disable_up_arrow: true, disable_ai: true, bind_ai_resume: false })
+    assert b_opts.contains("__batuin_is_prompt_cmd")
+    assert b_opts.contains("__batuin_ready")
+    assert b_opts.contains("accept-line")
+    assert !b_opts.contains("--shell-up-key-binding")
+    assert !b_opts.contains("_batuin_ai_question_mark")
 }
 
 test "cli_tui: importers for nu, powershell, replxx, resh, xonsh-json, and sqlite sources" {
