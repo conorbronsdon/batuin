@@ -38,6 +38,20 @@ pub fn build_record_aad(id: str, idx: i64, version: str, tag: str, host: str) ->
     try { out.to_str()? } catch { std.Malformed { .. } => "" }
 }
 
+/// Writes an explicit 9-byte MessagePack `uint64` (`0xcf` + 8 big-endian bytes) into `out`.
+/// Upstream Atuin (`rmp::decode::read_u64`) strictly expects marker `0xcf` for `u64` fields,
+/// even when the value is `< 2^32`.
+pub fn write_msgpack_u64(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte(0xcfu8)
+    out.push_u64_be(v)
+}
+
+priv fn write_writer_msgpack_u64(mut w: msgpack.Writer, v: u64) {
+    let tmp = std.bytes.Bytes.with_capacity(9u64)
+    write_msgpack_u64(mut tmp, v)
+    w.write_raw_bytes(tmp.view_of())
+}
+
 /// Encodes a `HistoryEntry` as Atuin v2 `Create` MessagePack payload:
 /// `[u8(0)]` followed by `bin( [u16(2)] || fixarray(13)[id, ts, dur, exit, cmd, cwd, session, host, del, author, intent, shell, author_kind] )`
 pub fn encode_history_create_msgpack(h: HistoryEntry) -> Vec<u8> fails { CryptoError } {
@@ -52,7 +66,11 @@ pub fn encode_history_create_msgpack(h: HistoryEntry) -> Vec<u8> fails { CryptoE
     try {
         inner.write_array_len(13u32)
         inner.write_str(h.id)?
-        inner.write_int64(h.timestamp)
+        if h.timestamp >= 0i64 {
+            write_writer_msgpack_u64(mut inner, h.timestamp.to_u64())
+        } else {
+            inner.write_int64(h.timestamp)
+        }
         inner.write_int64(h.duration)
         inner.write_int64(h.exit)
         inner.write_str(h.command)?
@@ -60,7 +78,13 @@ pub fn encode_history_create_msgpack(h: HistoryEntry) -> Vec<u8> fails { CryptoE
         inner.write_str(h.session)?
         inner.write_str(h.hostname)?
         match h.deleted_at {
-            .Some(v) => inner.write_int64(v),
+            .Some(v) => {
+                if v >= 0i64 {
+                    write_writer_msgpack_u64(mut inner, v.to_u64())
+                } else {
+                    inner.write_int64(v)
+                }
+            },
             .None => inner.write_nil(),
         }
         match h.author {
@@ -649,4 +673,57 @@ pub fn decode_script_event_msgpack(buf: [u8]) -> ScriptRecordEvent fails { Crypt
     } else {
         ScriptRecordEvent.Update { script: rec }
     }
+}
+
+// ---------- Thread Delete codec (`tag = "ai-thread"`, `version = "v0"`, v18.29.0 sync) ----------
+
+pub struct ThreadDeleteRecord {
+    pub thread_id: str,
+    pub deleted_at: i64,
+}
+
+/// Encodes a clean-room thread deletion sync record:
+/// `u8(1)` (`0xcc 0x01`) + `fixarray(2)[str(thread_id), u64_0xcf(deleted_at)]`.
+pub fn encode_thread_delete_msgpack(thread_id: str, deleted_at: i64) -> Vec<u8> fails { CryptoError } {
+    let w = msgpack.Writer.with_capacity(64u64)
+    try {
+        w.write_array_len(2u32)
+        w.write_str(thread_id)?
+        if deleted_at >= 0i64 {
+            write_writer_msgpack_u64(mut w, deleted_at.to_u64())
+        } else {
+            w.write_int64(deleted_at)
+        }
+    } catch {
+        _ => fail CryptoError { message: "msgpack encode thread delete failed" },
+    }
+    let out = std.bytes.Bytes.with_capacity(2u64 + w.view_of().len())
+    out.push_byte(0xccu8)
+    out.push_byte(0x01u8)
+    out.push_bytes(w.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a clean-room thread deletion sync record (`0xcc 0x01` + `[thread_id, deleted_at]`
+/// or `0xcc 0x01` + `str(thread_id)`). Accepts both explicit `0xcf` `u64` and compact integer encodings.
+pub fn decode_thread_delete_msgpack(buf: [u8]) -> ThreadDeleteRecord fails { CryptoError } {
+    let r = try { msgpack.Reader.new(buf)? } catch { _ => fail CryptoError { message: "invalid thread delete msgpack" } }
+    let kind = try { r.read_uint64()? } catch { _ => fail CryptoError { message: "missing thread delete kind" } }
+    if kind != 1u64 {
+        fail CryptoError { message: "unsupported thread delete kind ${kind}" }
+    }
+    let next_b = try { r.peek_byte()? } catch { _ => fail CryptoError { message: "unexpected eof in thread delete" } }
+    if next_b >= 0x90u8 && next_b <= 0x9fu8 || next_b == 0xdcu8 || next_b == 0xddu8 {
+        let n = try { r.read_array_len()? } catch { _ => fail CryptoError { message: "expected thread delete array" } }
+        if n < 1u32 { fail CryptoError { message: "thread delete array too short (${n})" } }
+        let thread_id = read_str_mp(mut r)?
+        let deleted_at = if n >= 2u32 {
+            try { r.read_int64()? } catch { _ => fail CryptoError { message: "bad thread deleted_at" } }
+        } else {
+            0i64
+        }
+        return ThreadDeleteRecord { thread_id, deleted_at }
+    }
+    let thread_id = read_str_mp(mut r)?
+    ThreadDeleteRecord { thread_id, deleted_at: 0i64 }
 }

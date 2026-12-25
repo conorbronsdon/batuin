@@ -1110,15 +1110,17 @@ pub fn run_store_rebuild(cfg: Config, tag_filter: str) -> u8 needs { SqliteNativ
 }
 
 priv fn find_remote_max(remote: [RemoteHostTag], host: str, tag: str) -> i64 {
+    let nh = normalize_uuid_hyphenated(host)
     for r in remote {
-        if r.host == host && r.tag == tag { return r.max_idx }
+        if normalize_uuid_hyphenated(r.host) == nh && r.tag == tag { return r.max_idx }
     }
     -1i64
 }
 
 priv fn find_local_max(local: [StoreHostTagStatus], host: str, tag: str) -> i64 {
+    let nh = normalize_uuid_hyphenated(host)
     for l in local {
-        if l.host == host && l.tag == tag { return l.max_idx }
+        if normalize_uuid_hyphenated(l.host) == nh && l.tag == tag { return l.max_idx }
     }
     -1i64
 }
@@ -1136,11 +1138,34 @@ pub fn sync_push_records_filtered(
 {
     let eff_page = if page_size <= 0i64 { 100i64 } else { page_size }
     let base = trim_trailing_slash(cfg.sync_address)
-    let status_rep = sync_http_request(http.Method.Get, "${base}/api/v0/record", .Some(token.clone()), .None)?
-    if status_rep.status < 200u16 || status_rep.status >= 300u16 {
-        fail SyncError { message: "GET /api/v0/record returned HTTP ${status_rep.status}" }
+    let eff_tag: Option<str> = if force { .None } else { tag_filter }
+    let eff_host: Option<str> = if force {
+        .None
+    } else {
+        match host_filter {
+            .Some(hf) => {
+                let norm = normalize_uuid_hyphenated(hf)
+                if norm.len() > 0u64 { .Some(norm) } else { .None }
+            },
+            .None => .None,
+        }
     }
-    let remote = parse_remote_status_json(status_rep.body)?
+
+    let remote: Vec<RemoteHostTag> = []
+    if force {
+        // Force push overrides host & tag to ALL hosts and ALL tags, wipes remote store first,
+        // and then uploads every local record in pages.
+        let del_rep = sync_http_request(http.Method.Delete, "${base}/api/v0/store", .Some(token.clone()), .None)?
+        if del_rep.status < 200u16 || del_rep.status >= 300u16 {
+            fail SyncError { message: "DELETE /api/v0/store returned HTTP ${del_rep.status}: ${del_rep.body}" }
+        }
+    } else {
+        let status_rep = sync_http_request(http.Method.Get, "${base}/api/v0/record", .Some(token.clone()), .None)?
+        if status_rep.status < 200u16 || status_rep.status >= 300u16 {
+            fail SyncError { message: "GET /api/v0/record returned HTTP ${status_rep.status}" }
+        }
+        remote = parse_remote_status_json(status_rep.body)?
+    }
 
     ensure_parent_dir(cfg.record_store_path)
     let rdb = try { open_records_db(cfg.record_store_path, false)? } catch {
@@ -1154,11 +1179,11 @@ pub fn sync_push_records_filtered(
 
     let total_pushed: u64 = 0u64
     for l in local {
-        if tag_filter is .Some(tf) {
+        if eff_tag is .Some(tf) {
             if tf.len() > 0u64 && l.tag != tf { continue }
         }
-        if host_filter is .Some(hf) {
-            if hf.len() > 0u64 && l.host != hf { continue }
+        if eff_host is .Some(hf) {
+            if hf.len() > 0u64 && normalize_uuid_hyphenated(l.host) != hf { continue }
         }
         let rmax = if force { -1i64 } else { find_remote_max(remote.view_of(), l.host, l.tag) }
         if l.max_idx <= rmax { continue }
@@ -1187,6 +1212,41 @@ pub fn sync_push_records_filtered(
         }
     }
     total_pushed
+}
+
+/// Safe `store push` engine:
+/// - When `force == false` and `host_filter` is omitted/empty, defaults to the current host (`host_id` from `meta.db`)
+///   instead of pushing foreign hosts' records.
+/// - When `force == true`, overrides host and tag to ALL hosts & ALL tags, sends `DELETE /api/v0/store` first,
+///   and uploads all local records in pages.
+pub fn store_push_records_opts(
+    cfg: Config,
+    token: str,
+    tag_filter: Option<str>,
+    host_filter: Option<str>,
+    force: bool,
+    page_size: i64,
+) -> u64
+    needs { OpenSslNative, SodiumNative, SqliteNative, SysNative, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    fails { SyncError }
+{
+    if force {
+        return sync_push_records_filtered(cfg, token, .None, .None, true, page_size)?
+    }
+    let eff_host: Option<str> = match host_filter {
+        .Some(hf) => {
+            let norm = normalize_uuid_hyphenated(hf)
+            if norm.len() > 0u64 { .Some(norm) } else { .None }
+        },
+        .None => .None,
+    }
+    if eff_host.is_none() {
+        let cur_host = try { resolve_host_id_fast(cfg)? } catch {
+            SqliteError { message, .. } => fail SyncError { message: "failed to resolve host_id: ${message}" },
+        }
+        eff_host = .Some(cur_host)
+    }
+    sync_push_records_filtered(cfg, token, tag_filter, eff_host, false, page_size)?
 }
 
 pub fn sync_push_records(cfg: Config, token: str) -> u64
@@ -1219,6 +1279,13 @@ pub fn sync_pull_records_filtered(
         SqliteError { message, .. } => fail SyncError { message },
     }
     defer rdb.close()
+
+    if force {
+        try { store_delete_all(rdb)? } catch {
+            SqliteError { message, .. } => fail SyncError { message: "failed clearing local store before force pull: ${message}" },
+        }
+        clear_last_sync_time(cfg)
+    }
 
     let local = try { store_status(rdb)? } catch {
         SqliteError { message, .. } => fail SyncError { message },
@@ -1267,13 +1334,13 @@ pub fn sync_pull_records(cfg: Config, token: str, force: bool) -> u64
 }
 
 pub fn run_store_push_opts(cfg: Config, tag_filter: Option<str>, host_filter: Option<str>, force: bool, page_size: i64) -> u8
-    needs { OpenSslNative, SqliteNative, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    needs { OpenSslNative, SodiumNative, SqliteNative, SysNative, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
 {
     let .Some(tok) = read_session_token(cfg) else {
         std.sys.Stdio.eprintln("batuin store push: not logged in")
         return 1u8
     }
-    let pushed = try { sync_push_records_filtered(cfg, tok, tag_filter, host_filter, force, page_size)? } catch {
+    let pushed = try { store_push_records_opts(cfg, tok, tag_filter, host_filter, force, page_size)? } catch {
         SyncError { message } => {
             std.sys.Stdio.eprintln("batuin store push: ${message}")
             return 1u8
@@ -1284,7 +1351,7 @@ pub fn run_store_push_opts(cfg: Config, tag_filter: Option<str>, host_filter: Op
 }
 
 pub fn run_store_push(cfg: Config) -> u8
-    needs { OpenSslNative, SqliteNative, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    needs { OpenSslNative, SodiumNative, SqliteNative, SysNative, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
 {
     run_store_push_opts(cfg, .None, .None, false, 100i64)
 }
@@ -1804,12 +1871,23 @@ pub fn cmd_store_full(cfg: Config, args: [str]) -> u8
         let i: u64 = 3u64
         while i < args.len() {
             let a = args[i]
+            if a == "-h" || a == "--help" {
+                io_println("Usage: batuin store push [-t|--tag TAG] [--host HOST_ID] [-f|--force] [--page N]")
+                return 0u8
+            }
             if (a == "-t" || a == "--tag") && i + 1u64 < args.len() { tag_f = .Some(args[i + 1u64].clone()); i += 2u64; continue }
+            if a.starts_with("--tag=") { tag_f = .Some(a[6..a.len()].clone()); i += 1u64; continue }
             if a == "--host" && i + 1u64 < args.len() { host_f = .Some(args[i + 1u64].clone()); i += 2u64; continue }
+            if a.starts_with("--host=") { host_f = .Some(a[7..a.len()].clone()); i += 1u64; continue }
             if a == "--force" || a == "-f" { force = true; i += 1u64; continue }
             if a == "--page" && i + 1u64 < args.len() {
                 page = try { std.num.parse_i64(args[i + 1u64])? } catch { _ => 100i64 }
                 i += 2u64
+                continue
+            }
+            if a.starts_with("--page=") {
+                page = try { std.num.parse_i64(a[7..a.len()])? } catch { _ => 100i64 }
+                i += 1u64
                 continue
             }
             i += 1u64
@@ -1823,11 +1901,21 @@ pub fn cmd_store_full(cfg: Config, args: [str]) -> u8
         let i: u64 = 3u64
         while i < args.len() {
             let a = args[i]
+            if a == "-h" || a == "--help" {
+                io_println("Usage: batuin store pull [-t|--tag TAG] [-f|--force] [--page N]")
+                return 0u8
+            }
             if (a == "-t" || a == "--tag") && i + 1u64 < args.len() { tag_f = .Some(args[i + 1u64].clone()); i += 2u64; continue }
+            if a.starts_with("--tag=") { tag_f = .Some(a[6..a.len()].clone()); i += 1u64; continue }
             if a == "--force" || a == "-f" { force = true; i += 1u64; continue }
             if a == "--page" && i + 1u64 < args.len() {
                 page = try { std.num.parse_i64(args[i + 1u64])? } catch { _ => 100i64 }
                 i += 2u64
+                continue
+            }
+            if a.starts_with("--page=") {
+                page = try { std.num.parse_i64(a[7..a.len()])? } catch { _ => 100i64 }
+                i += 1u64
                 continue
             }
             i += 1u64
@@ -1911,6 +1999,14 @@ pub fn record_last_sync_time(cfg: Config) needs { SqliteNative, SysNative, std.s
     if mdb_opt is .Some(mdb) {
         defer mdb.close()
         let _ = try { meta_set(mdb, "last_sync_time", "${now_s}")? } catch { _ => () }
+    }
+}
+
+pub fn clear_last_sync_time(cfg: Config) needs { SqliteNative, std.sys.Fs } {
+    let mdb_opt: Option<SqliteDb> = try { .Some(open_meta_db(cfg.meta_store_path, false)?) } catch { _ => .None }
+    if mdb_opt is .Some(mdb) {
+        defer mdb.close()
+        let _ = try { meta_delete(mdb, "last_sync_time")? } catch { _ => () }
     }
 }
 

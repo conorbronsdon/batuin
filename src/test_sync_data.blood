@@ -821,3 +821,565 @@ test "interop: atuin-first meta.db 32-char host_id normalizes to 36-char hyphena
         assert run_store_verify(cfg) == 0u8
     }
 }
+
+// ---------- Track B tests: MsgPack explicit u64 (0xcf), db.blood migration, store push/pull safety ----------
+
+test "codec: history Create emits explicit MsgPack u64 (0xcf) for small timestamp/deleted_at and round-trips" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        // 1. Direct helper check: write_msgpack_u64 emits 9-byte 0xcf + big-endian u64
+        let raw_u64 = std.bytes.Bytes.with_capacity(18u64)
+        write_msgpack_u64(mut raw_u64, 1000u64)
+        write_msgpack_u64(mut raw_u64, 42u64)
+        let rv = raw_u64.view_of()
+        assert rv.len() == 18u64
+        assert rv[0] == 0xcfu8 && rv[7] == 0x03u8 && rv[8] == 0xe8u8
+        assert rv[9] == 0xcfu8 && rv[16] == 0x00u8 && rv[17] == 0x2au8
+
+        // 2. encode_history_create_msgpack with timestamp = 1000 (< 2^32) and deleted_at = Some(42)
+        let h = HistoryEntry {
+            id: "hist_small_ts_01",
+            timestamp: 1000i64,
+            duration: 5i64,
+            exit: 0i64,
+            command: "echo hi",
+            cwd: "/tmp",
+            session: "sess01",
+            hostname: "box:dev",
+            deleted_at: .Some(42i64),
+            author: .Some("dev"),
+            intent: .Some("test"),
+            shell: .Some("bash"),
+            author_kind: .Some(1i64),
+        }
+        let mp = try { encode_history_create_msgpack(h)? } catch { _ => [] }
+        assert mp.len() > 30u64
+        assert mp[0] == 0xccu8 && mp[1] == 0x00u8
+
+        // Unwrap outer bin and inspect raw inner bytes at timestamp and deleted_at offsets
+        let outer_r = try { msgpack.Reader.new(mp.view_of())? } catch { _ => { assert false; return } }
+        let kind = try { outer_r.read_uint64()? } catch { _ => 99u64 }
+        assert kind == 0u64
+        let inner_b = try { outer_r.read_bin()? } catch { _ => { assert false; return } }
+        // Inner starts with u16(2) = 0xcd 0x00 0x02, then fixarray(13) = 0x9d
+        assert inner_b[0] == 0xcdu8 && inner_b[1] == 0x00u8 && inner_b[2] == 0x02u8
+        assert inner_b[3] == 0x9du8
+
+        let ir = try { msgpack.Reader.new(inner_b)? } catch { _ => { assert false; return } }
+        let _ver = try { ir.read_uint64()? } catch { _ => 0u64 }
+        let _arr = try { ir.read_array_len()? } catch { _ => 0u32 }
+        let _id_b = try { ir.read_str_bytes()? } catch { _ => { assert false; return } }
+
+        // Next byte MUST be explicit uint64 marker 0xcf for timestamp = 1000
+        let ts_pos = ir.pos()
+        assert inner_b[ts_pos] == 0xcfu8
+        assert inner_b[ts_pos + 7u64] == 0x03u8 && inner_b[ts_pos + 8u64] == 0xe8u8
+        let ts_got = try { ir.read_int64()? } catch { _ => -1i64 }
+        assert ts_got == 1000i64
+
+        // Skip duration, exit, command, cwd, session, hostname
+        let _dur = try { ir.read_int64()? } catch { _ => -1i64 }
+        let _ex = try { ir.read_int64()? } catch { _ => -1i64 }
+        let _cmd = try { ir.read_str_bytes()? } catch { _ => { assert false; return } }
+        let _cwd = try { ir.read_str_bytes()? } catch { _ => { assert false; return } }
+        let _ses = try { ir.read_str_bytes()? } catch { _ => { assert false; return } }
+        let _hst = try { ir.read_str_bytes()? } catch { _ => { assert false; return } }
+
+        // Next byte MUST be explicit uint64 marker 0xcf for deleted_at = Some(42)
+        let del_pos = ir.pos()
+        assert inner_b[del_pos] == 0xcfu8
+        assert inner_b[del_pos + 7u64] == 0x00u8 && inner_b[del_pos + 8u64] == 0x2au8
+        let del_got = try { ir.read_int64()? } catch { _ => -1i64 }
+        assert del_got == 42i64
+
+        // Full round-trip decode
+        let dec_opt: Option<HistoryRecordEvent> = try { .Some(decode_history_event_msgpack(mp.view_of())?) } catch { _ => .None }
+        match dec_opt {
+            .Some(HistoryRecordEvent.Create { entry: got }) => {
+                assert got.id == "hist_small_ts_01"
+                assert got.timestamp == 1000i64
+                assert got.duration == 5i64
+                assert got.exit == 0i64
+                assert got.command == "echo hi"
+                assert got.deleted_at == .Some(42i64)
+                assert got.author == .Some("dev")
+                assert got.intent == .Some("test")
+                assert got.shell == .Some("bash")
+                assert got.author_kind == .Some(1i64)
+            },
+            _ => assert false,
+        }
+
+        // 3. Decoder also accepts compact fixint / uint16 encodings seamlessly
+        let compact_inner = msgpack.Writer.with_capacity(128u64)
+        let compact_prefix = std.bytes.Bytes.with_capacity(128u64)
+        compact_prefix.push_byte(0xcdu8)
+        compact_prefix.push_byte(0x00u8)
+        compact_prefix.push_byte(0x02u8)
+        try {
+            compact_inner.write_array_len(9u32)
+            compact_inner.write_str("compact_id")?
+            compact_inner.write_uint16(1000u16)
+            compact_inner.write_int64(7i64)
+            compact_inner.write_int64(0i64)
+            compact_inner.write_str("ls")?
+            compact_inner.write_str("/")?
+            compact_inner.write_str("s1")?
+            compact_inner.write_str("h1")?
+            compact_inner.write_uint8(42u8)
+        } catch { _ => assert false }
+        compact_prefix.push_bytes(compact_inner.view_of())
+        let compact_outer = msgpack.Writer.with_capacity(140u64)
+        try { compact_outer.write_bin(compact_prefix.view_of())? } catch { _ => assert false }
+        let compact_buf = std.bytes.Bytes.with_capacity(142u64)
+        compact_buf.push_byte(0xccu8)
+        compact_buf.push_byte(0x00u8)
+        compact_buf.push_bytes(compact_outer.view_of())
+        let cdec_opt: Option<HistoryRecordEvent> = try { .Some(decode_history_event_msgpack(compact_buf.view_of())?) } catch { _ => .None }
+        match cdec_opt {
+            .Some(HistoryRecordEvent.Create { entry: got }) => {
+                assert got.id == "compact_id"
+                assert got.timestamp == 1000i64
+                assert got.deleted_at == .Some(42i64)
+            },
+            _ => assert false,
+        }
+
+        // 4. Thread delete codec emits explicit 0xcf u64 and round-trips
+        let td_mp = try { encode_thread_delete_msgpack("thr_0194", 42i64)? } catch { _ => [] }
+        assert td_mp.len() == 21u64
+        assert td_mp[0] == 0xccu8 && td_mp[1] == 0x01u8 && td_mp[2] == 0x92u8
+        assert td_mp[12] == 0xcfu8 && td_mp[20] == 0x2au8
+        let td_dec: Option<ThreadDeleteRecord> = try { .Some(decode_thread_delete_msgpack(td_mp.view_of())?) } catch { _ => .None }
+        let .Some(td_got) = td_dec else { assert false; return }
+        assert td_got.thread_id == "thr_0194" && td_got.deleted_at == 42i64
+
+        // 5. Atuin 18.24.5 interop check for history Create with small timestamp & deleted_at
+        let atuin_bin = resolve_test_atuin_bin()
+        let has_atuin = try { std.sys.Fs.exists(atuin_bin)? } catch { std.sys.IoError { .. } => false }
+        if has_atuin {
+            let _ = SodiumNative.init()
+            let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-u64-interop")?) } catch { _ => .None }
+            let .Some(td) = td_opt else { assert false; return }
+            defer std.r#test.TempDir.close_quiet(move td)
+            let root = std.r#test.TempDir.path(td)
+            let data_dir = "${root}/data/atuin"
+            let cfg_dir = "${root}/config/atuin"
+            let cfg = Config {
+                config_dir: cfg_dir.clone(),
+                data_dir: data_dir.clone(),
+                db_path: "${data_dir}/history.db",
+                record_store_path: "${data_dir}/records.db",
+                meta_store_path: "${data_dir}/meta.db",
+                key_path: "${data_dir}/key",
+                session_path: "${data_dir}/session",
+                sync_address: "http://127.0.0.1:1",
+                search_mode: "fuzzy",
+                filter_mode: "global",
+                inline_height: 40u64,
+                style: "compact",
+                invert: false,
+                show_preview: true,
+                history_format: "{time}\t{command}\t{duration}",
+                strip_trailing_whitespace: true,
+                workspaces: true,
+                sync_records: true,
+                auto_sync: false,
+                exit_mode: "return-original",
+                timezone: "local",
+                history_filter: [],
+                cwd_filter: [],
+                bind_ctrl_r: true,
+                bind_up_arrow: true,
+            }
+            ensure_parent_dir("${cfg_dir}/config.toml")
+            ensure_parent_dir("${data_dir}/records.db")
+            let cfg_toml = "db_path = \"${data_dir}/history.db\"\nkey_path = \"${data_dir}/key\"\nsession_path = \"${data_dir}/session\"\nrecord_store_path = \"${data_dir}/records.db\"\nmeta_store_path = \"${data_dir}/meta.db\"\nlocal_timeout = 30.0\nauto_sync = false\nupdate_check = false\n[sync]\nrecords = true\n"
+            let _ = try { std.sys.write_text("${cfg_dir}/config.toml", cfg_toml)? } catch { _ => assert false }
+
+            let h_active = HistoryEntry {
+                id: uuid_v7_compact(),
+                timestamp: 1000i64,
+                duration: 12i64,
+                exit: 0i64,
+                command: "echo u64_interop_active",
+                cwd: "/tmp",
+                session: uuid_v7_compact(),
+                hostname: "box:dev",
+                deleted_at: .None,
+                author: .Some("dev"),
+                intent: .None,
+                shell: .Some("bash"),
+                author_kind: .None,
+            }
+            let h_deleted = HistoryEntry {
+                id: uuid_v7_compact(),
+                timestamp: 2000i64,
+                duration: 15i64,
+                exit: 0i64,
+                command: "echo u64_interop_deleted",
+                cwd: "/tmp",
+                session: uuid_v7_compact(),
+                hostname: "box:dev",
+                deleted_at: .Some(42i64),
+                author: .Some("dev"),
+                intent: .None,
+                shell: .Some("bash"),
+                author_kind: .None,
+            }
+            let _ = try { store_append_history_create(cfg, h_active)? } catch { _ => assert false }
+            let _ = try { store_append_history_create(cfg, h_deleted)? } catch { _ => assert false }
+
+            let (ok_v, ov, ev) = run_atuin_isolated(atuin_bin, root, ["store", "verify"])
+            if !atuin_verify_ok(ok_v, ov, ev) { io_println("atuin u64 store verify failed: stdout=${ov} stderr=${ev}") }
+            assert atuin_verify_ok(ok_v, ov, ev)
+
+            let (ok_rb, orb, erb) = run_atuin_isolated(atuin_bin, root, ["store", "rebuild", "history"])
+            if !ok_rb { io_println("atuin u64 rebuild history failed: stdout=${orb} stderr=${erb}") }
+            assert ok_rb
+        }
+    }
+}
+
+test "db: init_history_schema migrates legacy v1 history.db, drops idx_history_command_timestamp, preserves rows" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-mig")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let legacy_path = "${root}/legacy_history.db"
+
+        // 1. Seed a legacy v1 DB with ONLY the 8 original columns, 2 rows, and obsolete idx_history_command_timestamp
+        let raw_db = try { SqliteDb.open(legacy_path, false, true)? } catch { _ => { assert false; return } }
+        let _ = try {
+            raw_db.exec(
+                "CREATE TABLE history (
+                    id text primary key,
+                    timestamp integer not null,
+                    duration integer not null,
+                    exit integer not null,
+                    command text not null,
+                    cwd text not null,
+                    session text not null,
+                    hostname text not null,
+                    unique(timestamp, cwd, command)
+                );
+                CREATE INDEX idx_history_timestamp on history(timestamp);
+                CREATE INDEX idx_history_command_timestamp on history(command, timestamp);
+                INSERT INTO history(id, timestamp, duration, exit, command, cwd, session, hostname) VALUES
+                    ('leg1', 1700000001000000000, 1000, 0, 'echo legacy one', '/work', 's1', 'host:u'),
+                    ('leg2', 1700000002000000000, 2000, 1, 'git status', '/work', 's1', 'host:u');"
+            )?
+        } catch { _ => { raw_db.close(); assert false; return } }
+        raw_db.close()
+
+        // 2. Open via open_history_db -> runs init_history_schema migration
+        let db = try { open_history_db(legacy_path, false)? } catch { _ => { assert false; return } }
+        defer db.close()
+
+        // Verify all 5 new columns were added via ALTER TABLE
+        let has_del = false
+        let has_auth = false
+        let has_int = false
+        let has_sh = false
+        let has_ak = false
+        let col_cnt: i64 = 0i64
+        let cstmt = try { db.prepare("PRAGMA table_info(history)")? } catch { _ => { assert false; return } }
+        while (try { cstmt.step()? } catch { _ => false }) {
+            col_cnt += 1i64
+            let cn = cstmt.col_text(1i32)
+            if cn == "deleted_at" { has_del = true }
+            if cn == "author" { has_auth = true }
+            if cn == "intent" { has_int = true }
+            if cn == "shell" { has_sh = true }
+            if cn == "author_kind" { has_ak = true }
+        }
+        cstmt.finalize()
+        assert col_cnt == 13i64
+        assert has_del && has_auth && has_int && has_sh && has_ak
+
+        // Verify idx_history_command_timestamp was DROPPED and the 4 partial indexes + idx_history_timestamp exist
+        let has_cmd_idx = false
+        let has_ts_idx = false
+        let has_act_idx = false
+        let has_ses_idx = false
+        let has_cwd_idx = false
+        let has_hst_idx = false
+        let istmt = try { db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='history'")? } catch { _ => { assert false; return } }
+        while (try { istmt.step()? } catch { _ => false }) {
+            let iname = istmt.col_text(0i32)
+            if iname == "idx_history_command_timestamp" { has_cmd_idx = true }
+            if iname == "idx_history_timestamp" { has_ts_idx = true }
+            if iname == "idx_history_active_timestamp" { has_act_idx = true }
+            if iname == "idx_history_session_timestamp" { has_ses_idx = true }
+            if iname == "idx_history_cwd_timestamp" { has_cwd_idx = true }
+            if iname == "idx_history_hostname_timestamp" { has_hst_idx = true }
+        }
+        istmt.finalize()
+        assert !has_cmd_idx
+        assert has_ts_idx && has_act_idx && has_ses_idx && has_cwd_idx && has_hst_idx
+
+        // Verify _sqlx_migrations populated with all 12 entries
+        let mstmt = try { db.prepare("SELECT count(1) FROM _sqlx_migrations")? } catch { _ => { assert false; return } }
+        let mcnt: i64 = if (try { mstmt.step()? } catch { _ => false }) { mstmt.col_i64(0i32) } else { 0i64 }
+        mstmt.finalize()
+        assert mcnt == 12i64
+
+        // Verify existing 2 rows are intact
+        let cnt_before = try { history_count(db)? } catch { _ => -1i64 }
+        assert cnt_before == 2i64
+        let leg1_opt = try { history_load_by_id(db, "leg1")? } catch { _ => .None }
+        let .Some(leg1) = leg1_opt else { assert false; return }
+        assert leg1.command == "echo legacy one" && leg1.deleted_at.is_none() && leg1.author.is_none()
+
+        // Verify new 13-column history_save and history_load_compact succeed cleanly
+        let e3 = HistoryEntry {
+            id: "new3",
+            timestamp: 1700000003000000000i64,
+            duration: 3000i64,
+            exit: 0i64,
+            command: "blood check",
+            cwd: "/work",
+            session: "s2",
+            hostname: "host:u",
+            deleted_at: .None,
+            author: .Some("alice"),
+            intent: .Some("verify"),
+            shell: .Some("zsh"),
+            author_kind: .Some(1i64),
+        }
+        let _ = try { history_save(db, e3)? } catch { _ => assert false }
+        let cnt_after = try { history_count(db)? } catch { _ => -1i64 }
+        assert cnt_after == 3i64
+
+        let tbl = try { history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, true, 0u64)? } catch { _ => HistoryTable.empty() }
+        assert tbl.rows == 3u64
+        assert tbl.cmd_str(0u64) == "blood check"
+
+        // Idempotent second call on migrated DB
+        let _ = try { init_history_schema(db)? } catch { _ => assert false }
+        assert (try { history_count(db)? } catch { _ => -1i64 }) == 3i64
+
+        // 3. Fresh DB never creates idx_history_command_timestamp
+        let fresh_path = "${root}/fresh_history.db"
+        let fdb = try { open_history_db(fresh_path, false)? } catch { _ => { assert false; return } }
+        defer fdb.close()
+        let fchk = try { fdb.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_history_command_timestamp'")? } catch { _ => { assert false; return } }
+        let has_fresh_cmd_idx = try { fchk.step()? } catch { _ => true }
+        fchk.finalize()
+        assert !has_fresh_cmd_idx
+    }
+}
+
+test "store push/pull: current-host default, push --force DELETE /api/v0/store, pull --force local wipe" {
+    provide { std.sys.Host, OpenSslNative, SqliteNative, SodiumNative, SysNative, DaemonNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-sync-mock")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+
+        // Write a tiny isolated loopback-only HTTP Sync v2 mock server script
+        let srv_py = "${root}/mock_sync.py"
+        let port_file = "${root}/port.txt"
+        let log_file = "${root}/req.log"
+        let fail_del_flag = "${root}/fail_delete.flag"
+        let py_buf = std.bytes.Bytes.with_capacity(4096u64)
+        py_buf.push_str("import http.server, json, os, sys, urllib.parse\n")
+        py_buf.push_str("root = sys.argv[1]\n")
+        py_buf.push_str("port_file = os.path.join(root, 'port.txt')\n")
+        py_buf.push_str("log_file = os.path.join(root, 'req.log')\n")
+        py_buf.push_str("fail_del = os.path.join(root, 'fail_delete.flag')\n")
+        py_buf.push_str("store = []\n")
+        py_buf.push_str("class H(http.server.BaseHTTPRequestHandler):\n")
+        py_buf.push_str("    def log_message(self, fmt, *args): pass\n")
+        py_buf.push_str("    def rec_log(self, line):\n")
+        py_buf.push_str("        with open(log_file, 'a') as f: f.write(line + '\\n')\n")
+        py_buf.push_str("    def send_json(self, code, obj):\n")
+        py_buf.push_str("        b = json.dumps(obj).encode()\n")
+        py_buf.push_str("        self.send_response(code)\n")
+        py_buf.push_str("        self.send_header('Content-Type', 'application/json')\n")
+        py_buf.push_str("        self.send_header('Content-Length', str(len(b)))\n")
+        py_buf.push_str("        self.end_headers()\n")
+        py_buf.push_str("        self.wfile.write(b)\n")
+        py_buf.push_str("    def do_DELETE(self):\n")
+        py_buf.push_str("        auth = self.headers.get('Authorization', '')\n")
+        py_buf.push_str("        self.rec_log(f'DELETE {self.path} {auth}')\n")
+        py_buf.push_str("        if os.path.exists(fail_del):\n")
+        py_buf.push_str("            self.send_json(500, {'reason': 'forced delete error'})\n")
+        py_buf.push_str("            return\n")
+        py_buf.push_str("        if self.path == '/api/v0/store':\n")
+        py_buf.push_str("            store.clear()\n")
+        py_buf.push_str("            self.send_json(200, {'deleted': True})\n")
+        py_buf.push_str("            return\n")
+        py_buf.push_str("        self.send_json(404, {'reason': 'not found'})\n")
+        py_buf.push_str("    def do_GET(self):\n")
+        py_buf.push_str("        auth = self.headers.get('Authorization', '')\n")
+        py_buf.push_str("        self.rec_log(f'GET {self.path} {auth}')\n")
+        py_buf.push_str("        u = urllib.parse.urlparse(self.path)\n")
+        py_buf.push_str("        if u.path == '/api/v0/record':\n")
+        py_buf.push_str("            hosts = {}\n")
+        py_buf.push_str("            for r in store:\n")
+        py_buf.push_str("                h = r['host']['id'] if isinstance(r['host'], dict) else r['host']\n")
+        py_buf.push_str("                t = r['tag']\n")
+        py_buf.push_str("                hosts.setdefault(h, {})\n")
+        py_buf.push_str("                hosts[h][t] = max(hosts[h].get(t, -1), r['idx'])\n")
+        py_buf.push_str("            self.send_json(200, {'hosts': hosts})\n")
+        py_buf.push_str("            return\n")
+        py_buf.push_str("        if u.path == '/api/v0/record/next':\n")
+        py_buf.push_str("            qs = urllib.parse.parse_qs(u.query)\n")
+        py_buf.push_str("            qh = qs.get('host', [''])[0]\n")
+        py_buf.push_str("            qt = qs.get('tag', [''])[0]\n")
+        py_buf.push_str("            qs_start = int(qs.get('start', ['0'])[0])\n")
+        py_buf.push_str("            qs_count = int(qs.get('count', ['100'])[0])\n")
+        py_buf.push_str("            matched = []\n")
+        py_buf.push_str("            for r in store:\n")
+        py_buf.push_str("                h = r['host']['id'] if isinstance(r['host'], dict) else r['host']\n")
+        py_buf.push_str("                if h == qh and r['tag'] == qt and r['idx'] >= qs_start:\n")
+        py_buf.push_str("                    matched.append(r)\n")
+        py_buf.push_str("            matched.sort(key=lambda x: x['idx'])\n")
+        py_buf.push_str("            self.send_json(200, matched[:qs_count])\n")
+        py_buf.push_str("            return\n")
+        py_buf.push_str("        self.send_json(404, {})\n")
+        py_buf.push_str("    def do_POST(self):\n")
+        py_buf.push_str("        auth = self.headers.get('Authorization', '')\n")
+        py_buf.push_str("        n = int(self.headers.get('Content-Length', '0'))\n")
+        py_buf.push_str("        body = self.rfile.read(n).decode() if n > 0 else '[]'\n")
+        py_buf.push_str("        recs = json.loads(body)\n")
+        py_buf.push_str("        tags_hosts = ','.join(f\"{(r['host']['id'] if isinstance(r['host'], dict) else r['host'])}:{r['tag']}:{r['idx']}\" for r in recs)\n")
+        py_buf.push_str("        self.rec_log(f'POST {self.path} {auth} [{tags_hosts}]')\n")
+        py_buf.push_str("        if self.path == '/api/v0/record':\n")
+        py_buf.push_str("            store.extend(recs)\n")
+        py_buf.push_str("            self.send_json(200, {'ok': True})\n")
+        py_buf.push_str("            return\n")
+        py_buf.push_str("        self.send_json(404, {})\n")
+        py_buf.push_str("srv = http.server.HTTPServer(('127.0.0.1', 0), H)\n")
+        py_buf.push_str("with open(port_file, 'w') as f: f.write(str(srv.server_address[1]))\n")
+        py_buf.push_str("srv.serve_forever()\n")
+        let py_code = try { py_buf.to_str()? } catch { _ => "" }
+        let _ = try { std.sys.write_text(srv_py, py_code)? } catch { _ => { assert false; return } }
+
+        let cmd = std.sys.command("python3")
+        std.sys.arg(mut cmd, srv_py)
+        std.sys.arg(mut cmd, root)
+        let opts = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            own_group: false,
+            reset_sigpipe: true,
+            detached: false,
+        }
+        let srv_opt: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(cmd, opts)?) } catch { _ => .None }
+        let .Some(srv) = srv_opt else { assert false; return }
+        defer std.sys.IoChild.abort(move srv)
+
+        // Wait up to 3s for loopback server port file
+        let port_str = ""
+        for _w in 0i32..60i32 {
+            let p_opt: Option<str> = try { .Some(std.sys.Fs.read_text(port_file)?) } catch { _ => .None }
+            if p_opt is .Some(ps) {
+                let tr = ps.trim()
+                if tr.len() > 0u64 { port_str = tr; break }
+            }
+            DaemonNative.sleep_ms(50i64)
+        }
+        assert port_str.len() > 0u64
+
+        let cfg = make_test_config(root)
+        cfg.sync_address = "http://127.0.0.1:${port_str}"
+        let _ = try { write_session_token(cfg, "tok_test")? } catch { _ => assert false }
+
+        // Seed 2 records on current host (history + kv) and 1 record on a foreign host (history)
+        let cur_host = try { resolve_host_id_fast(cfg)? } catch { _ => "" }
+        assert cur_host.len() == 36u64
+        let foreign_host = "0194ffff-0000-7000-8000-000000000099"
+        assert foreign_host != cur_host
+
+        let key = try { load_or_create_key(cfg.key_path)? } catch { _ => [0u8; 32] }
+        let mp_kv = try { encode_kv_msgpack("default", "k1", .Some("v1"))? } catch { _ => [] }
+        let mp_hd = try { encode_history_delete_msgpack("hist_id_1")? } catch { _ => [] }
+
+        let rdb = try { open_records_db(cfg.record_store_path, false)? } catch { _ => { assert false; return } }
+        let r_cur_h = try { encrypt_store_record(uuid_v7_hyphenated(), 0i64, cur_host, "history", 1000i64, "v2", mp_hd.view_of(), key[0..32])? } catch { _ => { rdb.close(); assert false; return } }
+        let r_cur_k = try { encrypt_store_record(uuid_v7_hyphenated(), 0i64, cur_host, "kv", 1001i64, "v1", mp_kv.view_of(), key[0..32])? } catch { _ => { rdb.close(); assert false; return } }
+        let r_for_h = try { encrypt_store_record(uuid_v7_hyphenated(), 0i64, foreign_host, "history", 1002i64, "v2", mp_hd.view_of(), key[0..32])? } catch { _ => { rdb.close(); assert false; return } }
+        let _ = try { store_insert_record(rdb, r_cur_h)? } catch { _ => assert false }
+        let _ = try { store_insert_record(rdb, r_cur_k)? } catch { _ => assert false }
+        let _ = try { store_insert_record(rdb, r_for_h)? } catch { _ => assert false }
+        rdb.close()
+
+        // (A) Default `store push` (no --host, no --force) MUST push ONLY current host, NOT foreign host, and NOT DELETE
+        let rc_push_def = cmd_store_full(cfg, ["batuin", "store", "push"])
+        assert rc_push_def == 0u8
+        let log_a = try { std.sys.Fs.read_text(log_file)? } catch { _ => "" }
+        assert !log_a.contains("DELETE /api/v0/store")
+        assert log_a.contains("POST /api/v0/record Token tok_test [${cur_host}:history:0]")
+        assert log_a.contains("POST /api/v0/record Token tok_test [${cur_host}:kv:0]")
+        assert !log_a.contains(foreign_host)
+
+        // (B) `store push --force` MUST fail cleanly if DELETE /api/v0/store returns non-2xx (and NOT upload anything)
+        let _ = try { std.sys.write_text(log_file, "")? } catch { _ => () }
+        let _ = try { std.sys.write_text(fail_del_flag, "1")? } catch { _ => () }
+        let fail_err = try {
+            let _ = store_push_records_opts(cfg, "tok_test", .Some("kv"), .Some(cur_host.clone()), true, 1i64)?
+            ""
+        } catch {
+            SyncError { message } => message,
+        }
+        assert fail_err.contains("DELETE /api/v0/store") && fail_err.contains("500")
+        let log_b = try { std.sys.Fs.read_text(log_file)? } catch { _ => "" }
+        assert log_b.contains("DELETE /api/v0/store Token tok_test")
+        assert !log_b.contains("POST /api/v0/record")
+
+        // (C) `store push --force --page 1` overrides host & tag filters, calls DELETE /api/v0/store FIRST, then pushes ALL hosts & ALL tags
+        let _ = try { std.sys.Fs.remove(fail_del_flag)? } catch { _ => () }
+        let _ = try { std.sys.write_text(log_file, "")? } catch { _ => () }
+        let rc_push_force = cmd_store_full(cfg, ["batuin", "store", "push", "--tag", "kv", "--host", cur_host.clone(), "--force", "--page", "1"])
+        assert rc_push_force == 0u8
+        let log_c = try { std.sys.Fs.read_text(log_file)? } catch { _ => "" }
+        let lines_c = log_c.trim().split("\n")
+        assert lines_c.len() == 4u64
+        assert lines_c[0] == "DELETE /api/v0/store Token tok_test"
+        assert log_c.contains("${cur_host}:history:0")
+        assert log_c.contains("${cur_host}:kv:0")
+        assert log_c.contains("${foreign_host}:history:0")
+
+        // (D) `store pull --force --page 1` wipes local `store` (removing stale local-only record) & clears `last_sync_time` before pulling
+        let stale_host = "0194eeee-0000-7000-8000-000000000088"
+        let rdb2 = try { open_records_db(cfg.record_store_path, false)? } catch { _ => { assert false; return } }
+        let r_stale = try { encrypt_store_record(uuid_v7_hyphenated(), 0i64, stale_host, "kv", 1005i64, "v1", mp_kv.view_of(), key[0..32])? } catch { _ => { rdb2.close(); assert false; return } }
+        let _ = try { store_insert_record(rdb2, r_stale)? } catch { _ => assert false }
+        rdb2.close()
+
+        let mdb = try { open_meta_db(cfg.meta_store_path, false)? } catch { _ => { assert false; return } }
+        let _ = try { meta_set(mdb, "last_sync_time", "1700000000")? } catch { _ => assert false }
+        mdb.close()
+        assert read_last_sync_time_secs(cfg) == 1700000000i64
+
+        let _ = try { std.sys.write_text(log_file, "")? } catch { _ => () }
+        let rc_pull_force = cmd_store_full(cfg, ["batuin", "store", "pull", "--force", "--page", "1"])
+        assert rc_pull_force == 0u8
+        assert read_last_sync_time_secs(cfg) == 0i64
+
+        let rdb3 = try { open_records_db(cfg.record_store_path, true)? } catch { _ => { assert false; return } }
+        let pulled_recs = try { store_load_all(rdb3, .None)? } catch { _ => [] }
+        rdb3.close()
+        assert pulled_recs.len() == 3u64
+        for pr in pulled_recs {
+            assert pr.host != stale_host
+        }
+        let log_d = try { std.sys.Fs.read_text(log_file)? } catch { _ => "" }
+        assert log_d.contains("count=1")
+
+        // (E) `store pull --tag kv --page 1` pulls ONLY the `kv` tag
+        let rdb4 = try { open_records_db(cfg.record_store_path, false)? } catch { _ => { assert false; return } }
+        let _ = try { store_delete_all(rdb4)? } catch { _ => assert false }
+        rdb4.close()
+        let rc_pull_tag = cmd_store_full(cfg, ["batuin", "store", "pull", "--tag", "kv", "--page", "1"])
+        assert rc_pull_tag == 0u8
+        let rdb5 = try { open_records_db(cfg.record_store_path, true)? } catch { _ => { assert false; return } }
+        let kv_only = try { store_load_all(rdb5, .None)? } catch { _ => [] }
+        rdb5.close()
+        assert kv_only.len() == 1u64 && kv_only[0].tag == "kv"
+    }
+}
