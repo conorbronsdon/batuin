@@ -1,0 +1,796 @@
+/// Round 2 Track C isolated tests:
+/// - P1 #8: Atuin Sync v1 Protocol Fallback (libsodium XSalsa20-Poly1305 secretbox + HTTP round-trip)
+/// - P1 #9: Atuin `daemon.sock` gRPC / HTTP/2 (h2c) / Protobuf Compatibility Layer & protocol auto-detection
+/// Strictly isolated in `std.r#test.TempDir` — NEVER touches `~/.local/share/atuin/*` or real sockets.
+namespace batuin
+
+priv fn r2c_make_config(root: str, sync_records: bool) -> Config {
+    let cfg = Config.default_with_dirs("${root}/config", "${root}/data")
+    cfg.sync_records = sync_records
+    cfg.auto_sync = false
+    cfg.sync_address = "http://127.0.0.1:1"
+    cfg
+}
+
+priv fn r2c_read_fd_line(fd: i32, timeout_ms: i32) -> Option<str> needs { DaemonNative } {
+    let cap: u64 = 65536u64
+    let buf: Vec<u8> = Vec.with_capacity(cap)
+    for _i in 0u64..cap { buf.push(0u8) }
+    let n: u64 = 0u64
+    let rc = DaemonNative.fd_read_line(fd, mut buf.items.slice_mut(0u64, cap), timeout_ms, mut n)
+    if rc != 1i32 { return .None }
+    buf.truncate(n)
+    let s = try { std.text.from_utf8(buf)? } catch { std.Malformed { .. } => return .None }
+    .Some(s)
+}
+
+// ---------- 1. Sync v1 libsodium XSalsa20-Poly1305 crypto tests ----------
+
+test "r2c sync_v1: libsodium secretbox encrypt/decrypt round-trip, tamper & wrong-key rejection, JSON envelope" {
+    provide { std.sys.Host, SodiumNative, DaemonNative } {
+        let _ = SodiumNative.init()
+        let key1 = try { sodium_random_32()? } catch { _ => [1u8; 32] }
+        let key2 = try { sodium_random_32()? } catch { _ => [2u8; 32] }
+
+        let entry = HistoryEntry {
+            id: "0194abc1000070008000000000000011",
+            timestamp: 1_735_123_456_789_000_000i64,
+            duration: 42_500_000i64,
+            exit: 0i64,
+            command: "git log --graph --oneline -n 10",
+            cwd: "/workspace/batuin",
+            session: "0194abc1000070008000000000000022",
+            hostname: "devbox:minpeter",
+            deleted_at: .None,
+            author: .Some("minpeter"),
+            intent: .Some("inspect commits"),
+            shell: .Some("zsh"),
+            author_kind: .Some(0i64),
+        }
+
+        // Round-trip encrypt & decrypt
+        let blob1 = try { sync_v1_encrypt_entry(entry, key1[0..32])? } catch { _ => "" }
+        let blob2 = try { sync_v1_encrypt_entry(entry, key1[0..32])? } catch { _ => "" }
+        assert blob1.len() > 40u64
+        assert blob2.len() > 40u64
+        // Distinct 24-byte random nonces must yield distinct ciphertexts
+        assert blob1 != blob2
+
+        let dec_opt: Option<HistoryEntry> = try { .Some(sync_v1_decrypt_entry(blob1, key1[0..32])?) } catch { _ => .None }
+        let .Some(dec) = dec_opt else { assert false; return }
+        assert dec.id == entry.id
+        assert dec.timestamp == entry.timestamp
+        assert dec.duration == entry.duration
+        assert dec.exit == entry.exit
+        assert dec.command == entry.command
+        assert dec.cwd == entry.cwd
+        assert dec.session == entry.session
+        assert dec.hostname == entry.hostname
+        assert dec.author == .Some("minpeter")
+        assert dec.intent == .Some("inspect commits")
+        assert dec.shell == .Some("zsh")
+        assert dec.author_kind == .Some(0i64)
+
+        // Cross-verify bit-for-bit interop: real libsodium `crypto_secretbox_open_easy` decrypts our `sync_v1_encrypt_entry` output
+        let raw_opt1: Option<Vec<u8>> = try { .Some(base64_decode_any(blob1)?) } catch { _ => .None }
+        let .Some(raw1) = raw_opt1 else { assert false; return }
+        let r1_opt: Option<msgpack.Reader> = try { .Some(msgpack.Reader.new(raw1.view_of())?) } catch { _ => .None }
+        let .Some(r1) = r1_opt else { assert false; return }
+        let arr_n = try { r1.read_array_len()? } catch { _ => 0u32 }
+        assert arr_n == 2u32
+        let ct_vec: Vec<u8> = []
+        {
+            let ct_bin = try { r1.read_bin()? } catch { _ => [] }
+            for i in 0u64..ct_bin.len() { ct_vec.push(ct_bin[i]) }
+        }
+        let nonce_vec: Vec<u8> = []
+        {
+            let nonce_bin = try { r1.read_bin()? } catch { _ => [] }
+            for i in 0u64..nonce_bin.len() { nonce_vec.push(nonce_bin[i]) }
+        }
+        assert nonce_vec.len() == 24u64
+        assert ct_vec.len() > 16u64
+        let pt_cap = ct_vec.len() - 16u64
+        let pt_sodium: Vec<u8> = Vec.with_capacity(pt_cap)
+        for _i in 0u64..pt_cap { pt_sodium.push(0u8) }
+        let pt_sodium_len: u64 = 0u64
+        let open_rc = DaemonNative.secretbox_open_easy(mut pt_sodium.items.slice_mut(0u64, pt_cap), mut pt_sodium_len, ct_vec.view_of(), nonce_vec.view_of(), key1[0..32])
+        assert open_rc == 0i32
+        assert pt_sodium_len == pt_cap
+        // Verify decrypted MessagePack bytes contain the exact command substring
+        let needle: [u8] = "git log --graph --oneline -n 10"
+        let found_cmd = false
+        if pt_sodium_len >= needle.len() {
+            let max_i = pt_sodium_len - needle.len()
+            for i in 0u64..(max_i + 1u64) {
+                let m = true
+                for j in 0u64..needle.len() {
+                    if pt_sodium[i + j] != needle[j] { m = false; break }
+                }
+                if m { found_cmd = true; break }
+            }
+        }
+        assert found_cmd
+
+        // Wrong key must fail authentication
+        let wrong_key_ok = try {
+            let _ = sync_v1_decrypt_entry(blob1, key2[0..32])?
+            true
+        } catch { _ => false }
+        assert !wrong_key_ok
+
+        // Flip 1 bit in decoded ciphertext -> secretbox_open_easy MUST reject tamper
+        let raw_opt: Option<Vec<u8>> = try { .Some(base64_decode_any(blob1)?) } catch { _ => .None }
+        let .Some(raw) = raw_opt else { assert false; return }
+        assert raw.len() > 30u64
+        raw[10] = raw[10] ^ 0x01u8
+        let tampered_blob = base64_std_encode(raw.view_of())
+        let tamper_ok = try {
+            let _ = sync_v1_decrypt_entry(tampered_blob, key1[0..32])?
+            true
+        } catch { _ => false }
+        assert !tamper_ok
+
+        // JSON envelope {"data":"<b64>","nonce":"<b64>"} encrypted by real libsodium `crypto_secretbox_easy`
+        let json_pt = "{\"id\":\"v1_json_1\",\"timestamp\":\"2025-01-02T03:04:05Z\",\"duration\":1500,\"exit\":2,\"command\":\"ls -la\",\"cwd\":\"/tmp\",\"session\":\"s_json\",\"hostname\":\"box:u\"}"
+        let json_pt_b: [u8] = json_pt
+        let nonce_j: [u8; 24] = [7u8; 24]
+        let cap_j = json_pt_b.len() + 16u64
+        let ct_j: Vec<u8> = Vec.with_capacity(cap_j)
+        for _i in 0u64..cap_j { ct_j.push(0u8) }
+        let ct_j_len: u64 = 0u64
+        let sbox_rc = DaemonNative.secretbox_easy(mut ct_j.items.slice_mut(0u64, cap_j), mut ct_j_len, json_pt_b, nonce_j[0..24], key1[0..32])
+        assert sbox_rc == 0i32
+        ct_j.truncate(ct_j_len)
+        let json_env = "{\"data\":\"${base64_std_encode(ct_j.view_of())}\",\"nonce\":\"${base64_std_encode(nonce_j[0..24])}\"}"
+        let dec_j_opt: Option<HistoryEntry> = try { .Some(sync_v1_decrypt_entry(json_env, key1[0..32])?) } catch { _ => .None }
+        let .Some(dec_j) = dec_j_opt else { assert false; return }
+        assert dec_j.id == "v1_json_1"
+        assert dec_j.command == "ls -la"
+        assert dec_j.exit == 2i64
+        assert dec_j.duration == 1500i64
+        assert dec_j.timestamp > 1_735_000_000_000_000_000i64
+    }
+}
+
+// ---------- 2. Sync v1 full HTTP round-trip against isolated loopback mock server ----------
+
+test "r2c sync_v1: GET /sync/count, paginated GET /sync/history, POST /sync/history, incremental & force sync" {
+    provide { std.sys.Host, OpenSslNative, SqliteNative, SodiumNative, SysNative, DaemonNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-sync-v1")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+
+        let cfg = r2c_make_config(root, false)
+        let key = try { load_or_create_key(cfg.key_path)? } catch { _ => [0u8; 32] }
+        let _ = try { write_session_token(cfg, "tok_v1_secret")? } catch { _ => assert false }
+
+        // Pre-encrypt 2 remote entries that the mock server will serve across 2 pages (page=0 and page=1)
+        let remote1 = HistoryEntry {
+            id: "rem_v1_001",
+            timestamp: 1_735_000_100_000_000_000i64,
+            duration: 10_000_000i64,
+            exit: 0i64,
+            command: "echo from_remote_page_0",
+            cwd: "/remote/p0",
+            session: "s_rem",
+            hostname: "srv1:alice",
+            deleted_at: .None,
+            author: .Some("alice"),
+            intent: .None,
+            shell: .Some("bash"),
+            author_kind: .None,
+        }
+        let remote2 = HistoryEntry {
+            id: "rem_v1_002",
+            timestamp: 1_735_000_200_000_000_000i64,
+            duration: 20_000_000i64,
+            exit: 1i64,
+            command: "cargo test --workspace",
+            cwd: "/remote/p1",
+            session: "s_rem",
+            hostname: "srv1:alice",
+            deleted_at: .None,
+            author: .Some("alice"),
+            intent: .None,
+            shell: .Some("bash"),
+            author_kind: .None,
+        }
+        let rem_blob1 = try { sync_v1_encrypt_entry(remote1, key[0..32])? } catch { _ => "" }
+        let rem_blob2 = try { sync_v1_encrypt_entry(remote2, key[0..32])? } catch { _ => "" }
+        assert rem_blob1.len() > 20u64 && rem_blob2.len() > 20u64
+
+        let seed_file = "${root}/remote_seed.json"
+        let seed_json = "{\"pages\": [[\"${rem_blob1}\"], [\"${rem_blob2}\"]]}"
+        let _ = try { std.sys.write_text(seed_file, seed_json)? } catch { _ => { assert false; return } }
+
+        let srv_py = "${root}/mock_sync_v1.py"
+        let port_file = "${root}/port.txt"
+        let log_file = "${root}/req.log"
+        let uploads_file = "${root}/uploads.json"
+        let py = std.bytes.Bytes.with_capacity(4096u64)
+        py.push_str("import http.server, json, os, sys, urllib.parse\n")
+        py.push_str("root = sys.argv[1]\n")
+        py.push_str("with open(os.path.join(root, 'remote_seed.json')) as f:\n")
+        py.push_str("    pages = json.load(f)['pages']\n")
+        py.push_str("uploads = []\n")
+        py.push_str("def log_req(s):\n")
+        py.push_str("    with open(os.path.join(root, 'req.log'), 'a') as f: f.write(s + '\\n')\n")
+        py.push_str("def save_uploads():\n")
+        py.push_str("    with open(os.path.join(root, 'uploads.json'), 'w') as f: json.dump(uploads, f)\n")
+        py.push_str("class H(http.server.BaseHTTPRequestHandler):\n")
+        py.push_str("    def log_message(self, fmt, *args): pass\n")
+        py.push_str("    def send_json(self, code, obj):\n")
+        py.push_str("        b = json.dumps(obj).encode()\n")
+        py.push_str("        self.send_response(code)\n")
+        py.push_str("        self.send_header('Content-Type', 'application/json')\n")
+        py.push_str("        self.send_header('Content-Length', str(len(b)))\n")
+        py.push_str("        self.end_headers()\n")
+        py.push_str("        self.wfile.write(b)\n")
+        py.push_str("    def do_GET(self):\n")
+        py.push_str("        auth = self.headers.get('Authorization', '')\n")
+        py.push_str("        log_req(f'GET {self.path} {auth}')\n")
+        py.push_str("        if auth != 'Token tok_v1_secret':\n")
+        py.push_str("            self.send_json(401, {'error': 'unauthorized'})\n")
+        py.push_str("            return\n")
+        py.push_str("        u = urllib.parse.urlparse(self.path)\n")
+        py.push_str("        if u.path == '/sync/count':\n")
+        py.push_str("            total = sum(len(p) for p in pages) + len(uploads)\n")
+        py.push_str("            self.send_json(200, total)\n")
+        py.push_str("            return\n")
+        py.push_str("        if u.path == '/sync/history':\n")
+        py.push_str("            qs = urllib.parse.parse_qs(u.query)\n")
+        py.push_str("            page = int(qs.get('page', ['0'])[0])\n")
+        py.push_str("            items = pages[page] if page < len(pages) else []\n")
+        py.push_str("            self.send_json(200, {'history': items})\n")
+        py.push_str("            return\n")
+        py.push_str("        self.send_json(404, {'error': 'not found'})\n")
+        py.push_str("    def do_POST(self):\n")
+        py.push_str("        auth = self.headers.get('Authorization', '')\n")
+        py.push_str("        n = int(self.headers.get('Content-Length', '0'))\n")
+        py.push_str("        body = self.rfile.read(n).decode() if n > 0 else '[]'\n")
+        py.push_str("        log_req(f'POST {self.path} {auth} len={n}')\n")
+        py.push_str("        if auth != 'Token tok_v1_secret':\n")
+        py.push_str("            self.send_json(401, {'error': 'unauthorized'})\n")
+        py.push_str("            return\n")
+        py.push_str("        if self.path == '/sync/history':\n")
+        py.push_str("            arr = json.loads(body)\n")
+        py.push_str("            uploads.extend(arr)\n")
+        py.push_str("            save_uploads()\n")
+        py.push_str("            self.send_json(200, {'ok': True, 'count': len(arr)})\n")
+        py.push_str("            return\n")
+        py.push_str("        self.send_json(404, {'error': 'not found'})\n")
+        py.push_str("srv = http.server.HTTPServer(('127.0.0.1', 0), H)\n")
+        py.push_str("with open(os.path.join(root, 'port.txt'), 'w') as f: f.write(str(srv.server_address[1]))\n")
+        py.push_str("srv.serve_forever()\n")
+        let py_str = try { py.to_str()? } catch { _ => "" }
+        let _ = try { std.sys.write_text(srv_py, py_str)? } catch { _ => { assert false; return } }
+
+        let cmd = std.sys.command("python3")
+        std.sys.arg(mut cmd, srv_py)
+        std.sys.arg(mut cmd, root)
+        let opts = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            own_group: false,
+            reset_sigpipe: true,
+            detached: false,
+        }
+        let srv_opt: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(cmd, opts)?) } catch { _ => .None }
+        let .Some(srv) = srv_opt else { assert false; return }
+        defer std.sys.IoChild.abort(move srv)
+
+        let port_str = ""
+        for _w in 0i32..60i32 {
+            let p_opt: Option<str> = try { .Some(std.sys.Fs.read_text(port_file)?) } catch { _ => .None }
+            if p_opt is .Some(ps) {
+                let tr = ps.trim()
+                if tr.len() > 0u64 { port_str = tr; break }
+            }
+            DaemonNative.sleep_ms(50i64)
+        }
+        assert port_str.len() > 0u64
+        cfg.sync_address = "http://127.0.0.1:${port_str}"
+
+        // Seed 2 local history entries in isolated history.db
+        let hdb = try { open_history_db(cfg.db_path, false)? } catch { _ => { assert false; return } }
+        let local1 = HistoryEntry {
+            id: "loc_v1_001",
+            timestamp: 1_735_000_300_000_000_000i64,
+            duration: 5_000_000i64,
+            exit: 0i64,
+            command: "blood check --all-errors",
+            cwd: "/local/work",
+            session: "s_loc",
+            hostname: "workstation:minpeter",
+            deleted_at: .None,
+            author: .Some("minpeter"),
+            intent: .None,
+            shell: .Some("zsh"),
+            author_kind: .None,
+        }
+        let local2 = HistoryEntry {
+            id: "loc_v1_002",
+            timestamp: 1_735_000_400_000_000_000i64,
+            duration: 8_000_000i64,
+            exit: 0i64,
+            command: "blood test",
+            cwd: "/local/work",
+            session: "s_loc",
+            hostname: "workstation:minpeter",
+            deleted_at: .None,
+            author: .Some("minpeter"),
+            intent: .None,
+            shell: .Some("zsh"),
+            author_kind: .None,
+        }
+        let _ = try { history_save(hdb, local1)? } catch { _ => assert false }
+        let _ = try { history_save(hdb, local2)? } catch { _ => assert false }
+        hdb.close()
+
+        // Verify auto_sync check allows sync_records == false
+        cfg.auto_sync = true
+        assert should_auto_sync(cfg, 1_800_000_000i64)
+
+        // (A) run_sync(cfg, false) MUST dispatch to Sync v1 when cfg.sync_records == false
+        let rc = run_sync(cfg, false)
+        assert rc == 0u8
+
+        // Verify last_sync_time was recorded
+        let synced_at = read_last_sync_time_secs(cfg)
+        assert synced_at > 1_700_000_000i64
+
+        // Verify HTTP traffic hit Sync v1 endpoints (and NOT Sync v2 /api/v0/record)
+        let req_log = try { std.sys.Fs.read_text(log_file)? } catch { _ => "" }
+        assert req_log.contains("GET /sync/count Token tok_v1_secret")
+        assert req_log.contains("GET /sync/history?sync_ts=")
+        assert req_log.contains("&page=0")
+        assert req_log.contains("&page=1")
+        assert req_log.contains("POST /sync/history Token tok_v1_secret")
+        assert !req_log.contains("/api/v0/record")
+
+        // Verify local history.db now has all 4 entries (2 local + 2 downloaded remote)
+        let hdb2 = try { open_history_db(cfg.db_path, true)? } catch { _ => { assert false; return } }
+        let total_rows = try { history_count(hdb2)? } catch { _ => -1i64 }
+        assert total_rows == 4i64
+        let got_rem1 = try { history_load_by_id(hdb2, "rem_v1_001")? } catch { _ => .None }
+        let got_rem2 = try { history_load_by_id(hdb2, "rem_v1_002")? } catch { _ => .None }
+        hdb2.close()
+        let .Some(r1) = got_rem1 else { assert false; return }
+        let .Some(r2) = got_rem2 else { assert false; return }
+        assert r1.command == "echo from_remote_page_0"
+        assert r2.command == "cargo test --workspace" && r2.exit == 1i64
+
+        // Verify uploaded JSON entries on server decrypt cleanly back to our local entries
+        let up_txt = try { std.sys.Fs.read_text(uploads_file)? } catch { _ => "" }
+        let up_val_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(up_txt)?) } catch { _ => .None }
+        let .Some(up_val) = up_val_opt else { assert false; return }
+        match up_val {
+            std.json.Value.List { items } => {
+                assert items.len() == 2u64
+                let u0 = items.get(0u64)
+                let u0_id = match u0.get_view("id") { .Some(v) => v.as_str() ?? "", .None => "" }
+                let u0_host = match u0.get_view("hostname") { .Some(v) => v.as_str() ?? "", .None => "" }
+                let u0_ts = match u0.get_view("timestamp") { .Some(v) => v.as_str() ?? "", .None => "" }
+                let u0_data = match u0.get_view("data") { .Some(v) => v.as_str() ?? "", .None => "" }
+                assert u0_id == "loc_v1_001"
+                assert u0_host == "workstation:minpeter"
+                assert u0_ts.contains("T") && u0_ts.ends_with("Z")
+                let dec_u0_opt: Option<HistoryEntry> = try { .Some(sync_v1_decrypt_entry(u0_data, key[0..32])?) } catch { _ => .None }
+                let .Some(dec_u0) = dec_u0_opt else { assert false; return }
+                assert dec_u0.command == "blood check --all-errors"
+            },
+            _ => assert false,
+        }
+
+        // (B) Incremental sync uploads ONLY entries newer than `last_sync_time`
+        let hdb3 = try { open_history_db(cfg.db_path, false)? } catch { _ => { assert false; return } }
+        let newer_ts = (synced_at + 60i64) * 1_000_000_000i64
+        let local3 = HistoryEntry {
+            id: "loc_v1_003",
+            timestamp: newer_ts,
+            duration: 3_000_000i64,
+            exit: 0i64,
+            command: "echo incremental_only",
+            cwd: "/local/work",
+            session: "s_loc",
+            hostname: "workstation:minpeter",
+            deleted_at: .None,
+            author: .Some("minpeter"),
+            intent: .None,
+            shell: .Some("zsh"),
+            author_kind: .None,
+        }
+        let _ = try { history_save(hdb3, local3)? } catch { _ => assert false }
+        hdb3.close()
+
+        let sum_inc_opt: Option<SyncV1Summary> = try { .Some(sync_v1_execute(cfg, "tok_v1_secret", false)?) } catch { _ => .None }
+        let .Some(sum_inc) = sum_inc_opt else { assert false; return }
+        assert sum_inc.remote_count == 4i64
+        assert sum_inc.uploaded == 1u64
+        assert sum_inc.downloaded == 2u64
+
+        // (C) Force sync uploads all local entries (excluding remote downloaded IDs)
+        let sum_force_opt: Option<SyncV1Summary> = try { .Some(sync_v1_execute(cfg, "tok_v1_secret", true)?) } catch { _ => .None }
+        let .Some(sum_force) = sum_force_opt else { assert false; return }
+        assert sum_force.uploaded == 3u64
+    }
+}
+
+// ---------- 3. Protobuf wire encode/decode & gRPC/HPACK codec unit tests ----------
+
+test "r2c daemon_grpc: Protobuf wire encode/decode for StartHistory, EndHistory, Status, Search, TailHistory" {
+    // StartHistoryRequest / Response
+    let sreq = PbStartHistoryRequest {
+        command: "git status -sb",
+        cwd: "/repo/batuin",
+        hostname: "dev:peter",
+        session: "sess_01",
+        timestamp: 1_735_555_000_123_456_789i64,
+    }
+    let sreq_b = pb_encode_start_history_req(sreq)
+    let .Some(sreq_d) = pb_decode_start_history_req(sreq_b.view_of()) else { assert false; return }
+    assert sreq_d.command == "git status -sb"
+    assert sreq_d.cwd == "/repo/batuin"
+    assert sreq_d.hostname == "dev:peter"
+    assert sreq_d.session == "sess_01"
+    assert sreq_d.timestamp == 1_735_555_000_123_456_789i64
+
+    let sresp_b = pb_encode_start_history_resp(PbStartHistoryResponse { id: "hid_proto_1" })
+    let .Some(sresp_d) = pb_decode_start_history_resp(sresp_b.view_of()) else { assert false; return }
+    assert sresp_d.id == "hid_proto_1"
+
+    // EndHistoryRequest / Response (including negative int64 round-trip!)
+    let ereq = PbEndHistoryRequest { id: "hid_proto_1", exit: -1i64, duration: 98_765_432i64 }
+    let ereq_b = pb_encode_end_history_req(ereq)
+    let .Some(ereq_d) = pb_decode_end_history_req(ereq_b.view_of()) else { assert false; return }
+    assert ereq_d.id == "hid_proto_1"
+    assert ereq_d.exit == -1i64
+    assert ereq_d.duration == 98_765_432i64
+
+    let eresp_b = pb_encode_end_history_resp(PbEndHistoryResponse { id: "hid_proto_1", idx: 42u64 })
+    let .Some(eresp_d) = pb_decode_end_history_resp(eresp_b.view_of()) else { assert false; return }
+    assert eresp_d.id == "hid_proto_1" && eresp_d.idx == 42u64
+
+    // StatusResponse
+    let st_b = pb_encode_status_resp(PbStatusResponse { healthy: true, version: "0.1.0", pid: 12345i64 })
+    let .Some(st_d) = pb_decode_status_resp(st_b.view_of()) else { assert false; return }
+    assert st_d.healthy && st_d.version == "0.1.0" && st_d.pid == 12345i64
+
+    // SearchRequest / SearchResponse (repeated HistoryItem)
+    let qreq = PbSearchRequest {
+        query: "docker",
+        limit: 15i64,
+        filter_mode: "directory",
+        search_mode: "fuzzy",
+        cwd: "/srv/app",
+        host: "box:u",
+        session: "s9",
+    }
+    let qreq_b = pb_encode_search_req(qreq)
+    let .Some(qreq_d) = pb_decode_search_req(qreq_b.view_of()) else { assert false; return }
+    assert qreq_d.query == "docker" && qreq_d.limit == 15i64
+    assert qreq_d.filter_mode == "directory" && qreq_d.search_mode == "fuzzy"
+    assert qreq_d.cwd == "/srv/app" && qreq_d.host == "box:u" && qreq_d.session == "s9"
+
+    let items: Vec<PbHistoryItem> = [
+        PbHistoryItem {
+            id: "h1", command: "docker ps", timestamp: 100i64, duration: 50i64, exit: 0i64,
+            cwd: "/srv/app", session: "s9", hostname: "box:u",
+        },
+        PbHistoryItem {
+            id: "h2", command: "docker logs web", timestamp: 200i64, duration: -1i64, exit: 130i64,
+            cwd: "/srv/app", session: "s9", hostname: "box:u",
+        },
+    ]
+    let qresp_b = pb_encode_search_resp(PbSearchResponse { items })
+    let .Some(qresp_d) = pb_decode_search_resp(qresp_b.view_of()) else { assert false; return }
+    assert qresp_d.items.len() == 2u64
+    assert qresp_d.items[0].command == "docker ps"
+    assert qresp_d.items[1].duration == -1i64 && qresp_d.items[1].exit == 130i64
+
+    // TailHistoryRequest / Response
+    let treq_b = pb_encode_tail_history_req(PbTailHistoryRequest { count: 5i64 })
+    let .Some(treq_d) = pb_decode_tail_history_req(treq_b.view_of()) else { assert false; return }
+    assert treq_d.count == 5i64
+
+    // Unknown field skipping (append unknown varint field 99 + unknown string field 100 to StatusResponse)
+    let ext = std.bytes.Bytes.with_capacity(64u64)
+    ext.push_bytes(st_b.view_of())
+    pb_write_u64_field(mut ext, 99u64, 777u64)
+    pb_write_string_field(mut ext, 100u64, "future_field")
+    let .Some(st_ext) = pb_decode_status_resp(ext.view_of()) else { assert false; return }
+    assert st_ext.healthy && st_ext.version == "0.1.0" && st_ext.pid == 12345i64
+
+    // gRPC 5-byte frame wrap/unwrap + HPACK request/response/trailers round-trip
+    let wrapped = grpc_wrap_message(sresp_b.view_of())
+    assert wrapped.len() == 5u64 + sresp_b.len()
+    assert wrapped[0] == 0u8
+    let .Some(unwrapped) = grpc_unwrap_message(wrapped.view_of()) else { assert false; return }
+    assert std.bytes.eq(unwrapped.view_of(), sresp_b.view_of())
+
+    let dyn_t: Vec<(str, str)> = []
+    let rh = hpack_encode_grpc_request_headers("/history.History/StartHistory")
+    let decoded_rh = hpack_decode_block(rh.view_of(), mut dyn_t)
+    let found_path = ""
+    for i in 0u64..decoded_rh.len() {
+        let (k, v) = decoded_rh[i]
+        if k == ":path" { found_path = v.clone() }
+    }
+    assert found_path == "/history.History/StartHistory"
+}
+
+// ---------- 4. Live Unix socket auto-detection: HTTP/2 h2c gRPC + native BatUin NDJSON ----------
+
+test "r2c daemon_grpc: live Unix socket auto-detects HTTP/2 h2c gRPC and native NDJSON sharing HistoryTable & history.db" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, OpenSslNative, SysNative, DaemonNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-h2c")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+
+        let cfg = r2c_make_config(base, false)
+        let sock_path = "${base}/daemon.sock"
+        let dcfg = DaemonConfig {
+            enabled: true,
+            autostart: false,
+            sync_frequency: 300i64,
+            socket_path: sock_path.clone(),
+            pidfile_path: "${base}/daemon.pid",
+            log_path: "${base}/daemon.log",
+        }
+
+        let spb: [u8] = sock_path
+        let lfd = DaemonNative.unix_listen(spb, 16i32)
+        assert lfd >= 0i32
+        defer {
+            let _ = DaemonNative.fd_close(lfd)
+            let _ = DaemonNative.unlink(spb)
+        }
+
+        let st = DaemonState.new(sys_wall_time_ns(), 0i64)
+
+        // (a) Subscribe a native BatUin NDJSON `tail` client on the socket
+        let tail_fd = DaemonNative.unix_connect(spb, 1000i32)
+        assert tail_fd >= 0i32
+        defer { let _ = DaemonNative.fd_close(tail_fd) }
+        let tail_req: [u8] = b"{\"op\":\"tail\"}\n"
+        assert DaemonNative.fd_write_all(tail_fd, tail_req, 1000i32) == 0i32
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 100i32)
+        let tail_ack = r2c_read_fd_line(tail_fd, 1000i32) ?? ""
+        assert tail_ack.contains("\"subscribed\":true")
+
+        // (b) Send a REAL HTTP/2 h2c gRPC `/history.History/StartHistory` request to the SAME daemon socket!
+        let g1 = DaemonNative.unix_connect(spb, 1000i32)
+        assert g1 >= 0i32
+        let start_pb = pb_encode_start_history_req(PbStartHistoryRequest {
+            command: "kubectl get pods --all-namespaces",
+            cwd: "/srv/k8s",
+            hostname: "node1:ops",
+            session: "sess_grpc_1",
+            timestamp: 1_735_700_001_000_000_000i64,
+        })
+        assert daemon_grpc_send_request(g1, "/history.History/StartHistory", start_pb.view_of(), 1000i32)
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 200i32)
+        let g1_res = daemon_grpc_recv_response(g1, 1000i32)
+        let _ = DaemonNative.fd_close(g1)
+        assert g1_res.ok
+        assert g1_res.http_status == 200u16
+        assert g1_res.grpc_status == 0i32
+        let .Some(start_resp) = pb_decode_start_history_resp(g1_res.payload.view_of()) else { assert false; return }
+        assert start_resp.id.len() >= 16u64
+        let grpc_hid = start_resp.id.clone()
+
+        // Verify native NDJSON tail subscriber received the event originated via gRPC!
+        let tail_ev1 = r2c_read_fd_line(tail_fd, 1000i32) ?? ""
+        assert tail_ev1.contains("\"phase\":\"start\"")
+        assert tail_ev1.contains("kubectl get pods")
+
+        // (c) Send a native BatUin NDJSON `search` request -> MUST find the entry inserted by gRPC in shared HistoryTable!
+        let n1 = DaemonNative.unix_connect(spb, 1000i32)
+        assert n1 >= 0i32
+        let n1_req: [u8] = b"{\"op\":\"search\",\"query\":\"kubectl\",\"limit\":5}\n"
+        assert DaemonNative.fd_write_all(n1, n1_req, 1000i32) == 0i32
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 200i32)
+        let n1_reply = r2c_read_fd_line(n1, 1000i32) ?? ""
+        let _ = DaemonNative.fd_close(n1)
+        assert n1_reply.contains("\"ok\":true")
+        assert n1_reply.contains("kubectl get pods --all-namespaces")
+        assert n1_reply.contains(grpc_hid)
+
+        // (d) Send gRPC `/history.History/EndHistory` for the same ID -> updates exit & duration in DB & HistoryTable!
+        let g2 = DaemonNative.unix_connect(spb, 1000i32)
+        assert g2 >= 0i32
+        let end_pb = pb_encode_end_history_req(PbEndHistoryRequest {
+            id: grpc_hid.clone(),
+            exit: 42i64,
+            duration: 125_000_000i64,
+        })
+        assert daemon_grpc_send_request(g2, "/history.History/EndHistory", end_pb.view_of(), 1000i32)
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 200i32)
+        let g2_res = daemon_grpc_recv_response(g2, 1000i32)
+        let _ = DaemonNative.fd_close(g2)
+        assert g2_res.ok
+        let .Some(end_resp) = pb_decode_end_history_resp(g2_res.payload.view_of()) else { assert false; return }
+        assert end_resp.id == grpc_hid && end_resp.idx > 0u64
+
+        // (e) Insert a second entry via native NDJSON `history_start`, then query via gRPC `Search`, `TailHistory`, `Status`!
+        let n2 = DaemonNative.unix_connect(spb, 1000i32)
+        assert n2 >= 0i32
+        let n2_req: [u8] = b"{\"op\":\"history_start\",\"id\":\"hid_native_2\",\"command\":\"blood build --release\",\"cwd\":\"/repo/batuin\",\"session\":\"sess_nat\",\"hostname\":\"node1:ops\",\"timestamp\":1735700009000000000}\n"
+        assert DaemonNative.fd_write_all(n2, n2_req, 1000i32) == 0i32
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 200i32)
+        let n2_reply = r2c_read_fd_line(n2, 1000i32) ?? ""
+        let _ = DaemonNative.fd_close(n2)
+        assert n2_reply.contains("\"ok\":true") && n2_reply.contains("hid_native_2")
+
+        // gRPC Search sees the native NDJSON entry
+        let g3 = DaemonNative.unix_connect(spb, 1000i32)
+        assert g3 >= 0i32
+        let search_pb = pb_encode_search_req(PbSearchRequest {
+            query: "blood build",
+            limit: 10i64,
+            filter_mode: "global",
+            search_mode: "fuzzy",
+            cwd: "",
+            host: "",
+            session: "",
+        })
+        assert daemon_grpc_send_request(g3, "/history.History/Search", search_pb.view_of(), 1000i32)
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 200i32)
+        let g3_res = daemon_grpc_recv_response(g3, 1000i32)
+        let _ = DaemonNative.fd_close(g3)
+        assert g3_res.ok
+        let .Some(s_resp) = pb_decode_search_resp(g3_res.payload.view_of()) else { assert false; return }
+        assert s_resp.items.len() == 1u64
+        assert s_resp.items[0].id == "hid_native_2"
+        assert s_resp.items[0].command == "blood build --release"
+
+        // gRPC TailHistory returns both entries (newest first)
+        let g4 = DaemonNative.unix_connect(spb, 1000i32)
+        assert g4 >= 0i32
+        let tail_pb = pb_encode_tail_history_req(PbTailHistoryRequest { count: 5i64 })
+        assert daemon_grpc_send_request(g4, "/history.History/TailHistory", tail_pb.view_of(), 1000i32)
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 200i32)
+        let g4_res = daemon_grpc_recv_response(g4, 1000i32)
+        let _ = DaemonNative.fd_close(g4)
+        assert g4_res.ok
+        let .Some(t_resp) = pb_decode_tail_history_resp(g4_res.payload.view_of()) else { assert false; return }
+        assert t_resp.items.len() == 2u64
+        assert t_resp.items[0].id == "hid_native_2"
+        assert t_resp.items[1].id == grpc_hid && t_resp.items[1].exit == 42i64 && t_resp.items[1].duration == 125_000_000i64
+
+        // gRPC Status returns healthy=true, version, pid
+        let g5 = DaemonNative.unix_connect(spb, 1000i32)
+        assert g5 >= 0i32
+        let empty_pb: [u8; 0] = []
+        assert daemon_grpc_send_request(g5, "/history.History/Status", empty_pb[0..0], 1000i32)
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 200i32)
+        let g5_res = daemon_grpc_recv_response(g5, 1000i32)
+        let _ = DaemonNative.fd_close(g5)
+        assert g5_res.ok
+        let .Some(st_resp) = pb_decode_status_resp(g5_res.payload.view_of()) else { assert false; return }
+        assert st_resp.healthy && st_resp.version == BATUIN_VERSION && st_resp.pid == DaemonNative.getpid()
+
+        // gRPC unimplemented method returns grpc-status: 12
+        let g6 = DaemonNative.unix_connect(spb, 1000i32)
+        assert g6 >= 0i32
+        assert daemon_grpc_send_request(g6, "/history.History/UnknownMethod", empty_pb[0..0], 1000i32)
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 200i32)
+        let g6_res = daemon_grpc_recv_response(g6, 1000i32)
+        let _ = DaemonNative.fd_close(g6)
+        assert !g6_res.ok
+        assert g6_res.http_status == 200u16
+        assert g6_res.grpc_status == 12i32
+
+        // Verify shared history.db on disk holds both entries with exact updated exit/duration
+        let db = try { open_history_db(cfg.db_path, true)? } catch { _ => { assert false; return } }
+        let db_cnt = try { history_count(db)? } catch { _ => -1i64 }
+        let got_g = try { history_load_by_id(db, grpc_hid)? } catch { _ => .None }
+        db.close()
+        assert db_cnt == 2i64
+        let .Some(ge) = got_g else { assert false; return }
+        assert ge.exit == 42i64 && ge.duration == 125_000_000i64
+
+        for tfd in st.tail_fds { let _ = DaemonNative.fd_close(tfd) }
+    }
+}
+
+// ---------- 5. Blocking `daemon_grpc_call` end-to-end test over Unix socket ----------
+
+test "r2c daemon_grpc: blocking daemon_grpc_call client helper over live Unix h2c socket" {
+    provide { std.sys.Host, DaemonNative } {
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-grpc-cli")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+
+        let sock_path = "${base}/mock_h2c.sock"
+        let ready_file = "${base}/ready.txt"
+        let srv_py = "${base}/mock_h2c_srv.py"
+
+        let py = std.bytes.Bytes.with_capacity(4096u64)
+        py.push_str("import os, socket, struct, sys\n")
+        py.push_str("sock_path, ready_file = sys.argv[1], sys.argv[2]\n")
+        py.push_str("if os.path.exists(sock_path): os.unlink(sock_path)\n")
+        py.push_str("os.chdir(os.path.dirname(sock_path))\n")
+        py.push_str("s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n")
+        py.push_str("s.bind(os.path.basename(sock_path))\n")
+        py.push_str("s.listen(4)\n")
+        py.push_str("with open(ready_file, 'w') as f: f.write('ok')\n")
+        py.push_str("def read_exact(conn, n):\n")
+        py.push_str("    buf = b''\n")
+        py.push_str("    while len(buf) < n:\n")
+        py.push_str("        c = conn.recv(n - len(buf))\n")
+        py.push_str("        if not c: return None\n")
+        py.push_str("        buf += c\n")
+        py.push_str("    return buf\n")
+        py.push_str("def write_frame(conn, ft, fl, sid, payload):\n")
+        py.push_str("    plen = len(payload)\n")
+        py.push_str("    hdr = bytes([(plen >> 16) & 255, (plen >> 8) & 255, plen & 255, ft, fl]) + struct.pack('>I', sid & 0x7fffffff)\n")
+        py.push_str("    conn.sendall(hdr + payload)\n")
+        py.push_str("conn, _ = s.accept()\n")
+        py.push_str("preface = read_exact(conn, 24)\n")
+        py.push_str("assert preface == b'PRI * HTTP/2.0\\r\\n\\r\\nSM\\r\\n\\r\\n'\n")
+        py.push_str("write_frame(conn, 4, 0, 0, b'')\n")
+        py.push_str("write_frame(conn, 6, 0, 0, b'12345678')\n")
+        py.push_str("while True:\n")
+        py.push_str("    h = read_exact(conn, 9)\n")
+        py.push_str("    if not h: break\n")
+        py.push_str("    plen = (h[0] << 16) | (h[1] << 8) | h[2]\n")
+        py.push_str("    ft, fl = h[3], h[4]\n")
+        py.push_str("    sid = struct.unpack('>I', h[5:9])[0] & 0x7fffffff\n")
+        py.push_str("    pl = read_exact(conn, plen) if plen else b''\n")
+        py.push_str("    if ft == 4 and not (fl & 1): write_frame(conn, 4, 1, 0, b'')\n")
+        py.push_str("    if ft == 0 and (fl & 1) and sid == 1:\n")
+        py.push_str("        # Respond with StatusResponse { healthy=true(1:1), version='0.1.0'(2:'0.1.0'), pid=999(3:999) }\n")
+        py.push_str("        pb = b'\\x08\\x01\\x12\\x050.1.0\\x18\\xe7\\x07'\n")
+        py.push_str("        grpc = b'\\x00' + struct.pack('>I', len(pb)) + pb\n")
+        py.push_str("        hdr_blk = b'\\x88\\x0f\\x10\\x10application/grpc'\n")
+        py.push_str("        trl_blk = b'\\x00\\x0bgrpc-status\\x010'\n")
+        py.push_str("        write_frame(conn, 1, 4, 1, hdr_blk)\n")
+        py.push_str("        write_frame(conn, 0, 0, 1, grpc)\n")
+        py.push_str("        write_frame(conn, 1, 5, 1, trl_blk)\n")
+        py.push_str("        break\n")
+        py.push_str("conn.close()\n")
+        py.push_str("s.close()\n")
+        let py_str = try { py.to_str()? } catch { _ => "" }
+        let _ = try { std.sys.write_text(srv_py, py_str)? } catch { _ => { assert false; return } }
+
+        let cmd = std.sys.command("python3")
+        std.sys.arg(mut cmd, srv_py)
+        std.sys.arg(mut cmd, sock_path)
+        std.sys.arg(mut cmd, ready_file)
+        let opts = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            own_group: false,
+            reset_sigpipe: true,
+            detached: false,
+        }
+        let srv_opt: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(cmd, opts)?) } catch { _ => .None }
+        let .Some(srv) = srv_opt else { assert false; return }
+        defer std.sys.IoChild.abort(move srv)
+
+        let ready = false
+        for _w in 0i32..60i32 {
+            let ex = try { std.sys.Fs.exists(ready_file)? } catch { _ => false }
+            if ex { ready = true; break }
+            DaemonNative.sleep_ms(50i64)
+        }
+        assert ready
+
+        let empty_pb: [u8; 0] = []
+        let res = daemon_grpc_call(sock_path, "/history.History/Status", empty_pb[0..0], 2000i32)
+        assert res.ok
+        assert res.http_status == 200u16
+        assert res.grpc_status == 0i32
+        let .Some(st_resp) = pb_decode_status_resp(res.payload.view_of()) else { assert false; return }
+        assert st_resp.healthy && st_resp.version == "0.1.0" && st_resp.pid == 999i64
+    }
+}

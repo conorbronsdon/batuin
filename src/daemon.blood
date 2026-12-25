@@ -26,12 +26,16 @@ pub extern service DaemonNative {
     fn unix_connect(path: [u8], timeout_ms: i32) -> i32 = "batuin_daemon_unix_connect"
     fn fd_write_all(fd: i32, buf: [u8], timeout_ms: i32) -> i32 = "batuin_daemon_fd_write_all"
     fn fd_read_line(fd: i32, mut dst: [u8], timeout_ms: i32, mut out_len: u64) -> i32 = "batuin_daemon_fd_read_line"
+    fn fd_peek(fd: i32, mut dst: [u8], timeout_ms: i32, mut out_len: u64) -> i32 = "batuin_daemon_fd_peek"
+    fn fd_read_exact(fd: i32, mut dst: [u8], timeout_ms: i32) -> i32 = "batuin_daemon_fd_read_exact"
     fn fd_close(fd: i32) -> i32 = "batuin_daemon_fd_close"
     fn pty_run(argv_nul: [u8], capture_path: [u8], debug_markers: i32, mut out_exit_code: i32) -> i32 = "batuin_daemon_pty_run"
     fn pty_start(argv_nul: [u8], debug_markers: i32, mut out_rc: i32) -> Option<std.ffi.MutPtr<u8>> = "batuin_daemon_pty_start"
     fn pty_step(handle: std.ffi.MutPtr<u8>, mut out_buf: [u8], timeout_ms: i32, mut out_len: u64) -> i32 = "batuin_daemon_pty_step"
     fn pty_finish(handle: std.ffi.MutPtr<u8>, mut out_exit_code: i32) -> i32 = "batuin_daemon_pty_finish"
     fn run_capture(cmd: [u8], mut out_buf: [u8], mut out_len: u64, mut out_exit_code: i32) -> i32 = "batuin_daemon_run_capture"
+    fn secretbox_easy(mut out: [u8], mut out_len: u64, msg: [u8], nonce: [u8], key: [u8]) -> i32 = "batuin_sodium_secretbox_easy"
+    fn secretbox_open_easy(mut out: [u8], mut out_len: u64, ct: [u8], nonce: [u8], key: [u8]) -> i32 = "batuin_sodium_secretbox_open_easy"
 }
 
 pub struct DaemonConfig {
@@ -601,7 +605,9 @@ pub fn daemon_handle_ipc_line(
     (daemon_json_err("unknown op '${op}'"), false)
 }
 
-/// Accepts and serves at most one IPC connection (with timeout), plus polls DB for tail subscribers.
+/// Accepts and serves at most one IPC connection (with timeout), auto-detecting
+/// HTTP/2 h2c gRPC (`"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"`) vs BatUin NDJSON line IPC,
+/// plus polls DB for tail subscribers.
 pub fn daemon_step_once(
     cfg: Config,
     dcfg: DaemonConfig,
@@ -614,16 +620,31 @@ pub fn daemon_step_once(
 } {
     let cfd = DaemonNative.unix_accept(listen_fd, accept_timeout_ms)
     if cfd >= 0i32 {
-        let (rc, line) = daemon_fd_read_str_line(cfd, 2000i32)
-        if rc == 1i32 && line.len() > 0u64 {
-            let (reply, keep_open) = daemon_handle_ipc_line(cfg, dcfg, mut st, cfd, line)
-            let ok = daemon_fd_write_line(cfd, reply, 2000i32)
-            if !keep_open || !ok {
+        let proto = daemon_detect_h2c(cfd, 2000i32)
+        if proto == 1i32 {
+            // Consume exact 24-byte HTTP/2 client preface and dispatch to gRPC-over-h2c handler
+            let preface_buf: [u8; 24] = [0u8; 24]
+            let rrc = DaemonNative.fd_read_exact(cfd, mut preface_buf[0..24], 1000i32)
+            if rrc == 0i32 {
+                daemon_handle_h2c_connection(cfg, dcfg, mut st, cfd)
+            }
+            let _ = DaemonNative.fd_close(cfd)
+            return true
+        }
+        if proto == 0i32 {
+            let (rc, line) = daemon_fd_read_str_line(cfd, 2000i32)
+            if rc == 1i32 && line.len() > 0u64 {
+                let (reply, keep_open) = daemon_handle_ipc_line(cfg, dcfg, mut st, cfd, line)
+                let ok = daemon_fd_write_line(cfd, reply, 2000i32)
+                if !keep_open || !ok {
+                    let _ = DaemonNative.fd_close(cfd)
+                }
+            } else {
                 let _ = DaemonNative.fd_close(cfd)
             }
-        } else {
-            let _ = DaemonNative.fd_close(cfd)
+            return true
         }
+        let _ = DaemonNative.fd_close(cfd)
         return true
     }
     let _ = daemon_watch_and_refresh_index(cfg, mut st)
@@ -1194,4 +1215,1329 @@ pub fn cmd_history_tail(cfg: Config, args: [str]) -> u8 needs {
         DaemonNative.sleep_ms(if poll_ms > 0i64 { poll_ms } else { 250i64 })
     }
     0u8
+}
+
+// ============================================================================
+// Atuin `daemon.sock` gRPC / HTTP/2 (h2c) / Protobuf Compatibility Layer
+// Pure MIT clean-room implementation.
+// ============================================================================
+
+pub const H2_CLIENT_PREFACE: str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
+pub const H2_FRAME_DATA: u8 = 0x00u8
+pub const H2_FRAME_HEADERS: u8 = 0x01u8
+pub const H2_FRAME_RST_STREAM: u8 = 0x03u8
+pub const H2_FRAME_SETTINGS: u8 = 0x04u8
+pub const H2_FRAME_PING: u8 = 0x06u8
+pub const H2_FRAME_GOAWAY: u8 = 0x07u8
+pub const H2_FRAME_WINDOW_UPDATE: u8 = 0x08u8
+pub const H2_FRAME_CONTINUATION: u8 = 0x09u8
+
+pub const H2_FLAG_END_STREAM: u8 = 0x01u8
+pub const H2_FLAG_ACK: u8 = 0x01u8
+pub const H2_FLAG_END_HEADERS: u8 = 0x04u8
+pub const H2_FLAG_PADDED: u8 = 0x08u8
+pub const H2_FLAG_PRIORITY: u8 = 0x20u8
+
+pub const PB_WIRE_VARINT: u64 = 0u64
+pub const PB_WIRE_FIXED64: u64 = 1u64
+pub const PB_WIRE_LEN: u64 = 2u64
+pub const PB_WIRE_FIXED32: u64 = 5u64
+
+// ---------- Protobuf Wire Primitives ----------
+
+priv fn pb_i64_to_u64_twos(v: i64) -> u64 {
+    if v >= 0i64 { return v.to_u64() }
+    let mag_minus_1 = (-(v + 1i64)).to_u64()
+    18_446_744_073_709_551_615u64 - mag_minus_1
+}
+
+priv fn pb_u64_to_i64_twos(u: u64) -> i64 {
+    if u <= 9_223_372_036_854_775_807u64 { return u.to_i64() }
+    let inv = 18_446_744_073_709_551_615u64 - u
+    -(inv.to_i64()) - 1i64
+}
+
+pub fn pb_write_varint(mut out: std.bytes.Bytes, v: u64) {
+    let x = v
+    while x >= 0x80u64 {
+        out.push_byte(((x & 0x7fu64) | 0x80u64).to_u8())
+        x = x >> 7u64
+    }
+    out.push_byte((x & 0x7fu64).to_u8())
+}
+
+pub fn pb_write_tag(mut out: std.bytes.Bytes, field_num: u64, wire_type: u64) {
+    pb_write_varint(mut out, (field_num << 3u64) | (wire_type & 7u64))
+}
+
+pub fn pb_write_bytes_field(mut out: std.bytes.Bytes, field_num: u64, data: [u8]) {
+    pb_write_tag(mut out, field_num, PB_WIRE_LEN)
+    pb_write_varint(mut out, data.len())
+    out.push_bytes(data)
+}
+
+pub fn pb_write_string_field(mut out: std.bytes.Bytes, field_num: u64, s: str) {
+    if s.len() == 0u64 { return }
+    let b: [u8] = s
+    pb_write_bytes_field(mut out, field_num, b)
+}
+
+pub fn pb_write_u64_field(mut out: std.bytes.Bytes, field_num: u64, v: u64) {
+    if v == 0u64 { return }
+    pb_write_tag(mut out, field_num, PB_WIRE_VARINT)
+    pb_write_varint(mut out, v)
+}
+
+pub fn pb_write_i64_field(mut out: std.bytes.Bytes, field_num: u64, v: i64) {
+    if v == 0i64 { return }
+    pb_write_tag(mut out, field_num, PB_WIRE_VARINT)
+    pb_write_varint(mut out, pb_i64_to_u64_twos(v))
+}
+
+pub fn pb_write_fixed64_field(mut out: std.bytes.Bytes, field_num: u64, v: u64) {
+    pb_write_tag(mut out, field_num, PB_WIRE_FIXED64)
+    out.push_u64_le(v)
+}
+
+pub fn pb_write_bool_field(mut out: std.bytes.Bytes, field_num: u64, v: bool) {
+    if !v { return }
+    pb_write_tag(mut out, field_num, PB_WIRE_VARINT)
+    out.push_byte(1u8)
+}
+
+pub fn pb_read_varint(buf: [u8], mut pos: u64) -> Option<u64> {
+    let result: u64 = 0u64
+    let shift: u64 = 0u64
+    while pos < buf.len() && shift < 64u64 {
+        let b = buf[pos]
+        pos += 1u64
+        result = result | ((b & 0x7fu8).to_u64() << shift)
+        if (b & 0x80u8) == 0u8 {
+            return .Some(result)
+        }
+        shift += 7u64
+    }
+    .None
+}
+
+pub fn pb_read_fixed64(buf: [u8], mut pos: u64) -> Option<u64> {
+    if pos + 8u64 > buf.len() { return .None }
+    let v: u64 = 0u64
+    for i in 0u64..8u64 {
+        v = v | (buf[pos + i].to_u64() << (i * 8u64))
+    }
+    pos += 8u64
+    .Some(v)
+}
+
+pub fn pb_read_fixed32(buf: [u8], mut pos: u64) -> Option<u32> {
+    if pos + 4u64 > buf.len() { return .None }
+    let v: u32 = 0u32
+    for i in 0u64..4u64 {
+        v = v | (buf[pos + i].to_u32() << (i * 8u64).to_u32())
+    }
+    pos += 4u64
+    .Some(v)
+}
+
+pub fn pb_read_bytes(buf: [u8], mut pos: u64) -> Option<Vec<u8>> {
+    let len = pb_read_varint(buf, mut pos)?
+    if len > buf.len() - pos { return .None }
+    let out: Vec<u8> = Vec.with_capacity(len)
+    for i in 0u64..len { out.push(buf[pos + i]) }
+    pos += len
+    .Some(out)
+}
+
+pub fn pb_read_string(buf: [u8], mut pos: u64) -> Option<str> {
+    let bs = pb_read_bytes(buf, mut pos)?
+    try { .Some(std.text.from_utf8(bs)?) } catch { std.Malformed { .. } => .None }
+}
+
+pub fn pb_skip_field(buf: [u8], wire_type: u64, mut pos: u64) -> bool {
+    if wire_type == PB_WIRE_VARINT {
+        return pb_read_varint(buf, mut pos).is_some()
+    }
+    if wire_type == PB_WIRE_FIXED64 {
+        if pos + 8u64 > buf.len() { return false }
+        pos += 8u64
+        return true
+    }
+    if wire_type == PB_WIRE_LEN {
+        let len_opt = pb_read_varint(buf, mut pos)
+        let .Some(len) = len_opt else { return false }
+        if len > buf.len() - pos { return false }
+        pos += len
+        return true
+    }
+    if wire_type == PB_WIRE_FIXED32 {
+        if pos + 4u64 > buf.len() { return false }
+        pos += 4u64
+        return true
+    }
+    false
+}
+
+// ---------- Protobuf Messages for `/history.History/*` ----------
+
+pub struct PbStartHistoryRequest {
+    pub command: str,
+    pub cwd: str,
+    pub hostname: str,
+    pub session: str,
+    pub timestamp: i64,
+}
+
+pub struct PbStartHistoryResponse {
+    pub id: str,
+}
+
+pub struct PbEndHistoryRequest {
+    pub id: str,
+    pub exit: i64,
+    pub duration: i64,
+}
+
+pub struct PbEndHistoryResponse {
+    pub id: str,
+    pub idx: u64,
+}
+
+pub struct PbStatusResponse {
+    pub healthy: bool,
+    pub version: str,
+    pub pid: i64,
+}
+
+pub struct PbSearchRequest {
+    pub query: str,
+    pub limit: i64,
+    pub filter_mode: str,
+    pub search_mode: str,
+    pub cwd: str,
+    pub host: str,
+    pub session: str,
+}
+
+pub struct PbHistoryItem {
+    pub id: str,
+    pub command: str,
+    pub timestamp: i64,
+    pub duration: i64,
+    pub exit: i64,
+    pub cwd: str,
+    pub session: str,
+    pub hostname: str,
+}
+
+pub struct PbSearchResponse {
+    pub items: Vec<PbHistoryItem>,
+}
+
+pub struct PbTailHistoryRequest {
+    pub count: i64,
+}
+
+pub struct PbTailHistoryResponse {
+    pub items: Vec<PbHistoryItem>,
+}
+
+pub fn pb_encode_start_history_req(req: PbStartHistoryRequest) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128u64 + req.command.len())
+    pb_write_string_field(mut out, 1u64, req.command)
+    pb_write_string_field(mut out, 2u64, req.cwd)
+    pb_write_string_field(mut out, 3u64, req.hostname)
+    pb_write_string_field(mut out, 4u64, req.session)
+    pb_write_i64_field(mut out, 5u64, req.timestamp)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pb_decode_start_history_req(buf: [u8]) -> Option<PbStartHistoryRequest> {
+    let out = PbStartHistoryRequest { command: "", cwd: "", hostname: "", session: "", timestamp: 0i64 }
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_LEN { out.command = pb_read_string(buf, mut pos)? }
+        else if fnum == 2u64 && wt == PB_WIRE_LEN { out.cwd = pb_read_string(buf, mut pos)? }
+        else if fnum == 3u64 && wt == PB_WIRE_LEN { out.hostname = pb_read_string(buf, mut pos)? }
+        else if fnum == 4u64 && wt == PB_WIRE_LEN { out.session = pb_read_string(buf, mut pos)? }
+        else if fnum == 5u64 && wt == PB_WIRE_VARINT { out.timestamp = pb_u64_to_i64_twos(pb_read_varint(buf, mut pos)?) }
+        else if fnum == 5u64 && wt == PB_WIRE_FIXED64 { out.timestamp = pb_u64_to_i64_twos(pb_read_fixed64(buf, mut pos)?) }
+        else if !pb_skip_field(buf, wt, mut pos) { return .None }
+    }
+    .Some(out)
+}
+
+pub fn pb_encode_start_history_resp(resp: PbStartHistoryResponse) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    pb_write_string_field(mut out, 1u64, resp.id)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pb_decode_start_history_resp(buf: [u8]) -> Option<PbStartHistoryResponse> {
+    let out = PbStartHistoryResponse { id: "" }
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_LEN { out.id = pb_read_string(buf, mut pos)? }
+        else if !pb_skip_field(buf, wt, mut pos) { return .None }
+    }
+    .Some(out)
+}
+
+pub fn pb_encode_end_history_req(req: PbEndHistoryRequest) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    pb_write_string_field(mut out, 1u64, req.id)
+    pb_write_i64_field(mut out, 2u64, req.exit)
+    pb_write_i64_field(mut out, 3u64, req.duration)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pb_decode_end_history_req(buf: [u8]) -> Option<PbEndHistoryRequest> {
+    let out = PbEndHistoryRequest { id: "", exit: 0i64, duration: 0i64 }
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_LEN { out.id = pb_read_string(buf, mut pos)? }
+        else if fnum == 2u64 && wt == PB_WIRE_VARINT { out.exit = pb_u64_to_i64_twos(pb_read_varint(buf, mut pos)?) }
+        else if fnum == 3u64 && wt == PB_WIRE_VARINT { out.duration = pb_u64_to_i64_twos(pb_read_varint(buf, mut pos)?) }
+        else if fnum == 3u64 && wt == PB_WIRE_FIXED64 { out.duration = pb_u64_to_i64_twos(pb_read_fixed64(buf, mut pos)?) }
+        else if !pb_skip_field(buf, wt, mut pos) { return .None }
+    }
+    .Some(out)
+}
+
+pub fn pb_encode_end_history_resp(resp: PbEndHistoryResponse) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    pb_write_string_field(mut out, 1u64, resp.id)
+    pb_write_u64_field(mut out, 2u64, resp.idx)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pb_decode_end_history_resp(buf: [u8]) -> Option<PbEndHistoryResponse> {
+    let out = PbEndHistoryResponse { id: "", idx: 0u64 }
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_LEN { out.id = pb_read_string(buf, mut pos)? }
+        else if fnum == 2u64 && wt == PB_WIRE_VARINT { out.idx = pb_read_varint(buf, mut pos)? }
+        else if !pb_skip_field(buf, wt, mut pos) { return .None }
+    }
+    .Some(out)
+}
+
+pub fn pb_encode_status_resp(resp: PbStatusResponse) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    pb_write_bool_field(mut out, 1u64, resp.healthy)
+    pb_write_string_field(mut out, 2u64, resp.version)
+    pb_write_i64_field(mut out, 3u64, resp.pid)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pb_decode_status_resp(buf: [u8]) -> Option<PbStatusResponse> {
+    let out = PbStatusResponse { healthy: false, version: "", pid: 0i64 }
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_VARINT { out.healthy = pb_read_varint(buf, mut pos)? != 0u64 }
+        else if fnum == 2u64 && wt == PB_WIRE_LEN { out.version = pb_read_string(buf, mut pos)? }
+        else if fnum == 3u64 && wt == PB_WIRE_VARINT { out.pid = pb_u64_to_i64_twos(pb_read_varint(buf, mut pos)?) }
+        else if !pb_skip_field(buf, wt, mut pos) { return .None }
+    }
+    .Some(out)
+}
+
+priv fn pb_filter_mode_from_enum(v: u64) -> str {
+    match v {
+        0u64 => "global",
+        1u64 => "host",
+        2u64 => "session",
+        3u64 => "directory",
+        4u64 => "workspace",
+        _ => "global",
+    }
+}
+
+priv fn pb_search_mode_from_enum(v: u64) -> str {
+    match v {
+        0u64 => "prefix",
+        1u64 => "fulltext",
+        2u64 => "fuzzy",
+        3u64 => "skim",
+        _ => "fuzzy",
+    }
+}
+
+pub fn pb_encode_search_req(req: PbSearchRequest) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128u64 + req.query.len())
+    pb_write_string_field(mut out, 1u64, req.query)
+    pb_write_i64_field(mut out, 2u64, req.limit)
+    pb_write_string_field(mut out, 3u64, req.filter_mode)
+    pb_write_string_field(mut out, 4u64, req.search_mode)
+    pb_write_string_field(mut out, 5u64, req.cwd)
+    pb_write_string_field(mut out, 6u64, req.host)
+    pb_write_string_field(mut out, 7u64, req.session)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pb_decode_search_req(buf: [u8]) -> Option<PbSearchRequest> {
+    let out = PbSearchRequest {
+        query: "",
+        limit: 20i64,
+        filter_mode: "global",
+        search_mode: "fuzzy",
+        cwd: "",
+        host: "",
+        session: "",
+    }
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_LEN { out.query = pb_read_string(buf, mut pos)? }
+        else if fnum == 2u64 && wt == PB_WIRE_VARINT { out.limit = pb_u64_to_i64_twos(pb_read_varint(buf, mut pos)?) }
+        else if fnum == 3u64 && wt == PB_WIRE_LEN { out.filter_mode = pb_read_string(buf, mut pos)? }
+        else if fnum == 3u64 && wt == PB_WIRE_VARINT { out.filter_mode = pb_filter_mode_from_enum(pb_read_varint(buf, mut pos)?) }
+        else if fnum == 4u64 && wt == PB_WIRE_LEN { out.search_mode = pb_read_string(buf, mut pos)? }
+        else if fnum == 4u64 && wt == PB_WIRE_VARINT { out.search_mode = pb_search_mode_from_enum(pb_read_varint(buf, mut pos)?) }
+        else if fnum == 5u64 && wt == PB_WIRE_LEN { out.cwd = pb_read_string(buf, mut pos)? }
+        else if fnum == 6u64 && wt == PB_WIRE_LEN { out.host = pb_read_string(buf, mut pos)? }
+        else if fnum == 7u64 && wt == PB_WIRE_LEN { out.session = pb_read_string(buf, mut pos)? }
+        else if !pb_skip_field(buf, wt, mut pos) { return .None }
+    }
+    .Some(out)
+}
+
+pub fn pb_encode_history_item(item: PbHistoryItem) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128u64 + item.command.len())
+    pb_write_string_field(mut out, 1u64, item.id)
+    pb_write_string_field(mut out, 2u64, item.command)
+    pb_write_i64_field(mut out, 3u64, item.timestamp)
+    pb_write_i64_field(mut out, 4u64, item.duration)
+    pb_write_i64_field(mut out, 5u64, item.exit)
+    pb_write_string_field(mut out, 6u64, item.cwd)
+    pb_write_string_field(mut out, 7u64, item.session)
+    pb_write_string_field(mut out, 8u64, item.hostname)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pb_decode_history_item(buf: [u8]) -> Option<PbHistoryItem> {
+    let out = PbHistoryItem {
+        id: "",
+        command: "",
+        timestamp: 0i64,
+        duration: 0i64,
+        exit: 0i64,
+        cwd: "",
+        session: "",
+        hostname: "",
+    }
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_LEN { out.id = pb_read_string(buf, mut pos)? }
+        else if fnum == 2u64 && wt == PB_WIRE_LEN { out.command = pb_read_string(buf, mut pos)? }
+        else if fnum == 3u64 && wt == PB_WIRE_VARINT { out.timestamp = pb_u64_to_i64_twos(pb_read_varint(buf, mut pos)?) }
+        else if fnum == 4u64 && wt == PB_WIRE_VARINT { out.duration = pb_u64_to_i64_twos(pb_read_varint(buf, mut pos)?) }
+        else if fnum == 5u64 && wt == PB_WIRE_VARINT { out.exit = pb_u64_to_i64_twos(pb_read_varint(buf, mut pos)?) }
+        else if fnum == 6u64 && wt == PB_WIRE_LEN { out.cwd = pb_read_string(buf, mut pos)? }
+        else if fnum == 7u64 && wt == PB_WIRE_LEN { out.session = pb_read_string(buf, mut pos)? }
+        else if fnum == 8u64 && wt == PB_WIRE_LEN { out.hostname = pb_read_string(buf, mut pos)? }
+        else if !pb_skip_field(buf, wt, mut pos) { return .None }
+    }
+    .Some(out)
+}
+
+pub fn pb_encode_search_resp(resp: PbSearchResponse) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(resp.items.len() * 128u64 + 16u64)
+    for i in 0u64..resp.items.len() {
+        let enc = pb_encode_history_item(resp.items[i])
+        pb_write_bytes_field(mut out, 1u64, enc.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pb_decode_search_resp(buf: [u8]) -> Option<PbSearchResponse> {
+    let items: Vec<PbHistoryItem> = []
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_LEN {
+            let sub = pb_read_bytes(buf, mut pos)?
+            let item = pb_decode_history_item(sub.view_of())?
+            items.push(item)
+        } else if !pb_skip_field(buf, wt, mut pos) {
+            return .None
+        }
+    }
+    .Some(PbSearchResponse { items })
+}
+
+pub fn pb_encode_tail_history_req(req: PbTailHistoryRequest) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    pb_write_i64_field(mut out, 1u64, req.count)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pb_decode_tail_history_req(buf: [u8]) -> Option<PbTailHistoryRequest> {
+    let out = PbTailHistoryRequest { count: 10i64 }
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_VARINT { out.count = pb_u64_to_i64_twos(pb_read_varint(buf, mut pos)?) }
+        else if !pb_skip_field(buf, wt, mut pos) { return .None }
+    }
+    .Some(out)
+}
+
+pub fn pb_encode_tail_history_resp(resp: PbTailHistoryResponse) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(resp.items.len() * 128u64 + 16u64)
+    for i in 0u64..resp.items.len() {
+        let enc = pb_encode_history_item(resp.items[i])
+        pb_write_bytes_field(mut out, 1u64, enc.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pb_decode_tail_history_resp(buf: [u8]) -> Option<PbTailHistoryResponse> {
+    let items: Vec<PbHistoryItem> = []
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_LEN {
+            let sub = pb_read_bytes(buf, mut pos)?
+            let item = pb_decode_history_item(sub.view_of())?
+            items.push(item)
+        } else if !pb_skip_field(buf, wt, mut pos) {
+            return .None
+        }
+    }
+    .Some(PbTailHistoryResponse { items })
+}
+
+// ---------- Minimal HPACK Codec (RFC 7541 Static + Dynamic + Literal) ----------
+
+priv fn hpack_static_entry(idx: u64) -> (str, str) {
+    match idx {
+        1u64 => (":authority", ""),
+        2u64 => (":method", "GET"),
+        3u64 => (":method", "POST"),
+        4u64 => (":path", "/"),
+        5u64 => (":path", "/index.html"),
+        6u64 => (":scheme", "http"),
+        7u64 => (":scheme", "https"),
+        8u64 => (":status", "200"),
+        9u64 => (":status", "204"),
+        10u64 => (":status", "206"),
+        11u64 => (":status", "304"),
+        12u64 => (":status", "400"),
+        13u64 => (":status", "404"),
+        14u64 => (":status", "500"),
+        15u64 => ("accept-charset", ""),
+        16u64 => ("accept-encoding", "gzip, deflate"),
+        17u64 => ("accept-language", ""),
+        18u64 => ("accept-ranges", ""),
+        19u64 => ("accept", ""),
+        20u64 => ("access-control-allow-origin", ""),
+        21u64 => ("age", ""),
+        22u64 => ("allow", ""),
+        23u64 => ("authorization", ""),
+        24u64 => ("cache-control", ""),
+        25u64 => ("content-disposition", ""),
+        26u64 => ("content-encoding", ""),
+        27u64 => ("content-language", ""),
+        28u64 => ("content-length", ""),
+        29u64 => ("content-location", ""),
+        30u64 => ("content-range", ""),
+        31u64 => ("content-type", ""),
+        32u64 => ("cookie", ""),
+        33u64 => ("date", ""),
+        34u64 => ("etag", ""),
+        35u64 => ("expect", ""),
+        36u64 => ("expires", ""),
+        37u64 => ("from", ""),
+        38u64 => ("host", ""),
+        39u64 => ("if-match", ""),
+        40u64 => ("if-modified-since", ""),
+        41u64 => ("if-none-match", ""),
+        42u64 => ("if-range", ""),
+        43u64 => ("if-unmodified-since", ""),
+        44u64 => ("last-modified", ""),
+        45u64 => ("link", ""),
+        46u64 => ("location", ""),
+        47u64 => ("max-forwards", ""),
+        48u64 => ("proxy-authenticate", ""),
+        49u64 => ("proxy-authorization", ""),
+        50u64 => ("range", ""),
+        51u64 => ("referer", ""),
+        52u64 => ("refresh", ""),
+        53u64 => ("retry-after", ""),
+        54u64 => ("server", ""),
+        55u64 => ("set-cookie", ""),
+        56u64 => ("strict-transport-security", ""),
+        57u64 => ("transfer-encoding", ""),
+        58u64 => ("user-agent", ""),
+        59u64 => ("vary", ""),
+        60u64 => ("via", ""),
+        61u64 => ("www-authenticate", ""),
+        _ => ("", ""),
+    }
+}
+
+priv fn hpack_encode_int(mut out: std.bytes.Bytes, prefix_bits: u64, prefix_mask: u8, val: u64) {
+    let max_prefix = (1u64 << prefix_bits) - 1u64
+    if val < max_prefix {
+        out.push_byte(prefix_mask | val.to_u8())
+        return
+    }
+    out.push_byte(prefix_mask | max_prefix.to_u8())
+    let rem = val - max_prefix
+    while rem >= 128u64 {
+        out.push_byte(((rem & 127u64) | 128u64).to_u8())
+        rem = rem >> 7u64
+    }
+    out.push_byte(rem.to_u8())
+}
+
+priv fn hpack_encode_str(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    hpack_encode_int(mut out, 7u64, 0x00u8, b.len())
+    out.push_bytes(b)
+}
+
+priv fn hpack_encode_literal_indexed_name(mut out: std.bytes.Bytes, name_idx: u64, value: str) {
+    // Literal Header Field without Indexing: 0000xxxx
+    hpack_encode_int(mut out, 4u64, 0x00u8, name_idx)
+    hpack_encode_str(mut out, value)
+}
+
+priv fn hpack_encode_literal_new_name(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_byte(0x00u8)
+    hpack_encode_str(mut out, name)
+    hpack_encode_str(mut out, value)
+}
+
+priv fn hpack_decode_int(buf: [u8], mut pos: u64, prefix_bits: u64) -> Option<u64> {
+    if pos >= buf.len() { return .None }
+    let max_prefix = (1u64 << prefix_bits) - 1u64
+    let v = buf[pos].to_u64() & max_prefix
+    pos += 1u64
+    if v < max_prefix { return .Some(v) }
+    let m: u64 = 0u64
+    while pos < buf.len() && m < 63u64 {
+        let b = buf[pos].to_u64()
+        pos += 1u64
+        v += (b & 127u64) << m
+        if (b & 128u64) == 0u64 { return .Some(v) }
+        m += 7u64
+    }
+    .None
+}
+
+priv fn hpack_decode_str(buf: [u8], mut pos: u64) -> Option<str> {
+    if pos >= buf.len() { return .None }
+    let huffman = (buf[pos] & 0x80u8) != 0u8
+    let slen = hpack_decode_int(buf, mut pos, 7u64)?
+    if slen > buf.len() - pos { return .None }
+    let slice = buf[pos..(pos + slen)]
+    pos += slen
+    if huffman {
+        // Non-Huffman literal strings are standard in clean-room gRPC; reject invalid Huffman cleanly
+        return .None
+    }
+    try { .Some(std.text.from_utf8_slice(slice)?) } catch { std.Malformed { .. } => .None }
+}
+
+priv fn hpack_lookup(idx: u64, dyn_table: [(str, str)]) -> (str, str) {
+    if idx >= 1u64 && idx <= 61u64 {
+        return hpack_static_entry(idx)
+    }
+    if idx >= 62u64 {
+        let off = idx - 62u64
+        if off < dyn_table.len() {
+            // Dynamic table is stored oldest-first; index 62 is the newest entry at len-1
+            let pair = dyn_table[dyn_table.len() - 1u64 - off]
+            return (pair.0.clone(), pair.1.clone())
+        }
+    }
+    ("", "")
+}
+
+/// Decodes an HPACK header block into `(name, value)` pairs, updating `dyn_table` for incremental indexing.
+pub fn hpack_decode_block(buf: [u8], mut dyn_table: Vec<(str, str)>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let b = buf[pos]
+        if (b & 0x80u8) != 0u8 {
+            // Indexed Header Field (1xxxxxxx)
+            let .Some(idx) = hpack_decode_int(buf, mut pos, 7u64) else { break }
+            let (k, v) = hpack_lookup(idx, dyn_table.view_of())
+            if k.len() > 0u64 { out.push((k, v)) }
+        } else if (b & 0xc0u8) == 0x40u8 {
+            // Literal Header Field with Incremental Indexing (01xxxxxx)
+            let .Some(idx) = hpack_decode_int(buf, mut pos, 6u64) else { break }
+            let name = if idx > 0u64 {
+                let (k, _) = hpack_lookup(idx, dyn_table.view_of())
+                k
+            } else {
+                let .Some(s) = hpack_decode_str(buf, mut pos) else { break }
+                s
+            }
+            let .Some(val) = hpack_decode_str(buf, mut pos) else { break }
+            dyn_table.push((name.clone(), val.clone()))
+            out.push((name, val))
+        } else if (b & 0xe0u8) == 0x20u8 {
+            // Dynamic Table Size Update (001xxxxx)
+            let .Some(new_sz) = hpack_decode_int(buf, mut pos, 5u64) else { break }
+            if new_sz == 0u64 { dyn_table.clear() }
+        } else {
+            // Literal without Indexing (0000xxxx) or Never Indexed (0001xxxx)
+            let .Some(idx) = hpack_decode_int(buf, mut pos, 4u64) else { break }
+            let name = if idx > 0u64 {
+                let (k, _) = hpack_lookup(idx, dyn_table.view_of())
+                k
+            } else {
+                let .Some(s) = hpack_decode_str(buf, mut pos) else { break }
+                s
+            }
+            let .Some(val) = hpack_decode_str(buf, mut pos) else { break }
+            out.push((name, val))
+        }
+    }
+    out
+}
+
+pub fn hpack_encode_grpc_request_headers(rpc_path: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(96u64 + rpc_path.len())
+    out.push_byte(0x83u8) // :method: POST (static index 3)
+    out.push_byte(0x86u8) // :scheme: http (static index 6)
+    hpack_encode_literal_indexed_name(mut out, 4u64, rpc_path) // :path
+    hpack_encode_literal_indexed_name(mut out, 1u64, "localhost") // :authority
+    hpack_encode_literal_indexed_name(mut out, 31u64, "application/grpc") // content-type
+    hpack_encode_literal_new_name(mut out, "te", "trailers")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn hpack_encode_grpc_response_headers() -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    out.push_byte(0x88u8) // :status: 200 (static index 8)
+    hpack_encode_literal_indexed_name(mut out, 31u64, "application/grpc") // content-type
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn hpack_encode_grpc_trailers(grpc_status: i32, grpc_message: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(48u64 + grpc_message.len())
+    hpack_encode_literal_new_name(mut out, "grpc-status", "${grpc_status}")
+    if grpc_message.len() > 0u64 {
+        hpack_encode_literal_new_name(mut out, "grpc-message", grpc_message)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+// ---------- gRPC 5-Byte Length-Prefixed Framing ----------
+
+pub fn grpc_wrap_message(proto_payload: [u8]) -> Vec<u8> {
+    let n = proto_payload.len()
+    let out = std.bytes.Bytes.with_capacity(5u64 + n)
+    out.push_byte(0u8) // compressed = 0
+    out.push_byte(((n >> 24u64) & 0xffu64).to_u8())
+    out.push_byte(((n >> 16u64) & 0xffu64).to_u8())
+    out.push_byte(((n >> 8u64) & 0xffu64).to_u8())
+    out.push_byte((n & 0xffu64).to_u8())
+    out.push_bytes(proto_payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn grpc_unwrap_message(frame: [u8]) -> Option<Vec<u8>> {
+    if frame.len() < 5u64 { return .None }
+    if frame[0] != 0u8 { return .None } // compressed flag unsupported
+    let mlen = (frame[1].to_u64() << 24u64)
+        | (frame[2].to_u64() << 16u64)
+        | (frame[3].to_u64() << 8u64)
+        | frame[4].to_u64()
+    if 5u64 + mlen > frame.len() { return .None }
+    let out: Vec<u8> = Vec.with_capacity(mlen)
+    for i in 0u64..mlen { out.push(frame[5u64 + i]) }
+    .Some(out)
+}
+
+// ---------- HTTP/2 (h2c) Frame I/O ----------
+
+pub struct H2Frame {
+    pub ftype: u8,
+    pub flags: u8,
+    pub stream_id: u32,
+    pub payload: Vec<u8>,
+}
+
+pub fn h2_write_frame(
+    fd: i32,
+    ftype: u8,
+    flags: u8,
+    stream_id: u32,
+    payload: [u8],
+    timeout_ms: i32,
+) -> bool needs { DaemonNative } {
+    let plen = payload.len()
+    let sid = stream_id & 0x7fff_ffffu32
+    let out = std.bytes.Bytes.with_capacity(9u64 + plen)
+    out.push_byte(((plen >> 16u64) & 0xffu64).to_u8())
+    out.push_byte(((plen >> 8u64) & 0xffu64).to_u8())
+    out.push_byte((plen & 0xffu64).to_u8())
+    out.push_byte(ftype)
+    out.push_byte(flags)
+    out.push_byte(((sid >> 24u32) & 0xffu32).to_u8())
+    out.push_byte(((sid >> 16u32) & 0xffu32).to_u8())
+    out.push_byte(((sid >> 8u32) & 0xffu32).to_u8())
+    out.push_byte((sid & 0xffu32).to_u8())
+    out.push_bytes(payload)
+    DaemonNative.fd_write_all(fd, out.view_of(), timeout_ms) == 0i32
+}
+
+/// Reads one HTTP/2 frame. Returns `(rc, frame)` where `rc == 1` = ok, `0` = EOF, `-2` = timeout, `-1` = error.
+pub fn h2_read_frame(fd: i32, timeout_ms: i32) -> (i32, H2Frame) needs { DaemonNative } {
+    let empty = H2Frame { ftype: 0u8, flags: 0u8, stream_id: 0u32, payload: [] }
+    let hdr: [u8; 9] = [0u8; 9]
+    let hrc = DaemonNative.fd_read_exact(fd, mut hdr[0..9], timeout_ms)
+    if hrc == 1i32 { return (0i32, empty) }
+    if hrc == -2i32 { return (-2i32, empty) }
+    if hrc != 0i32 { return (-1i32, empty) }
+
+    let plen = (hdr[0].to_u64() << 16u64) | (hdr[1].to_u64() << 8u64) | hdr[2].to_u64()
+    let ftype = hdr[3]
+    let flags = hdr[4]
+    let sid = (((hdr[5].to_u32() & 0x7fu32) << 24u32)
+        | (hdr[6].to_u32() << 16u32)
+        | (hdr[7].to_u32() << 8u32)
+        | hdr[8].to_u32())
+
+    if plen > 4_194_304u64 { return (-1i32, empty) } // 4 MiB safety cap
+    let payload: Vec<u8> = Vec.with_capacity(plen)
+    if plen > 0u64 {
+        for _i in 0u64..plen { payload.push(0u8) }
+        let prc = DaemonNative.fd_read_exact(fd, mut payload.items.slice_mut(0u64, plen), timeout_ms)
+        if prc != 0i32 { return (-1i32, empty) }
+    }
+    (1i32, H2Frame { ftype, flags, stream_id: sid, payload })
+}
+
+/// Peeks initial bytes of an accepted Unix socket connection to distinguish
+/// HTTP/2 h2c preface (`"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"`) from BatUin NDJSON line IPC.
+/// Returns: `1` = HTTP/2 h2c, `0` = NDJSON line IPC, `-1` = EOF/error/timeout.
+pub fn daemon_detect_h2c(fd: i32, timeout_ms: i32) -> i32 needs { DaemonNative } {
+    let preface: [u8] = H2_CLIENT_PREFACE
+    let probe: [u8; 24] = [0u8; 24]
+    let n: u64 = 0u64
+    let rc = DaemonNative.fd_peek(fd, mut probe[0..24], timeout_ms, mut n)
+    if rc != 1i32 || n == 0u64 { return -1i32 }
+
+    // Fast path: NDJSON starts with '{' (or whitespace), never 'P'
+    if probe[0] != preface[0] { return 0i32 }
+
+    // Verify prefix matches HTTP/2 preface, retrying briefly if preface was fragmented across writes
+    let attempts: i32 = 0i32
+    while attempts < 40i32 {
+        let check_len = std.num.min(n, 24u64)
+        for i in 0u64..check_len {
+            if probe[i] != preface[i] { return 0i32 }
+        }
+        if n >= 24u64 { return 1i32 }
+        DaemonNative.sleep_ms(5i64)
+        let r2 = DaemonNative.fd_peek(fd, mut probe[0..24], 50i32, mut n)
+        if r2 != 1i32 || n == 0u64 { return 0i32 }
+        attempts += 1i32
+    }
+    0i32
+}
+
+priv fn h2_strip_header_block(payload: [u8], flags: u8) -> [u8] {
+    let start: u64 = 0u64
+    let end = payload.len()
+    if (flags & H2_FLAG_PADDED) != 0u8 {
+        if start >= end { return payload[0..0] }
+        let pad_len = payload[start].to_u64()
+        start += 1u64
+        if pad_len > end - start { return payload[0..0] }
+        end -= pad_len
+    }
+    if (flags & H2_FLAG_PRIORITY) != 0u8 {
+        if start + 5u64 > end { return payload[0..0] }
+        start += 5u64
+    }
+    payload[start..end]
+}
+
+priv fn h2_strip_data_payload(payload: [u8], flags: u8) -> [u8] {
+    let start: u64 = 0u64
+    let end = payload.len()
+    if (flags & H2_FLAG_PADDED) != 0u8 {
+        if start >= end { return payload[0..0] }
+        let pad_len = payload[start].to_u64()
+        start += 1u64
+        if pad_len > end - start { return payload[0..0] }
+        end -= pad_len
+    }
+    payload[start..end]
+}
+
+// ---------- gRPC RPC Dispatcher (shares HistoryTable & history.db with NDJSON IPC) ----------
+
+/// Dispatches one gRPC RPC on `/history.History/{StartHistory,EndHistory,Status,Search,TailHistory,Shutdown}`.
+/// Returns `(grpc_status, grpc_message, response_protobuf_bytes)`.
+pub fn daemon_dispatch_grpc_rpc(
+    cfg: Config,
+    dcfg: DaemonConfig,
+    mut st: DaemonState,
+    rpc_path: str,
+    req_proto: [u8],
+) -> (i32, str, Vec<u8>) needs {
+    DaemonNative, SqliteNative, SodiumNative, SysNative, OpenSslNative,
+    std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns,
+} {
+    let _ = dcfg
+    st.requests += 1u64
+
+    if rpc_path == "/history.History/StartHistory" || rpc_path.ends_with("/StartHistory") {
+        let .Some(req) = pb_decode_start_history_req(req_proto) else {
+            return (3i32, "invalid StartHistoryRequest protobuf", [])
+        }
+        if req.command.len() == 0u64 {
+            return (3i32, "missing command", [])
+        }
+        let id = uuid_v7_compact()
+        let ts_ns = if req.timestamp > 0i64 { req.timestamp } else { sys_wall_time_ns() }
+        let cwd = if req.cwd.len() > 0u64 { req.cwd } else { sys_cwd() }
+        let hostname = if req.hostname.len() > 0u64 { req.hostname } else { sys_host_user() }
+        let session = if req.session.len() > 0u64 { req.session } else { uuid_v7_compact() }
+
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, false)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { return (13i32, "failed to open history.db", []) }
+        defer db.close()
+
+        let entry = HistoryEntry {
+            id: id.clone(),
+            timestamp: ts_ns,
+            duration: -1i64,
+            exit: -1i64,
+            command: req.command,
+            cwd,
+            session,
+            hostname,
+            deleted_at: .None,
+            author: .Some(sys_username()),
+            intent: .None,
+            shell: .None,
+            author_kind: .None,
+        }
+        let saved = try { history_save(db, entry)?; true } catch { _ => false }
+        if !saved { return (13i32, "failed to save history entry", []) }
+
+        if entry.timestamp > st.last_seen_ts { st.last_seen_ts = entry.timestamp }
+        let _ = daemon_refresh_index(cfg, mut st)
+        daemon_broadcast_history_event(mut st, "start", entry)
+
+        return (0i32, "", pb_encode_start_history_resp(PbStartHistoryResponse { id }))
+    }
+
+    if rpc_path == "/history.History/EndHistory" || rpc_path.ends_with("/EndHistory") {
+        let .Some(req) = pb_decode_end_history_req(req_proto) else {
+            return (3i32, "invalid EndHistoryRequest protobuf", [])
+        }
+        if req.id.len() == 0u64 {
+            return (3i32, "missing id", [])
+        }
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, false)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { return (13i32, "failed to open history.db", []) }
+        defer db.close()
+
+        let now_ns = sys_wall_time_ns()
+        let updated_opt: Option<HistoryEntry> = try { history_update_end(db, req.id, req.exit, req.duration, now_ns)? } catch { _ => .None }
+        let .Some(updated) = updated_opt else { return (5i32, "history id not found", []) }
+
+        if cfg.sync_records {
+            let _ = try { store_append_history_create(cfg, updated)? } catch { _ => () }
+        }
+        let _ = daemon_refresh_index(cfg, mut st)
+        daemon_broadcast_history_event(mut st, "end", updated)
+
+        return (0i32, "", pb_encode_end_history_resp(PbEndHistoryResponse { id: updated.id, idx: st.requests }))
+    }
+
+    if rpc_path == "/history.History/Status" || rpc_path.ends_with("/Status") {
+        let resp = PbStatusResponse {
+            healthy: true,
+            version: BATUIN_VERSION,
+            pid: DaemonNative.getpid(),
+        }
+        return (0i32, "", pb_encode_status_resp(resp))
+    }
+
+    if rpc_path == "/history.History/Search" || rpc_path.ends_with("/Search") {
+        let .Some(req) = pb_decode_search_req(req_proto) else {
+            return (3i32, "invalid SearchRequest protobuf", [])
+        }
+        let _ = daemon_watch_and_refresh_index(cfg, mut st)
+        let limit: u64 = if req.limit > 0i64 { req.limit.to_u64() } else { 20u64 }
+        let fm = parse_filter_mode(if req.filter_mode.len() > 0u64 { req.filter_mode } else { "global" })
+        let sm = parse_search_mode(if req.search_mode.len() > 0u64 { req.search_mode } else { "fuzzy" })
+        let ws = if fm == FilterMode.Workspace && req.cwd.len() > 0u64 { find_workspace_root(req.cwd) ?? "" } else { "" }
+
+        let hits = st.search_engine.search_table(
+            st.index_table,
+            req.query,
+            sm,
+            fm,
+            req.host,
+            req.session,
+            req.cwd,
+            ws,
+            limit,
+        )
+        let items: Vec<PbHistoryItem> = Vec.with_capacity(hits.len())
+        for i in 0u64..hits.len() {
+            let row = hits[i].row
+            items.push(PbHistoryItem {
+                id: st.index_table.id_str(row),
+                command: st.index_table.cmd_str(row),
+                timestamp: st.index_table.timestamp(row),
+                duration: st.index_table.duration(row),
+                exit: st.index_table.exit_code(row),
+                cwd: st.index_table.cwd_str(row),
+                session: st.index_table.session_str(row),
+                hostname: st.index_table.host_str(row),
+            })
+        }
+        return (0i32, "", pb_encode_search_resp(PbSearchResponse { items }))
+    }
+
+    if rpc_path == "/history.History/TailHistory" || rpc_path.ends_with("/TailHistory") {
+        let .Some(req) = pb_decode_tail_history_req(req_proto) else {
+            return (3i32, "invalid TailHistoryRequest protobuf", [])
+        }
+        let _ = daemon_watch_and_refresh_index(cfg, mut st)
+        let want: u64 = if req.count > 0i64 { req.count.to_u64() } else { 10u64 }
+        let take = std.num.min(want, st.index_table.rows)
+        let items: Vec<PbHistoryItem> = Vec.with_capacity(take)
+        for row in 0u64..take {
+            items.push(PbHistoryItem {
+                id: st.index_table.id_str(row),
+                command: st.index_table.cmd_str(row),
+                timestamp: st.index_table.timestamp(row),
+                duration: st.index_table.duration(row),
+                exit: st.index_table.exit_code(row),
+                cwd: st.index_table.cwd_str(row),
+                session: st.index_table.session_str(row),
+                hostname: st.index_table.host_str(row),
+            })
+        }
+        return (0i32, "", pb_encode_tail_history_resp(PbTailHistoryResponse { items }))
+    }
+
+    if rpc_path == "/history.History/Shutdown" || rpc_path.ends_with("/Shutdown") {
+        st.stop_requested = true
+        return (0i32, "", [])
+    }
+
+    (12i32, "unimplemented RPC path: ${rpc_path}", [])
+}
+
+/// Handles an HTTP/2 (h2c) gRPC connection over Unix socket after the 24-byte preface has been consumed.
+pub fn daemon_handle_h2c_connection(
+    cfg: Config,
+    dcfg: DaemonConfig,
+    mut st: DaemonState,
+    cfd: i32,
+) needs {
+    DaemonNative, SqliteNative, SodiumNative, SysNative, OpenSslNative,
+    std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns,
+} {
+    let empty_bytes: [u8; 0] = []
+    // Send initial server SETTINGS frame
+    if !h2_write_frame(cfd, H2_FRAME_SETTINGS, 0x00u8, 0u32, empty_bytes[0..0], 1000i32) {
+        return
+    }
+
+    let dyn_table: Vec<(str, str)> = []
+    let active_stream: u32 = 0u32
+    let req_path = ""
+    let hdr_accum = std.bytes.Bytes.with_capacity(256u64)
+    let data_accum = std.bytes.Bytes.with_capacity(512u64)
+    let completed_rpcs: u64 = 0u64
+
+    while true {
+        // After completing at least one RPC, use a short poll timeout so single-shot clients don't stall the daemon loop
+        let rtimeout: i32 = if completed_rpcs > 0u64 && active_stream == 0u32 { 30i32 } else { 2000i32 }
+        let (rc, frame) = h2_read_frame(cfd, rtimeout)
+        if rc != 1i32 { break }
+
+        if frame.ftype == H2_FRAME_SETTINGS {
+            if (frame.flags & H2_FLAG_ACK) == 0u8 {
+                if !h2_write_frame(cfd, H2_FRAME_SETTINGS, H2_FLAG_ACK, 0u32, empty_bytes[0..0], 1000i32) {
+                    break
+                }
+            }
+            continue
+        }
+
+        if frame.ftype == H2_FRAME_PING {
+            if (frame.flags & H2_FLAG_ACK) == 0u8 {
+                let _ = h2_write_frame(cfd, H2_FRAME_PING, H2_FLAG_ACK, 0u32, frame.payload.view_of(), 1000i32)
+            }
+            continue
+        }
+
+        if frame.ftype == H2_FRAME_WINDOW_UPDATE {
+            continue
+        }
+
+        if frame.ftype == H2_FRAME_GOAWAY {
+            break
+        }
+
+        if frame.ftype == H2_FRAME_RST_STREAM {
+            if frame.stream_id == active_stream {
+                active_stream = 0u32
+                req_path = ""
+                hdr_accum.clear()
+                data_accum.clear()
+            }
+            continue
+        }
+
+        if frame.ftype == H2_FRAME_HEADERS && frame.stream_id > 0u32 {
+            active_stream = frame.stream_id
+            hdr_accum.clear()
+            data_accum.clear()
+            req_path = ""
+            let hb = h2_strip_header_block(frame.payload.view_of(), frame.flags)
+            hdr_accum.push_bytes(hb)
+            if (frame.flags & H2_FLAG_END_HEADERS) != 0u8 {
+                let headers = hpack_decode_block(hdr_accum.view_of(), mut dyn_table)
+                for hi in 0u64..headers.len() {
+                    let (hk, hv) = headers[hi]
+                    if hk == ":path" { req_path = hv.clone() }
+                }
+            }
+            if (frame.flags & H2_FLAG_END_STREAM) != 0u8 {
+                let (gstatus, gmsg, resp_pb) = daemon_dispatch_grpc_rpc(cfg, dcfg, mut st, req_path, empty_bytes[0..0])
+                let resp_hdr = hpack_encode_grpc_response_headers()
+                let _ = h2_write_frame(cfd, H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, active_stream, resp_hdr.view_of(), 1000i32)
+                if gstatus == 0i32 {
+                    let wrapped = grpc_wrap_message(resp_pb.view_of())
+                    let _ = h2_write_frame(cfd, H2_FRAME_DATA, 0x00u8, active_stream, wrapped.view_of(), 1000i32)
+                }
+                let trailers = hpack_encode_grpc_trailers(gstatus, gmsg)
+                let _ = h2_write_frame(cfd, H2_FRAME_HEADERS, H2_FLAG_END_STREAM | H2_FLAG_END_HEADERS, active_stream, trailers.view_of(), 1000i32)
+                completed_rpcs += 1u64
+                active_stream = 0u32
+                req_path = ""
+                hdr_accum.clear()
+                data_accum.clear()
+            }
+            continue
+        }
+
+        if frame.ftype == H2_FRAME_CONTINUATION && frame.stream_id == active_stream && active_stream > 0u32 {
+            hdr_accum.push_bytes(frame.payload.view_of())
+            if (frame.flags & H2_FLAG_END_HEADERS) != 0u8 {
+                let headers = hpack_decode_block(hdr_accum.view_of(), mut dyn_table)
+                for hi in 0u64..headers.len() {
+                    let (hk, hv) = headers[hi]
+                    if hk == ":path" { req_path = hv.clone() }
+                }
+            }
+            continue
+        }
+
+        if frame.ftype == H2_FRAME_DATA && frame.stream_id == active_stream && active_stream > 0u32 {
+            let chunk = h2_strip_data_payload(frame.payload.view_of(), frame.flags)
+            data_accum.push_bytes(chunk)
+            if chunk.len() > 0u64 {
+                // Replenish connection + stream flow-control windows
+                let inc = chunk.len()
+                let wu: [u8; 4] = [
+                    ((inc >> 24u64) & 0x7fu64).to_u8(),
+                    ((inc >> 16u64) & 0xffu64).to_u8(),
+                    ((inc >> 8u64) & 0xffu64).to_u8(),
+                    (inc & 0xffu64).to_u8(),
+                ]
+                let _ = h2_write_frame(cfd, H2_FRAME_WINDOW_UPDATE, 0x00u8, 0u32, wu[0..4], 1000i32)
+                let _ = h2_write_frame(cfd, H2_FRAME_WINDOW_UPDATE, 0x00u8, active_stream, wu[0..4], 1000i32)
+            }
+            if (frame.flags & H2_FLAG_END_STREAM) != 0u8 {
+                let req_pb = match grpc_unwrap_message(data_accum.view_of()) {
+                    .Some(pb) => pb,
+                    .None => [],
+                }
+                let (gstatus, gmsg, resp_pb) = daemon_dispatch_grpc_rpc(cfg, dcfg, mut st, req_path, req_pb.view_of())
+                let resp_hdr = hpack_encode_grpc_response_headers()
+                let _ = h2_write_frame(cfd, H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, active_stream, resp_hdr.view_of(), 1000i32)
+                if gstatus == 0i32 {
+                    let wrapped = grpc_wrap_message(resp_pb.view_of())
+                    let _ = h2_write_frame(cfd, H2_FRAME_DATA, 0x00u8, active_stream, wrapped.view_of(), 1000i32)
+                }
+                let trailers = hpack_encode_grpc_trailers(gstatus, gmsg)
+                let _ = h2_write_frame(cfd, H2_FRAME_HEADERS, H2_FLAG_END_STREAM | H2_FLAG_END_HEADERS, active_stream, trailers.view_of(), 1000i32)
+                completed_rpcs += 1u64
+                active_stream = 0u32
+                req_path = ""
+                hdr_accum.clear()
+                data_accum.clear()
+            }
+            continue
+        }
+    }
+}
+
+// ---------- gRPC-over-h2c Client Helper ----------
+
+pub struct GrpcCallResult {
+    pub ok: bool,
+    pub http_status: u16,
+    pub grpc_status: i32,
+    pub grpc_message: str,
+    pub payload: Vec<u8>,
+}
+
+/// Sends an HTTP/2 h2c client preface + `SETTINGS` + gRPC `HEADERS` + `DATA(END_STREAM)` over an open socket `fd`.
+pub fn daemon_grpc_send_request(
+    fd: i32,
+    rpc_path: str,
+    req_proto: [u8],
+    timeout_ms: i32,
+) -> bool needs { DaemonNative } {
+    let preface: [u8] = H2_CLIENT_PREFACE
+    if DaemonNative.fd_write_all(fd, preface, timeout_ms) != 0i32 { return false }
+    let empty_bytes: [u8; 0] = []
+    if !h2_write_frame(fd, H2_FRAME_SETTINGS, 0x00u8, 0u32, empty_bytes[0..0], timeout_ms) { return false }
+    let hdr = hpack_encode_grpc_request_headers(rpc_path)
+    if !h2_write_frame(fd, H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, 1u32, hdr.view_of(), timeout_ms) { return false }
+    let body = grpc_wrap_message(req_proto)
+    h2_write_frame(fd, H2_FRAME_DATA, H2_FLAG_END_STREAM, 1u32, body.view_of(), timeout_ms)
+}
+
+/// Receives a gRPC-over-h2c response (handling `SETTINGS`, `PING`, `WINDOW_UPDATE`, response `HEADERS`, `DATA`, trailing `HEADERS`) from `fd`.
+pub fn daemon_grpc_recv_response(fd: i32, timeout_ms: i32) -> GrpcCallResult needs { DaemonNative } {
+    let res = GrpcCallResult {
+        ok: false,
+        http_status: 0u16,
+        grpc_status: -1i32,
+        grpc_message: "",
+        payload: [],
+    }
+    let dyn_table: Vec<(str, str)> = []
+    let data_accum = std.bytes.Bytes.with_capacity(512u64)
+    let empty_bytes: [u8; 0] = []
+    let stream_done = false
+
+    while !stream_done {
+        let (rc, frame) = h2_read_frame(fd, timeout_ms)
+        if rc != 1i32 { break }
+
+        if frame.ftype == H2_FRAME_SETTINGS {
+            if (frame.flags & H2_FLAG_ACK) == 0u8 {
+                let _ = h2_write_frame(fd, H2_FRAME_SETTINGS, H2_FLAG_ACK, 0u32, empty_bytes[0..0], timeout_ms)
+            }
+            continue
+        }
+        if frame.ftype == H2_FRAME_PING {
+            if (frame.flags & H2_FLAG_ACK) == 0u8 {
+                let _ = h2_write_frame(fd, H2_FRAME_PING, H2_FLAG_ACK, 0u32, frame.payload.view_of(), timeout_ms)
+            }
+            continue
+        }
+        if frame.ftype == H2_FRAME_WINDOW_UPDATE {
+            continue
+        }
+        if frame.ftype == H2_FRAME_GOAWAY || frame.ftype == H2_FRAME_RST_STREAM {
+            break
+        }
+        if frame.ftype == H2_FRAME_HEADERS && frame.stream_id == 1u32 {
+            let hb = h2_strip_header_block(frame.payload.view_of(), frame.flags)
+            let hdrs = hpack_decode_block(hb, mut dyn_table)
+            for i in 0u64..hdrs.len() {
+                let (k, v) = hdrs[i]
+                if k == ":status" {
+                    let s_opt: Option<u64> = try { .Some(std.num.parse_u64(v)?) } catch { _ => .None }
+                    if s_opt is .Some(sc) { res.http_status = sc.to_u16() }
+                } else if k == "grpc-status" {
+                    let g_opt: Option<i64> = try { .Some(std.num.parse_i64(v)?) } catch { _ => .None }
+                    if g_opt is .Some(gs) { res.grpc_status = gs.to_i32() }
+                } else if k == "grpc-message" {
+                    res.grpc_message = v.clone()
+                }
+            }
+            if (frame.flags & H2_FLAG_END_STREAM) != 0u8 {
+                stream_done = true
+            }
+            continue
+        }
+        if frame.ftype == H2_FRAME_DATA && frame.stream_id == 1u32 {
+            let chunk = h2_strip_data_payload(frame.payload.view_of(), frame.flags)
+            data_accum.push_bytes(chunk)
+            if (frame.flags & H2_FLAG_END_STREAM) != 0u8 {
+                stream_done = true
+            }
+            continue
+        }
+    }
+
+    if data_accum.len() >= 5u64 {
+        if grpc_unwrap_message(data_accum.view_of()) is .Some(pb) {
+            res.payload = pb
+        }
+    }
+    res.ok = stream_done && res.http_status == 200u16 && res.grpc_status == 0i32
+    res
+}
+
+/// Executes a full gRPC-over-HTTP/2 (h2c) unary RPC over a daemon Unix domain socket.
+pub fn daemon_grpc_call(
+    socket_path: str,
+    rpc_path: str,
+    req_proto: [u8],
+    timeout_ms: i32,
+) -> GrpcCallResult needs { DaemonNative } {
+    let err = GrpcCallResult {
+        ok: false,
+        http_status: 0u16,
+        grpc_status: -1i32,
+        grpc_message: "connect failed",
+        payload: [],
+    }
+    let sp: [u8] = socket_path
+    let fd = DaemonNative.unix_connect(sp, timeout_ms)
+    if fd < 0i32 { return err }
+    defer { let _ = DaemonNative.fd_close(fd) }
+    if !daemon_grpc_send_request(fd, rpc_path, req_proto, timeout_ms) {
+        return GrpcCallResult {
+            ok: false,
+            http_status: 0u16,
+            grpc_status: -1i32,
+            grpc_message: "write failed",
+            payload: [],
+        }
+    }
+    daemon_grpc_recv_response(fd, timeout_ms)
 }
