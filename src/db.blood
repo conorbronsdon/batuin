@@ -39,11 +39,130 @@ pub struct StoreHostTagStatus {
     pub last_ts: i64,
 }
 
+priv const HISTORY_SQLX_MIGRATIONS_SQL: str =
+    "CREATE TABLE IF NOT EXISTS _sqlx_migrations (
+        version BIGINT PRIMARY KEY,
+        description TEXT NOT NULL,
+        installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        success BOOLEAN NOT NULL,
+        checksum BLOB NOT NULL,
+        execution_time BIGINT NOT NULL
+    );
+    INSERT OR IGNORE INTO _sqlx_migrations(version, description, success, checksum, execution_time) VALUES
+        (20210422143411, 'create history', 1, X'DE046D5BCA11549EB2991F9467F06B582D3029C54BEA151DFAAF7A65F55A8C78630F3B89992D3CA30D147B0F4290294D', 0),
+        (20220505083406, 'create-events', 1, X'554F5DB82678149648689CCDCAEAD3FA6F7C8AEC822E8E4BAB1D080309C5A1A22F0A04D2B0CC1CC52BB1A59D1B5014EC', 0),
+        (20220806155627, 'interactive search index', 1, X'F0C741A033A036E541B1F4D273248F1A341F096BA369CF5D28FE5F12CD9CBCD8967D5B6F312B942FE4C206BD332429EC', 0),
+        (20230315220114, 'drop-events', 1, X'C6871DAF29C4A47C3C43952BBA53A0C1718CB9B1919185932948E04F605DB1D1746079989173F26B732070713C5468F1', 0),
+        (20230319185725, 'deleted at', 1, X'5CF1D54350C731C5765AF8250E1B5F16DC105637A951DBD7EFFD5C23D3695E8C3D9442FA4375234784D7D3D8C7689D93', 0),
+        (20260224000100, 'history author intent', 1, X'6AF518B6ECE5B98FD5C90269DCAC379DFA67E703B9D4C9A78C4F8E35B401A7E35474282CB15C46CD115D3926236EEAB4', 0),
+        (20260709214605, 'shell', 1, X'5376BB3DDC6A9956652BFF2B9807B64A83219A4201D1F1E7DE9F7760F2507F191856AE5F549A7613253D1284C9A1B988', 0),
+        (20260723000000, 'active history index', 1, X'6BC43445BDE5D10E5FC67CD65582909252E77AECB824752B6E56244F9C98F8CA6ED0F40E0EB2AFCD460F3EAB5B3F08CC', 0),
+        (20260723000001, 'filtered history indexes', 1, X'5502679A723DED41B318956CB1EA770759422BE85B6E70D87A0E551683435DCAA4E330FDCAED52E8442E31AE505ADBAB', 0),
+        (20260723000002, 'hostname index', 1, X'E371C194B8F4CD5136C0B2D3B3E2F15EC51EA2FC817127027AAB01BA74B7CED6C9BE50DAB36FDACBA08AD9A6CC77909A', 0),
+        (20260723000003, 'drop command index', 1, X'C5C70AC44A0AB942F4EA0AE23A6A998305936951F178CB248467E722AD735CB7846B89F5157E254A546F80E016FB7A65', 0),
+        (20260818000000, 'history author kind', 1, X'6894B1FD1E7F1A7922BE6F93D2B5DF3B4EE022BA467AB0AF409294F19B64EAEB63234CB9C7BC228877331121F4F05896', 0);"
+
+priv fn db_ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32u8) } else { out.push_byte(c) }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
 pub fn init_history_schema(db: SqliteDb) needs { SqliteNative } fails { SqliteError } {
     let check = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history' LIMIT 1")?
     let exists = check.step()?
     check.finalize()
-    if exists { return }
+    if exists {
+        // Inspect existing columns to migrate legacy v1/partial history schemas safely without losing rows.
+        let has_deleted_at = false
+        let has_author = false
+        let has_intent = false
+        let has_shell = false
+        let has_author_kind = false
+        let tinfo = db.prepare("PRAGMA table_info(history)")?
+        while tinfo.step()? {
+            let cname = db_ascii_lower(tinfo.col_text(1i32))
+            if cname == "deleted_at" { has_deleted_at = true }
+            else if cname == "author" { has_author = true }
+            else if cname == "intent" { has_intent = true }
+            else if cname == "shell" { has_shell = true }
+            else if cname == "author_kind" { has_author_kind = true }
+        }
+        tinfo.finalize()
+
+        // Inspect existing indexes on `history`.
+        let has_idx_ts = false
+        let has_idx_active = false
+        let has_idx_session = false
+        let has_idx_cwd = false
+        let has_idx_hostname = false
+        let has_obsolete_cmd_idx = false
+        let istmt = db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='history'")?
+        while istmt.step()? {
+            let iname = db_ascii_lower(istmt.col_text(0i32))
+            if iname == "idx_history_timestamp" { has_idx_ts = true }
+            else if iname == "idx_history_active_timestamp" { has_idx_active = true }
+            else if iname == "idx_history_session_timestamp" { has_idx_session = true }
+            else if iname == "idx_history_cwd_timestamp" { has_idx_cwd = true }
+            else if iname == "idx_history_hostname_timestamp" { has_idx_hostname = true }
+            else if iname == "idx_history_command_timestamp" { has_obsolete_cmd_idx = true }
+        }
+        istmt.finalize()
+
+        // Check whether `_sqlx_migrations` already contains all 12 expected migration entries.
+        let migrations_ok = false
+        let mchk = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='_sqlx_migrations' LIMIT 1")?
+        let has_mig_tbl = mchk.step()?
+        mchk.finalize()
+        if has_mig_tbl {
+            let mcnt = db.prepare("SELECT count(1) FROM _sqlx_migrations WHERE version IN (20210422143411, 20220505083406, 20220806155627, 20230315220114, 20230319185725, 20260224000100, 20260709214605, 20260723000000, 20260723000001, 20260723000002, 20260723000003, 20260818000000)")?
+            if mcnt.step()? && mcnt.col_i64(0i32) >= 12i64 {
+                migrations_ok = true
+            }
+            mcnt.finalize()
+        }
+
+        // Fast-path return with zero write locks when schema is already up-to-date.
+        if has_deleted_at && has_author && has_intent && has_shell && has_author_kind
+            && has_idx_ts && has_idx_active && has_idx_session && has_idx_cwd && has_idx_hostname
+            && !has_obsolete_cmd_idx && migrations_ok
+        {
+            return
+        }
+
+        if !has_deleted_at { db.exec("ALTER TABLE history ADD COLUMN deleted_at integer;")? }
+        if !has_author { db.exec("ALTER TABLE history ADD COLUMN author text;")? }
+        if !has_intent { db.exec("ALTER TABLE history ADD COLUMN intent text;")? }
+        if !has_shell { db.exec("ALTER TABLE history ADD COLUMN shell text;")? }
+        if !has_author_kind { db.exec("ALTER TABLE history ADD COLUMN author_kind integer;")? }
+
+        if !has_idx_ts {
+            db.exec("CREATE INDEX IF NOT EXISTS idx_history_timestamp on history(timestamp);")?
+        }
+        if !has_idx_active {
+            db.exec("CREATE INDEX IF NOT EXISTS idx_history_active_timestamp on history(timestamp) where deleted_at is null;")?
+        }
+        if !has_idx_session {
+            db.exec("CREATE INDEX IF NOT EXISTS idx_history_session_timestamp on history(session, timestamp) where deleted_at is null;")?
+        }
+        if !has_idx_cwd {
+            db.exec("CREATE INDEX IF NOT EXISTS idx_history_cwd_timestamp on history(cwd, timestamp) where deleted_at is null;")?
+        }
+        if !has_idx_hostname {
+            db.exec("CREATE INDEX IF NOT EXISTS idx_history_hostname_timestamp on history(lower(hostname), timestamp) where deleted_at is null;")?
+        }
+        if has_obsolete_cmd_idx {
+            db.exec("DROP INDEX IF EXISTS idx_history_command_timestamp;")?
+        }
+        if !migrations_ok {
+            db.exec(HISTORY_SQLX_MIGRATIONS_SQL)?
+        }
+        return
+    }
     db.exec(
         "PRAGMA journal_mode = WAL;
         PRAGMA journal_size_limit = 4194304;
@@ -64,33 +183,13 @@ pub fn init_history_schema(db: SqliteDb) needs { SqliteNative } fails { SqliteEr
             unique(timestamp, cwd, command)
         );
         CREATE INDEX IF NOT EXISTS idx_history_timestamp on history(timestamp);
-        CREATE INDEX IF NOT EXISTS idx_history_command_timestamp on history(command, timestamp);
         CREATE INDEX IF NOT EXISTS idx_history_active_timestamp on history(timestamp) where deleted_at is null;
         CREATE INDEX IF NOT EXISTS idx_history_session_timestamp on history(session, timestamp) where deleted_at is null;
         CREATE INDEX IF NOT EXISTS idx_history_cwd_timestamp on history(cwd, timestamp) where deleted_at is null;
         CREATE INDEX IF NOT EXISTS idx_history_hostname_timestamp on history(lower(hostname), timestamp) where deleted_at is null;
-        CREATE TABLE IF NOT EXISTS _sqlx_migrations (
-            version BIGINT PRIMARY KEY,
-            description TEXT NOT NULL,
-            installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-            success BOOLEAN NOT NULL,
-            checksum BLOB NOT NULL,
-            execution_time BIGINT NOT NULL
-        );
-        INSERT OR IGNORE INTO _sqlx_migrations(version, description, success, checksum, execution_time) VALUES
-            (20210422143411, 'create history', 1, X'DE046D5BCA11549EB2991F9467F06B582D3029C54BEA151DFAAF7A65F55A8C78630F3B89992D3CA30D147B0F4290294D', 0),
-            (20220505083406, 'create-events', 1, X'554F5DB82678149648689CCDCAEAD3FA6F7C8AEC822E8E4BAB1D080309C5A1A22F0A04D2B0CC1CC52BB1A59D1B5014EC', 0),
-            (20220806155627, 'interactive search index', 1, X'F0C741A033A036E541B1F4D273248F1A341F096BA369CF5D28FE5F12CD9CBCD8967D5B6F312B942FE4C206BD332429EC', 0),
-            (20230315220114, 'drop-events', 1, X'C6871DAF29C4A47C3C43952BBA53A0C1718CB9B1919185932948E04F605DB1D1746079989173F26B732070713C5468F1', 0),
-            (20230319185725, 'deleted at', 1, X'5CF1D54350C731C5765AF8250E1B5F16DC105637A951DBD7EFFD5C23D3695E8C3D9442FA4375234784D7D3D8C7689D93', 0),
-            (20260224000100, 'history author intent', 1, X'6AF518B6ECE5B98FD5C90269DCAC379DFA67E703B9D4C9A78C4F8E35B401A7E35474282CB15C46CD115D3926236EEAB4', 0),
-            (20260709214605, 'shell', 1, X'5376BB3DDC6A9956652BFF2B9807B64A83219A4201D1F1E7DE9F7760F2507F191856AE5F549A7613253D1284C9A1B988', 0),
-            (20260723000000, 'active history index', 1, X'6BC43445BDE5D10E5FC67CD65582909252E77AECB824752B6E56244F9C98F8CA6ED0F40E0EB2AFCD460F3EAB5B3F08CC', 0),
-            (20260723000001, 'filtered history indexes', 1, X'5502679A723DED41B318956CB1EA770759422BE85B6E70D87A0E551683435DCAA4E330FDCAED52E8442E31AE505ADBAB', 0),
-            (20260723000002, 'hostname index', 1, X'E371C194B8F4CD5136C0B2D3B3E2F15EC51EA2FC817127027AAB01BA74B7CED6C9BE50DAB36FDACBA08AD9A6CC77909A', 0),
-            (20260723000003, 'drop command index', 1, X'C5C70AC44A0AB942F4EA0AE23A6A998305936951F178CB248467E722AD735CB7846B89F5157E254A546F80E016FB7A65', 0),
-            (20260818000000, 'history author kind', 1, X'6894B1FD1E7F1A7922BE6F93D2B5DF3B4EE022BA467AB0AF409294F19B64EAEB63234CB9C7BC228877331121F4F05896', 0);"
+        DROP INDEX IF EXISTS idx_history_command_timestamp;"
     )?
+    db.exec(HISTORY_SQLX_MIGRATIONS_SQL)?
 }
 
 pub fn init_records_schema(db: SqliteDb) needs { SqliteNative } fails { SqliteError } {
@@ -346,9 +445,8 @@ pub fn history_list(
 }
 
 /// Fast-path history loader for search and interactive TUI.
-/// If `dedup` is true, deduplicates by `command` keeping the newest row (`MAX(timestamp)`).
-/// When `dedup` is true and no row-level filters are active, uses a covering-index scan on
-/// `idx_history_command_timestamp` joined back to `history` (~2.5-5x faster on large DBs).
+/// If `dedup` is true, deduplicates by `command` keeping the newest active row (`MAX(timestamp)`),
+/// scanning via the partial active indexes without requiring the dropped `idx_history_command_timestamp`.
 pub fn history_load_compact_like(
     db: SqliteDb,
     cwd_opt: Option<str>,
@@ -362,35 +460,6 @@ pub fn history_load_compact_like(
     dedup: bool,
     max_rows: u64,
 ) -> HistoryTable needs { SqliteNative } fails { SqliteError } {
-    let no_row_filters =
-        cwd_opt.is_none()
-        && cwd_prefix_opt.is_none()
-        && session_opt.is_none()
-        && host_opt.is_none()
-        && exit_opt.is_none()
-        && before_opt.is_none()
-        && after_opt.is_none()
-
-    if dedup && no_row_filters {
-        let sql = std.bytes.Bytes.with_capacity(384u64)
-        sql.push_str("SELECT h.id, h.timestamp, h.duration, h.exit, h.command, h.cwd, h.session, h.hostname FROM (SELECT command, max(timestamp) AS ts FROM history")
-        if cmd_like_opt.is_some() {
-            sql.push_str(" WHERE command LIKE ?1")
-        }
-        sql.push_str(" GROUP BY command) g JOIN history h ON h.command = g.command AND h.timestamp = g.ts WHERE h.deleted_at IS NULL ORDER BY h.timestamp DESC")
-        if max_rows > 0u64 {
-            sql.push_str(" LIMIT ")
-            sql.push_u64(max_rows)
-        }
-        let sql_str = try { sql.to_str()? } catch { std.Malformed { .. } => "" }
-        let stmt = db.prepare(sql_str)?
-        defer stmt.finalize()
-        if cmd_like_opt is .Some(pat) {
-            stmt.bind_text(1i32, pat)?
-        }
-        return stmt.load_history_table(max_rows)?
-    }
-
     let sql = std.bytes.Bytes.with_capacity(512u64)
     if dedup {
         sql.push_str("SELECT id, timestamp, duration, exit, command, cwd, session, hostname FROM (")
@@ -665,6 +734,10 @@ pub fn store_update_blobs(db: SqliteDb, id: str, data: [u8], cek: [u8]) needs { 
     stmt.bind_blob(2i32, cek)?
     stmt.bind_text(3i32, id)?
     let _ = stmt.step()?
+}
+
+pub fn store_delete_all(db: SqliteDb) needs { SqliteNative } fails { SqliteError } {
+    db.exec("DELETE FROM store")?
 }
 
 // ---------- meta.db (`meta` table) ----------

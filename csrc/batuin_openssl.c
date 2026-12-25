@@ -1,3 +1,6 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include <openssl/ssl.h>
 #include <openssl/err.h>
 #include <openssl/x509v3.h>
@@ -88,6 +91,7 @@ int32_t batuin_tls_connect_start(
     uint32_t *out_slot,
     uint32_t *out_gen
 ) {
+    (void)alpn_h2;
     (void)timeout_ms;
     if (fd < 0 || !out_slot || !out_gen) return -1;
 
@@ -143,13 +147,8 @@ int32_t batuin_tls_connect_start(
     }
     free(chost);
 
-    if (alpn_h2) {
-        static const unsigned char protos[] = { 8, 'h','t','t','p','/','1','.','1' };
-        SSL_set_alpn_protos(ssl, protos, sizeof(protos));
-    } else {
-        static const unsigned char protos[] = { 8, 'h','t','t','p','/','1','.','1' };
-        SSL_set_alpn_protos(ssl, protos, sizeof(protos));
-    }
+    static const unsigned char protos[] = { 8, 'h','t','t','p','/','1','.','1' };
+    SSL_set_alpn_protos(ssl, protos, sizeof(protos));
 
     int flags = fcntl(fd, F_GETFL, 0);
     if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
