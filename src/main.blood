@@ -334,12 +334,27 @@ priv fn cmd_history_last(cfg: Config, args: [str]) -> u8 needs { SqliteNative, S
     0u8
 }
 
-priv fn cmd_history_list(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub struct HistoryListOptions {
+    pub filter_cwd: bool,
+    pub filter_session: bool,
+    pub cmd_only: bool,
+    pub print0: bool,
+    pub reverse: bool,
+    pub limit: i64,
+    pub fmt: str,
+    pub tz: str,
+}
+
+/// Parses `batuin history list [OPTIONS]` matching Atuin 18.24.5:
+/// `-r, --reverse [<REVERSE>]` defaults to `true` (chronological oldest-first),
+/// and accepts `-r false`, `-r true`, `--reverse false`, `--reverse true`,
+/// `--reverse=false`, `--reverse=true`, `-r=false`, `-r=true`, and bare `-r` / `--reverse`.
+pub fn parse_history_list_args(cfg: Config, args: [str]) -> HistoryListOptions {
     let filter_cwd = false
     let filter_session = false
     let cmd_only = false
     let print0 = false
-    let reverse = false
+    let reverse = true
     let limit: i64 = 0i64
     let fmt = cfg.history_format.clone()
     let tz = cfg.timezone.clone()
@@ -352,16 +367,51 @@ priv fn cmd_history_list(cfg: Config, args: [str]) -> u8 needs { SqliteNative, S
         else if a == "--cmd-only" { cmd_only = true }
         else if a == "--human" { fmt = "{relativetime}\t{command}\t{duration}" }
         else if a == "--print0" { print0 = true }
-        else if a == "-r" || a == "--reverse" || a == "--reverse=true" { reverse = true }
-        else if a == "--reverse=false" { reverse = false }
+        else if a == "-r" || a == "--reverse" {
+            if i + 1u64 < args.len() {
+                let nxt = args[i + 1u64]
+                if nxt == "false" || nxt == "0" {
+                    reverse = false
+                    i += 1u64
+                } else if nxt == "true" || nxt == "1" {
+                    reverse = true
+                    i += 1u64
+                } else {
+                    reverse = true
+                }
+            } else {
+                reverse = true
+            }
+        }
+        else if a == "--reverse=false" || a == "-r=false" { reverse = false }
+        else if a == "--reverse=true" || a == "-r=true" { reverse = true }
         else if (a == "--format" || a == "-f") && i + 1u64 < args.len() { fmt = args[i + 1u64].clone(); i += 1u64 }
+        else if a.starts_with("--format=") { fmt = a[9..a.len()].clone() }
         else if (a == "--limit" || a == "-l") && i + 1u64 < args.len() { limit = parse_i64_or(args[i + 1u64], 0i64); i += 1u64 }
+        else if a.starts_with("--limit=") { limit = parse_i64_or(a[8..a.len()], 0i64) }
         else if (a == "--timezone" || a == "--tz") && i + 1u64 < args.len() { tz = args[i + 1u64].clone(); i += 1u64 }
+        else if a.starts_with("--timezone=") { tz = a[11..a.len()].clone() }
+        else if a.starts_with("--tz=") { tz = a[5..a.len()].clone() }
         i += 1u64
     }
 
-    let cwd_opt: Option<str> = if filter_cwd { .Some(sys_cwd()) } else { .None }
-    let sess_opt: Option<str> = if filter_session { std.sys.Env.var("ATUIN_SESSION") } else { .None }
+    HistoryListOptions {
+        filter_cwd,
+        filter_session,
+        cmd_only,
+        print0,
+        reverse,
+        limit,
+        fmt,
+        tz,
+    }
+}
+
+pub fn cmd_history_list(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let opts = parse_history_list_args(cfg, args)
+
+    let cwd_opt: Option<str> = if opts.filter_cwd { .Some(sys_cwd()) } else { .None }
+    let sess_opt: Option<str> = if opts.filter_session { std.sys.Env.var("ATUIN_SESSION") } else { .None }
 
     let db = try { open_history_db(cfg.db_path, true)? } catch {
         SqliteError { message, .. } => {
@@ -372,7 +422,7 @@ priv fn cmd_history_list(cfg: Config, args: [str]) -> u8 needs { SqliteNative, S
     defer db.close()
 
     let table = try {
-        history_load_compact(db, cwd_opt, .None, sess_opt, .None, .None, .None, .None, false, if limit > 0i64 { limit.to_u64() } else { 0u64 })?
+        history_load_compact(db, cwd_opt, .None, sess_opt, .None, .None, .None, .None, false, if opts.limit > 0i64 { opts.limit.to_u64() } else { 0u64 })?
     } catch {
         SqliteError { message, .. } => {
             std.sys.Stdio.eprintln("batuin history list: ${message}")
@@ -381,30 +431,31 @@ priv fn cmd_history_list(cfg: Config, args: [str]) -> u8 needs { SqliteNative, S
     }
 
     let now_ns = sys_wall_time_ns()
-    let tz_off = resolve_tz_offset_secs(tz, now_ns / 1_000_000_000i64)
+    let tz_off = resolve_tz_offset_secs(opts.tz, now_ns / 1_000_000_000i64)
     let nrows = table.rows
-    let sep = if print0 { "\0" } else { "\n" }
-    let need_ext = fmt.contains("{author}") || fmt.contains("{intent}") || fmt.contains("{shell}")
-    // `table` is newest-first; Atuin `history list` defaults oldest-first unless `--reverse`
+    let sep = if opts.print0 { "\0" } else { "\n" }
+    let need_ext = opts.fmt.contains("{author}") || opts.fmt.contains("{intent}") || opts.fmt.contains("{shell}")
+    // `table` is newest-first; Atuin 18.24.5 `history list` defaults `--reverse true` (oldest-first),
+    // and `--reverse false` prints newest-first.
     for k in 0u64..nrows {
-        let row = if reverse { k } else { nrows - 1u64 - k }
-        let line = if cmd_only {
+        let row = if opts.reverse { nrows - 1u64 - k } else { k }
+        let line = if opts.cmd_only {
             table.cmd_str(row)
         } else if need_ext {
             let rid = table.id_str(row)
             let ent_opt = try { history_load_by_id(db, rid)? } catch { _ => .None }
             if ent_opt is .Some(ent) {
-                format_history_line(fmt, ent, tz_off, now_ns)
+                format_history_line(opts.fmt, ent, tz_off, now_ns)
             } else {
                 format_history_template(
-                    fmt, rid, table.timestamp(row), table.duration(row), table.exit_code(row),
+                    opts.fmt, rid, table.timestamp(row), table.duration(row), table.exit_code(row),
                     table.cmd_str(row), table.cwd_str(row), table.session_str(row), table.host_str(row),
                     tz_off, now_ns,
                 )
             }
         } else {
             format_history_template(
-                fmt,
+                opts.fmt,
                 table.id_str(row),
                 table.timestamp(row),
                 table.duration(row),
@@ -464,7 +515,7 @@ priv fn cmd_search(cfg: Config, args: [str]) -> u8 needs {
         io_println("      --limit <N>              Limit result count")
         io_println("      --offset <N>             Offset result count")
         io_println("      --search-mode <MODE>     fuzzy|prefix|fulltext|skim|daemon-fuzzy")
-        io_println("      --filter-mode <MODE>     global|host|session|directory|workspace")
+        io_println("      --filter-mode <MODE>     global|host|session|session-preload|directory|workspace")
         io_println("      --author <AUTHOR>        Filter by author ($$all-user, $$all-agent, or name)")
         io_println("      --shell <SHELL>          Filter by shell")
         io_println("      --keymap-mode <MODE>     emacs|vim-normal|vim-insert")
@@ -687,7 +738,7 @@ pub fn main() -> u8 {
         if cmd == "dotfiles" { return cmd_dotfiles(cfg, args.view_of()) }
         if cmd == "scripts" { return cmd_scripts(cfg, args.view_of()) }
         // Setup
-        if cmd == "setup" { return cmd_setup(cfg, args.view_of()) }
+        if cmd == "setup" { return cmd_setup_full(cfg, args.view_of()) }
         if cmd == "import" { return cmd_import(cfg, args.view_of()) }
         if cmd == "doctor" {
             if args.len() >= 3u64 && (args[2] == "-h" || args[2] == "--help") {

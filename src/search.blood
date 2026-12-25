@@ -19,6 +19,7 @@ pub enum FilterMode {
     Global,
     Host,
     Session,
+    SessionPreload,
     Directory,
     Workspace,
 }
@@ -58,10 +59,11 @@ pub fn next_search_mode(m: SearchMode) -> SearchMode {
 }
 
 pub fn parse_filter_mode(s: str) -> FilterMode {
-    if s == "host" { FilterMode.Host }
-    else if s == "session" || s == "session-preload" { FilterMode.Session }
-    else if s == "directory" { FilterMode.Directory }
-    else if s == "workspace" { FilterMode.Workspace }
+    if s == "host" || s == "HOST" { FilterMode.Host }
+    else if s == "session" || s == "SESSION" { FilterMode.Session }
+    else if s == "session-preload" || s == "session_preload" || s == "session+" || s == "SESSION+" || s == "SESSION-PRELOAD" { FilterMode.SessionPreload }
+    else if s == "directory" || s == "DIRECTORY" { FilterMode.Directory }
+    else if s == "workspace" || s == "WORKSPACE" { FilterMode.Workspace }
     else { FilterMode.Global }
 }
 
@@ -70,6 +72,7 @@ pub fn filter_mode_name(m: FilterMode) -> str {
         FilterMode.Global => "GLOBAL",
         FilterMode.Host => "HOST",
         FilterMode.Session => "SESSION",
+        FilterMode.SessionPreload => "SESSION+",
         FilterMode.Directory => "DIRECTORY",
         FilterMode.Workspace => "WORKSPACE",
     }
@@ -79,10 +82,37 @@ pub fn next_filter_mode(m: FilterMode, has_workspace: bool) -> FilterMode {
     match m {
         FilterMode.Global => FilterMode.Host,
         FilterMode.Host => FilterMode.Session,
-        FilterMode.Session => FilterMode.Directory,
+        FilterMode.Session => FilterMode.SessionPreload,
+        FilterMode.SessionPreload => FilterMode.Directory,
         FilterMode.Directory => if has_workspace { FilterMode.Workspace } else { FilterMode.Global },
         FilterMode.Workspace => FilterMode.Global,
     }
+}
+
+/// Computes the start timestamp (ns) of `session_filter` in `table`:
+/// the minimum `timestamp` among entries with `session == session_filter`,
+/// or `fallback_ns` when the current session has no entries yet.
+pub fn compute_session_start_ts_or(table: HistoryTable, session_filter: str, fallback_ns: i64) -> i64 {
+    let sess_b: [u8] = session_filter
+    if sess_b.len() == 0u64 { return fallback_ns }
+    let found = false
+    let min_ts: i64 = fallback_ns
+    for i in 0u64..table.rows {
+        if std.bytes.eq(table.session_bytes(i), sess_b) {
+            let ts = table.timestamp(i)
+            if !found || ts < min_ts {
+                min_ts = ts
+                found = true
+            }
+        }
+    }
+    min_ts
+}
+
+/// Computes the start timestamp (ns) of `session_filter` in `table`, defaulting to `i64::MAX`
+/// when the current session has no entries yet (so all prior history is preloaded).
+pub fn compute_session_start_ts(table: HistoryTable, session_filter: str) -> i64 {
+    compute_session_start_ts_or(table, session_filter, 9_223_372_036_854_775_807i64)
 }
 
 /// Finds the enclosing Git repository root (workspace root) for `cwd`, if any.
@@ -422,6 +452,11 @@ pub fn SearchEngine.search_table(
     let use_topk = has_query && limit > 0u64 && fuzzy_mode
     let init_cap = if limit > 0u64 && limit < 4096u64 { limit } else { 256u64 }
     let hits: Vec<SearchHit> = Vec.with_capacity(init_cap)
+    let session_start_ts: i64 = if filter_mode == FilterMode.SessionPreload {
+        compute_session_start_ts(table, session_filter)
+    } else {
+        0i64
+    }
 
     for i in 0u64..nrows {
         // 1. Scope filter (zero-allocation byte comparison)
@@ -437,6 +472,12 @@ pub fn SearchEngine.search_table(
             FilterMode.Session => {
                 if sess_b.len() == 0u64 { true }
                 else { std.bytes.eq(table.session_bytes(i), sess_b) }
+            },
+            FilterMode.SessionPreload => {
+                if sess_b.len() == 0u64 { true }
+                else {
+                    std.bytes.eq(table.session_bytes(i), sess_b) || table.timestamp(i) < session_start_ts
+                }
             },
             FilterMode.Directory => {
                 if cwd_b.len() == 0u64 { true }
