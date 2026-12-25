@@ -512,9 +512,23 @@ priv fn run_atuin_isolated(atuin_bin: str, root: str, args: [str]) -> (bool, str
     (ok, out.stdout, out.stderr)
 }
 
+priv fn resolve_test_atuin_bin() -> str needs { std.sys.Env } {
+    let env_bin = std.sys.Env.var("ATUIN_BIN") ?? ""
+    if env_bin.len() > 0u64 { return env_bin }
+    let home_dir = std.sys.Env.var("HOME") ?? ""
+    "${home_dir}/.atuin/bin/atuin"
+}
+
+priv fn atuin_verify_ok(ok: bool, stdout: str, stderr: str) -> bool {
+    if !ok { return false }
+    let combined = "${stdout}\n${stderr}"
+    if combined.contains("failed to verify") { return false }
+    combined.contains("Local store encryption verified OK")
+}
+
 test "interop: bidirectional compatibility with atuin 18.24.5 for kv, dotfiles, scripts, compact, purge, rekey" {
     provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
-        let atuin_bin = "/home/minpeter/.atuin/bin/atuin"
+        let atuin_bin = resolve_test_atuin_bin()
         let has_atuin = try { std.sys.Fs.exists(atuin_bin)? } catch { std.sys.IoError { .. } => false }
         if !has_atuin { return }
 
@@ -587,9 +601,9 @@ test "interop: bidirectional compatibility with atuin 18.24.5 for kv, dotfiles, 
         let _ = try { script_create(cfg, b_sc)? } catch { _ => assert false }
 
         // 2. Atuin 18.24.5 verifies and reads every record created by batuin!
-        let (ok_ver, _out_ver, err_ver) = run_atuin_isolated(atuin_bin, root, ["store", "verify"])
-        if !ok_ver { io_println("atuin store verify failed: ${err_ver}") }
-        assert ok_ver
+        let (ok_ver, out_ver, err_ver) = run_atuin_isolated(atuin_bin, root, ["store", "verify"])
+        if !atuin_verify_ok(ok_ver, out_ver, err_ver) { io_println("atuin store verify failed: stdout=${out_ver} stderr=${err_ver}") }
+        assert atuin_verify_ok(ok_ver, out_ver, err_ver)
 
         let (ok_kvr, _o1, e1) = run_atuin_isolated(atuin_bin, root, ["kv", "rebuild"])
         if !ok_kvr { io_println("atuin kv rebuild failed: ${e1}") }
@@ -695,9 +709,9 @@ test "interop: bidirectional compatibility with atuin 18.24.5 for kv, dotfiles, 
         assert rekey_n >= 11u64
 
         // Final check: Atuin 18.24.5 verifies the rekeyed/compacted/purged store AND rebuilds + reads KV!
-        let (ok_ver2, _ov2, ev2) = run_atuin_isolated(atuin_bin, root, ["store", "verify"])
-        if !ok_ver2 { io_println("atuin post-rekey store verify failed: ${ev2}") }
-        assert ok_ver2
+        let (ok_ver2, ov2, ev2) = run_atuin_isolated(atuin_bin, root, ["store", "verify"])
+        if !atuin_verify_ok(ok_ver2, ov2, ev2) { io_println("atuin post-rekey store verify failed: stdout=${ov2} stderr=${ev2}") }
+        assert atuin_verify_ok(ok_ver2, ov2, ev2)
 
         let (ok_kvr2, _ok2, ek2) = run_atuin_isolated(atuin_bin, root, ["kv", "rebuild"])
         if !ok_kvr2 { io_println("atuin post-rekey kv rebuild failed: ${ek2}") }
@@ -706,5 +720,104 @@ test "interop: bidirectional compatibility with atuin 18.24.5 for kv, dotfiles, 
         let (ok_kvg2, out_kvg2, ek3) = run_atuin_isolated(atuin_bin, root, ["kv", "get", "-n", "legacy", "lk"])
         if !ok_kvg2 { io_println("atuin post-rekey kv get failed: ${ek3}") }
         assert ok_kvg2 && out_kvg2.trim() == "lv"
+    }
+}
+
+test "interop: atuin-first meta.db 32-char host_id normalizes to 36-char hyphenated UUID" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        // Unit assertions for UUID normalization
+        assert normalize_uuid_hyphenated("01a2ad836f3e71b38452bc6f8361f80f") == "01a2ad83-6f3e-71b3-8452-bc6f8361f80f"
+        assert normalize_uuid_hyphenated("01A2AD836F3E71B38452BC6F8361F80F") == "01a2ad83-6f3e-71b3-8452-bc6f8361f80f"
+        assert normalize_uuid_hyphenated("01A2AD83-6F3E-71B3-8452-BC6F8361F80F") == "01a2ad83-6f3e-71b3-8452-bc6f8361f80f"
+        assert normalize_uuid_hyphenated("not-a-uuid") == "not-a-uuid"
+
+        let atuin_bin = resolve_test_atuin_bin()
+        let has_atuin = try { std.sys.Fs.exists(atuin_bin)? } catch { std.sys.IoError { .. } => false }
+        if !has_atuin { return }
+
+        let _ = SodiumNative.init()
+        let has_shm = try { std.sys.Fs.exists("/dev/shm")? } catch { std.sys.IoError { .. } => false }
+        let td_opt: Option<std.r#test.TempDir> = if has_shm {
+            try { .Some(std.r#test.TempDir.new_in("/dev/shm", "batuin-afirst")?) } catch { _ => .None }
+        } else {
+            try { .Some(std.r#test.TempDir.with_prefix("batuin-afirst")?) } catch { _ => .None }
+        }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+
+        let data_dir = "${root}/data/atuin"
+        let cfg_dir = "${root}/config/atuin"
+        let cfg = Config {
+            config_dir: cfg_dir.clone(),
+            data_dir: data_dir.clone(),
+            db_path: "${data_dir}/history.db",
+            record_store_path: "${data_dir}/records.db",
+            meta_store_path: "${data_dir}/meta.db",
+            key_path: "${data_dir}/key",
+            session_path: "${data_dir}/session",
+            sync_address: "http://127.0.0.1:1",
+            search_mode: "fuzzy",
+            filter_mode: "global",
+            inline_height: 40u64,
+            style: "compact",
+            invert: false,
+            show_preview: true,
+            history_format: "{time}\t{command}\t{duration}",
+            strip_trailing_whitespace: true,
+            workspaces: true,
+            sync_records: true,
+            auto_sync: false,
+            exit_mode: "return-original",
+            timezone: "local",
+            history_filter: [],
+            cwd_filter: [],
+            bind_ctrl_r: true,
+            bind_up_arrow: true,
+        }
+        ensure_parent_dir("${cfg_dir}/config.toml")
+        ensure_parent_dir("${data_dir}/records.db")
+        let cfg_toml = "db_path = \"${data_dir}/history.db\"\nkey_path = \"${data_dir}/key\"\nsession_path = \"${data_dir}/session\"\nrecord_store_path = \"${data_dir}/records.db\"\nmeta_store_path = \"${data_dir}/meta.db\"\nlocal_timeout = 30.0\nauto_sync = false\nupdate_check = false\n[sync]\nrecords = true\n"
+        let _ = try { std.sys.write_text("${cfg_dir}/config.toml", cfg_toml)? } catch { _ => assert false }
+
+        // 1. Atuin 18.24.5 initializes meta.db (writing 32-char unhyphenated host_id!), key, and records.db
+        let (ok_init, _oi, ei) = run_atuin_isolated(atuin_bin, root, ["kv", "set", "-k", "seed", "from-atuin-first"])
+        if !ok_init { io_println("atuin-first kv set failed: ${ei}") }
+        assert ok_init
+
+        // Verify batuin normalizes host_id to canonical 36-char hyphenated UUID
+        let resolved_hid = try { resolve_host_id_fast(cfg)? } catch { _ => "" }
+        assert resolved_hid.len() == 36u64 && resolved_hid.contains("-")
+
+        // 2. batuin writes KV, Dotfiles alias/var, and Script into Atuin-initialized store
+        let _ = try { kv_set(cfg, "default", "after_atuin", "from-batuin")? } catch { _ => assert false }
+        let _ = try { dotfiles_alias_set(cfg, "gs", "git status")? } catch { _ => assert false }
+        let _ = try { dotfiles_var_set(cfg, "BATUIN_OK", "1", true)? } catch { _ => assert false }
+
+        // 3. Atuin 18.24.5 MUST verify all records cleanly (asserting exact OK stdout/stderr!)
+        let (ok_v, out_v, err_v) = run_atuin_isolated(atuin_bin, root, ["store", "verify"])
+        if !atuin_verify_ok(ok_v, out_v, err_v) {
+            io_println("atuin-first store verify failed: stdout=${out_v} stderr=${err_v}")
+        }
+        assert atuin_verify_ok(ok_v, out_v, err_v)
+
+        // 4. Atuin 18.24.5 must read back batuin's KV and dotfiles records cleanly
+        let (ok_kr, _okr, ekr) = run_atuin_isolated(atuin_bin, root, ["kv", "rebuild"])
+        if !ok_kr { io_println("atuin-first kv rebuild failed: ${ekr}") }
+        assert ok_kr
+        let (ok_kg, out_kg, ekg) = run_atuin_isolated(atuin_bin, root, ["kv", "get", "after_atuin"])
+        if !ok_kg { io_println("atuin-first kv get failed: ${ekg}") }
+        assert ok_kg && out_kg.trim() == "from-batuin"
+
+        let (ok_al, out_al, eal) = run_atuin_isolated(atuin_bin, root, ["dotfiles", "alias", "list"])
+        if !ok_al { io_println("atuin-first dotfiles alias list failed: ${eal}") }
+        assert ok_al && out_al.contains("gs=git status")
+
+        let (ok_vl, out_vl, evl) = run_atuin_isolated(atuin_bin, root, ["dotfiles", "var", "list"])
+        if !ok_vl { io_println("atuin-first dotfiles var list failed: ${evl}") }
+        assert ok_vl && out_vl.contains("export BATUIN_OK=1")
+
+        // 5. batuin also verifies the combined store cleanly
+        assert run_store_verify(cfg) == 0u8
     }
 }

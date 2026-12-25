@@ -21,9 +21,11 @@ pub struct WireRecord {
 /// Builds Atuin's exact implicit assertion (AAD) JSON for PASETO v4.local:
 /// `{"id":"...","idx":N,"version":"...","tag":"...","host":"..."}`
 pub fn build_record_aad(id: str, idx: i64, version: str, tag: str, host: str) -> str {
+    let norm_id = normalize_uuid_hyphenated(id)
+    let norm_host = normalize_uuid_hyphenated(host)
     let out = std.bytes.Bytes.with_capacity(160u64)
     out.push_str("{\"id\":\"")
-    out.push_str(id)
+    out.push_str(norm_id)
     out.push_str("\",\"idx\":")
     out.push_i64(idx)
     out.push_str(",\"version\":\"")
@@ -31,7 +33,7 @@ pub fn build_record_aad(id: str, idx: i64, version: str, tag: str, host: str) ->
     out.push_str("\",\"tag\":\"")
     out.push_str(tag)
     out.push_str("\",\"host\":\"")
-    out.push_str(host)
+    out.push_str(norm_host)
     out.push_str("\"}")
     try { out.to_str()? } catch { std.Malformed { .. } => "" }
 }
@@ -209,17 +211,19 @@ pub fn encrypt_store_record(
     cek_blob.push_bytes(wpk_raw[0..96])
     cek_blob.push_bytes(kid_raw[0..33])
 
+    let norm_id = normalize_uuid_hyphenated(id)
+    let norm_host = normalize_uuid_hyphenated(host)
     let b64_inner = base64_url_nopad_encode(plaintext)
     let json_pt = "{\"data\":\"${b64_inner}\"}"
-    let aad = build_record_aad(id, idx, version, tag, host)
+    let aad = build_record_aad(norm_id, idx, version, tag, norm_host)
     let pt_bytes: [u8] = json_pt
     let aad_bytes: [u8] = aad
     let data_raw = paseto_v4_local_encrypt_raw(pt_bytes, cek[0..32], aad_bytes)?
 
     StoreRecord {
-        id: id.clone(),
+        id: norm_id,
         idx,
-        host: host.clone(),
+        host: norm_host,
         tag: tag.clone(),
         timestamp,
         version: version.clone(),

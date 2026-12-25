@@ -696,7 +696,8 @@ pub fn meta_delete(db: SqliteDb, key: str) needs { SqliteNative } fails { Sqlite
 
 pub fn get_or_create_host_id(meta_db: SqliteDb, cfg: Config) -> str needs { SqliteNative, SysNative, SodiumNative, std.sys.Fs } fails { SqliteError } {
     if meta_get(meta_db, "host_id")? is .Some(v) {
-        if v.len() > 0u64 { return v }
+        let norm = normalize_uuid_hyphenated(v)
+        if norm.len() > 0u64 { return norm }
     }
     // Check Atuin legacy host_id file in data_dir if present
     let host_file = "${cfg.data_dir}/host_id"
@@ -707,7 +708,7 @@ pub fn get_or_create_host_id(meta_db: SqliteDb, cfg: Config) -> str needs { Sqli
         std.Malformed { .. } => .None,
     }
     if file_opt is .Some(raw) {
-        let trimmed = raw.trim()
+        let trimmed = normalize_uuid_hyphenated(raw)
         if trimmed.len() >= 32u64 {
             meta_set(meta_db, "host_id", trimmed)?
             return trimmed
@@ -728,7 +729,8 @@ pub fn resolve_host_id_fast(cfg: Config) -> str needs { SqliteNative, SysNative,
         SqliteError { .. } => .None,
     }
     if ro_opt is .Some(v) {
-        if v.len() > 0u64 { return v }
+        let norm = normalize_uuid_hyphenated(v)
+        if norm.len() > 0u64 { return norm }
     }
     ensure_parent_dir(cfg.meta_store_path)
     let mdb = open_meta_db(cfg.meta_store_path, false)?

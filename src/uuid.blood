@@ -61,3 +61,45 @@ pub fn uuid_v7_hyphenated() -> str needs { SysNative, SodiumNative } {
     }
     try { out.to_str()? } catch { std.Malformed { .. } => "00000000-0000-7000-8000-000000000000" }
 }
+
+priv fn ascii_hex_lower(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c) }
+    if c >= 'a' && c <= 'f' { return .Some(c) }
+    if c >= 'A' && c <= 'F' { return .Some((c - 'A') + 'a') }
+    .None
+}
+
+/// Normalizes a 32-char compact hex UUID or 36-char hyphenated UUID into canonical
+/// 36-char lowercase hyphenated form (`8-4-4-4-12`), matching Atuin's `records.db`
+/// `store.host` / `store.id` and PASETO v4.local AAD serialization even when `meta.db`
+/// stores `host_id` as 32 unhyphenated hex chars. Non-UUID inputs are returned trimmed.
+pub fn normalize_uuid_hyphenated(s: str) -> str {
+    let t = s.trim()
+    let raw: [u8] = t
+    let n = raw.len()
+    if n != 32u64 && n != 36u64 {
+        return t.clone()
+    }
+    let hex: [u8; 32] = [0u8; 32]
+    let hi: u64 = 0u64
+    for i in 0u64..n {
+        let c = raw[i]
+        if n == 36u64 && (i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64) {
+            if c != '-' { return t.clone() }
+            continue
+        }
+        let .Some(lc) = ascii_hex_lower(c) else { return t.clone() }
+        if hi >= 32u64 { return t.clone() }
+        hex[hi] = lc
+        hi += 1u64
+    }
+    if hi != 32u64 { return t.clone() }
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    for i in 0u64..32u64 {
+        if i == 8u64 || i == 12u64 || i == 16u64 || i == 20u64 {
+            out.push_byte('-')
+        }
+        out.push_byte(hex[i])
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => t.clone() }
+}
