@@ -1379,9 +1379,965 @@ pub fn run_store_pull(cfg: Config, force: bool) -> u8
     run_store_pull_opts(cfg, .None, force, 100i64)
 }
 
+pub struct SyncV1Summary {
+    pub remote_count: i64,
+    pub uploaded: u64,
+    pub downloaded: u64,
+}
+
+/// Formats Unix nanoseconds into UTC RFC3339 (`YYYY-MM-DDTHH:MM:SSZ` or `.NNNNNNNNNZ`).
+pub fn sync_v1_format_rfc3339_ns(ts_ns: i64) -> str {
+    if ts_ns <= 0i64 { return "1970-01-01T00:00:00Z" }
+    let base = format_timestamp_ns(ts_ns, 0i64)
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    let raw: [u8] = base
+    for i in 0u64..raw.len() {
+        if i == 10u64 && raw[i] == ' ' {
+            out.push_byte('T')
+        } else {
+            out.push_byte(raw[i])
+        }
+    }
+    let sub = ts_ns % 1_000_000_000i64
+    if sub > 0i64 {
+        out.push_byte('.')
+        let rem = sub.to_u64()
+        let div: u64 = 100_000_000u64
+        while div > 0u64 {
+            out.push_byte(48u8 + ((rem / div) % 10u64).to_u8())
+            div = div / 10u64
+        }
+    }
+    out.push_byte('Z')
+    try { out.to_str()? } catch { std.Malformed { .. } => "1970-01-01T00:00:00Z" }
+}
+
+priv fn sync_v1_parse_rfc3339_ns(s: str) -> Option<i64> {
+    let t = s.trim()
+    if t.len() < 19u64 { return parse_time_filter_ns(t, 0i64, 0i64) }
+    // Parse main YYYY-MM-DDTHH:MM:SS part as UTC
+    let core = "${t[0..19]}Z"
+    let base_ns = parse_time_filter_ns(core, 0i64, 0i64)?
+    let frac_ns: i64 = 0i64
+    if t.len() > 20u64 && t.byte(19u64) == '.' {
+        let i: u64 = 20u64
+        let mult: i64 = 100_000_000i64
+        while i < t.len() && mult > 0i64 {
+            let b = t.byte(i)
+            if b >= '0' && b <= '9' {
+                frac_ns += (b - '0').to_i64() * mult
+                mult = mult / 10i64
+                i += 1u64
+            } else {
+                break
+            }
+        }
+    }
+    .Some(base_ns + frac_ns)
+}
+
+priv fn sync_v1_parse_json_ts_ns(val: std.json.Value) -> i64 {
+    if val.as_i64() is .Some(n) {
+        if n <= 0i64 { return 0i64 }
+        if n < 10_000_000_000i64 { return n * 1_000_000_000i64 }
+        if n < 10_000_000_000_000i64 { return n * 1_000_000i64 }
+        return n
+    }
+    if val.as_str() is .Some(s) {
+        if sync_v1_parse_rfc3339_ns(s) is .Some(ns) { return ns }
+    }
+    0i64
+}
+
+// Pure MIT clean-room XSalsa20-Poly1305 (NaCl / libsodium `crypto_secretbox_easy` wire format),
+// paired with `SodiumNative.random`, `SodiumNative.memcmp_ct`, and `SodiumNative.memzero`.
+
+priv fn xsalsa20_add32(a: u32, b: u32) -> u32 {
+    ((a.to_u64() + b.to_u64()) & 0xffffffffu64).to_u32()
+}
+
+priv fn xsalsa20_rotl32(v: u32, r: u32) -> u32 {
+    (v << r) | (v >> (32u32 - r))
+}
+
+priv fn xsalsa20_load_le32(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8u32)
+        | (b[off + 2u64].to_u32() << 16u32)
+        | (b[off + 3u64].to_u32() << 24u32)
+}
+
+priv fn xsalsa20_store_le32(mut b: [u8], off: u64, v: u32) {
+    b[off] = (v & 0xffu32).to_u8()
+    b[off + 1u64] = ((v >> 8u32) & 0xffu32).to_u8()
+    b[off + 2u64] = ((v >> 16u32) & 0xffu32).to_u8()
+    b[off + 3u64] = ((v >> 24u32) & 0xffu32).to_u8()
+}
+
+priv fn xsalsa20_rounds(mut x: [u32]) {
+    for _r in 0u64..10u64 {
+        // Column round
+        x[4] = x[4] ^ xsalsa20_rotl32(xsalsa20_add32(x[0], x[12]), 7u32)
+        x[8] = x[8] ^ xsalsa20_rotl32(xsalsa20_add32(x[4], x[0]), 9u32)
+        x[12] = x[12] ^ xsalsa20_rotl32(xsalsa20_add32(x[8], x[4]), 13u32)
+        x[0] = x[0] ^ xsalsa20_rotl32(xsalsa20_add32(x[12], x[8]), 18u32)
+
+        x[9] = x[9] ^ xsalsa20_rotl32(xsalsa20_add32(x[5], x[1]), 7u32)
+        x[13] = x[13] ^ xsalsa20_rotl32(xsalsa20_add32(x[9], x[5]), 9u32)
+        x[1] = x[1] ^ xsalsa20_rotl32(xsalsa20_add32(x[13], x[9]), 13u32)
+        x[5] = x[5] ^ xsalsa20_rotl32(xsalsa20_add32(x[1], x[13]), 18u32)
+
+        x[14] = x[14] ^ xsalsa20_rotl32(xsalsa20_add32(x[10], x[6]), 7u32)
+        x[2] = x[2] ^ xsalsa20_rotl32(xsalsa20_add32(x[14], x[10]), 9u32)
+        x[6] = x[6] ^ xsalsa20_rotl32(xsalsa20_add32(x[2], x[14]), 13u32)
+        x[10] = x[10] ^ xsalsa20_rotl32(xsalsa20_add32(x[6], x[2]), 18u32)
+
+        x[3] = x[3] ^ xsalsa20_rotl32(xsalsa20_add32(x[15], x[11]), 7u32)
+        x[7] = x[7] ^ xsalsa20_rotl32(xsalsa20_add32(x[3], x[15]), 9u32)
+        x[11] = x[11] ^ xsalsa20_rotl32(xsalsa20_add32(x[7], x[3]), 13u32)
+        x[15] = x[15] ^ xsalsa20_rotl32(xsalsa20_add32(x[11], x[7]), 18u32)
+
+        // Row round
+        x[1] = x[1] ^ xsalsa20_rotl32(xsalsa20_add32(x[0], x[3]), 7u32)
+        x[2] = x[2] ^ xsalsa20_rotl32(xsalsa20_add32(x[1], x[0]), 9u32)
+        x[3] = x[3] ^ xsalsa20_rotl32(xsalsa20_add32(x[2], x[1]), 13u32)
+        x[0] = x[0] ^ xsalsa20_rotl32(xsalsa20_add32(x[3], x[2]), 18u32)
+
+        x[6] = x[6] ^ xsalsa20_rotl32(xsalsa20_add32(x[5], x[4]), 7u32)
+        x[7] = x[7] ^ xsalsa20_rotl32(xsalsa20_add32(x[6], x[5]), 9u32)
+        x[4] = x[4] ^ xsalsa20_rotl32(xsalsa20_add32(x[7], x[6]), 13u32)
+        x[5] = x[5] ^ xsalsa20_rotl32(xsalsa20_add32(x[4], x[7]), 18u32)
+
+        x[11] = x[11] ^ xsalsa20_rotl32(xsalsa20_add32(x[10], x[9]), 7u32)
+        x[8] = x[8] ^ xsalsa20_rotl32(xsalsa20_add32(x[11], x[10]), 9u32)
+        x[9] = x[9] ^ xsalsa20_rotl32(xsalsa20_add32(x[8], x[11]), 13u32)
+        x[10] = x[10] ^ xsalsa20_rotl32(xsalsa20_add32(x[9], x[8]), 18u32)
+
+        x[12] = x[12] ^ xsalsa20_rotl32(xsalsa20_add32(x[15], x[14]), 7u32)
+        x[13] = x[13] ^ xsalsa20_rotl32(xsalsa20_add32(x[12], x[15]), 9u32)
+        x[14] = x[14] ^ xsalsa20_rotl32(xsalsa20_add32(x[13], x[12]), 13u32)
+        x[15] = x[15] ^ xsalsa20_rotl32(xsalsa20_add32(x[14], x[13]), 18u32)
+    }
+}
+
+priv fn hsalsa20_subkey(key32: [u8], nonce16: [u8]) -> [u8; 32] {
+    let x: [u32; 16] = [
+        0x61707865u32,
+        xsalsa20_load_le32(key32, 0u64),
+        xsalsa20_load_le32(key32, 4u64),
+        xsalsa20_load_le32(key32, 8u64),
+        xsalsa20_load_le32(key32, 12u64),
+        0x3320646eu32,
+        xsalsa20_load_le32(nonce16, 0u64),
+        xsalsa20_load_le32(nonce16, 4u64),
+        xsalsa20_load_le32(nonce16, 8u64),
+        xsalsa20_load_le32(nonce16, 12u64),
+        0x79622d32u32,
+        xsalsa20_load_le32(key32, 16u64),
+        xsalsa20_load_le32(key32, 20u64),
+        xsalsa20_load_le32(key32, 24u64),
+        xsalsa20_load_le32(key32, 28u64),
+        0x6b206574u32,
+    ]
+    xsalsa20_rounds(mut x[0..16])
+    let out: [u8; 32] = [0u8; 32]
+    xsalsa20_store_le32(mut out[0..32], 0u64, x[0])
+    xsalsa20_store_le32(mut out[0..32], 4u64, x[5])
+    xsalsa20_store_le32(mut out[0..32], 8u64, x[10])
+    xsalsa20_store_le32(mut out[0..32], 12u64, x[15])
+    xsalsa20_store_le32(mut out[0..32], 16u64, x[6])
+    xsalsa20_store_le32(mut out[0..32], 20u64, x[7])
+    xsalsa20_store_le32(mut out[0..32], 24u64, x[8])
+    xsalsa20_store_le32(mut out[0..32], 28u64, x[9])
+    out
+}
+
+priv fn salsa20_block(subkey32: [u8], nonce8: [u8], counter: u64, mut out64: [u8]) {
+    let init: [u32; 16] = [
+        0x61707865u32,
+        xsalsa20_load_le32(subkey32, 0u64),
+        xsalsa20_load_le32(subkey32, 4u64),
+        xsalsa20_load_le32(subkey32, 8u64),
+        xsalsa20_load_le32(subkey32, 12u64),
+        0x3320646eu32,
+        xsalsa20_load_le32(nonce8, 0u64),
+        xsalsa20_load_le32(nonce8, 4u64),
+        (counter & 0xffffffffu64).to_u32(),
+        ((counter >> 32u64) & 0xffffffffu64).to_u32(),
+        0x79622d32u32,
+        xsalsa20_load_le32(subkey32, 16u64),
+        xsalsa20_load_le32(subkey32, 20u64),
+        xsalsa20_load_le32(subkey32, 24u64),
+        xsalsa20_load_le32(subkey32, 28u64),
+        0x6b206574u32,
+    ]
+    let x: [u32; 16] = [
+        init[0], init[1], init[2], init[3],
+        init[4], init[5], init[6], init[7],
+        init[8], init[9], init[10], init[11],
+        init[12], init[13], init[14], init[15],
+    ]
+    xsalsa20_rounds(mut x[0..16])
+    for i in 0u64..16u64 {
+        xsalsa20_store_le32(mut out64, i * 4u64, xsalsa20_add32(x[i], init[i]))
+    }
+}
+
+priv fn poly1305_mac(key32: [u8], msg: [u8]) -> [u8; 16] {
+    let r0 = xsalsa20_load_le32(key32, 0u64).to_u64() & 0x3ffffffu64
+    let r1 = (xsalsa20_load_le32(key32, 3u64).to_u64() >> 2u64) & 0x3ffff03u64
+    let r2 = (xsalsa20_load_le32(key32, 6u64).to_u64() >> 4u64) & 0x3ffc0ffu64
+    let r3 = (xsalsa20_load_le32(key32, 9u64).to_u64() >> 6u64) & 0x3f03fffu64
+    let r4 = (xsalsa20_load_le32(key32, 12u64).to_u64() >> 8u64) & 0x00fffffu64
+
+    let s1 = r1 * 5u64
+    let s2 = r2 * 5u64
+    let s3 = r3 * 5u64
+    let s4 = r4 * 5u64
+
+    let h0: u64 = 0u64
+    let h1: u64 = 0u64
+    let h2: u64 = 0u64
+    let h3: u64 = 0u64
+    let h4: u64 = 0u64
+
+    let pos: u64 = 0u64
+    let blk: [u8; 16] = [0u8; 16]
+    while pos < msg.len() {
+        let rem = msg.len() - pos
+        let take = if rem >= 16u64 { 16u64 } else { rem }
+        for i in 0u64..16u64 { blk[i] = 0u8 }
+        for i in 0u64..take { blk[i] = msg[pos + i] }
+        let hibit: u64 = if take == 16u64 { 1u64 << 24u64 } else {
+            blk[take] = 1u8
+            0u64
+        }
+        pos += take
+
+        h0 += xsalsa20_load_le32(blk[0..16], 0u64).to_u64() & 0x3ffffffu64
+        h1 += (xsalsa20_load_le32(blk[0..16], 3u64).to_u64() >> 2u64) & 0x3ffffffu64
+        h2 += (xsalsa20_load_le32(blk[0..16], 6u64).to_u64() >> 4u64) & 0x3ffffffu64
+        h3 += (xsalsa20_load_le32(blk[0..16], 9u64).to_u64() >> 6u64) & 0x3ffffffu64
+        h4 += (xsalsa20_load_le32(blk[0..16], 12u64).to_u64() >> 8u64) | hibit
+
+        let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1
+        let d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2
+        let d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3
+        let d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4
+        let d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0
+
+        let c: u64 = d0 >> 26u64
+        h0 = d0 & 0x3ffffffu64
+        let d1c = d1 + c
+        c = d1c >> 26u64
+        h1 = d1c & 0x3ffffffu64
+        let d2c = d2 + c
+        c = d2c >> 26u64
+        h2 = d2c & 0x3ffffffu64
+        let d3c = d3 + c
+        c = d3c >> 26u64
+        h3 = d3c & 0x3ffffffu64
+        let d4c = d4 + c
+        c = d4c >> 26u64
+        h4 = d4c & 0x3ffffffu64
+        h0 += c * 5u64
+        c = h0 >> 26u64
+        h0 = h0 & 0x3ffffffu64
+        h1 += c
+    }
+
+    let c: u64 = h1 >> 26u64
+    h1 = h1 & 0x3ffffffu64
+    h2 += c
+    c = h2 >> 26u64
+    h2 = h2 & 0x3ffffffu64
+    h3 += c
+    c = h3 >> 26u64
+    h3 = h3 & 0x3ffffffu64
+    h4 += c
+    c = h4 >> 26u64
+    h4 = h4 & 0x3ffffffu64
+    h0 += c * 5u64
+    c = h0 >> 26u64
+    h0 = h0 & 0x3ffffffu64
+    h1 += c
+
+    let g0 = h0 + 5u64
+    c = g0 >> 26u64
+    let g0m = g0 & 0x3ffffffu64
+    let g1 = h1 + c
+    c = g1 >> 26u64
+    let g1m = g1 & 0x3ffffffu64
+    let g2 = h2 + c
+    c = g2 >> 26u64
+    let g2m = g2 & 0x3ffffffu64
+    let g3 = h3 + c
+    c = g3 >> 26u64
+    let g3m = g3 & 0x3ffffffu64
+    let g4p = h4 + c
+    if g4p >= (1u64 << 26u64) {
+        h0 = g0m
+        h1 = g1m
+        h2 = g2m
+        h3 = g3m
+        h4 = g4p - (1u64 << 26u64)
+    }
+
+    let w0 = (h0 | (h1 << 26u64)) & 0xffffffffu64
+    let w1 = ((h1 >> 6u64) | (h2 << 20u64)) & 0xffffffffu64
+    let w2 = ((h2 >> 12u64) | (h3 << 14u64)) & 0xffffffffu64
+    let w3 = ((h3 >> 18u64) | (h4 << 8u64)) & 0xffffffffu64
+
+    let f0 = w0 + xsalsa20_load_le32(key32, 16u64).to_u64()
+    let f1 = w1 + xsalsa20_load_le32(key32, 20u64).to_u64() + (f0 >> 32u64)
+    let f2 = w2 + xsalsa20_load_le32(key32, 24u64).to_u64() + (f1 >> 32u64)
+    let f3 = w3 + xsalsa20_load_le32(key32, 28u64).to_u64() + (f2 >> 32u64)
+
+    let tag: [u8; 16] = [0u8; 16]
+    xsalsa20_store_le32(mut tag[0..16], 0u64, (f0 & 0xffffffffu64).to_u32())
+    xsalsa20_store_le32(mut tag[0..16], 4u64, (f1 & 0xffffffffu64).to_u32())
+    xsalsa20_store_le32(mut tag[0..16], 8u64, (f2 & 0xffffffffu64).to_u32())
+    xsalsa20_store_le32(mut tag[0..16], 12u64, (f3 & 0xffffffffu64).to_u32())
+    tag
+}
+
+priv fn sync_v1_secretbox_encrypt(plaintext: [u8], nonce24: [u8], key32: [u8]) -> Vec<u8>
+    needs { SodiumNative }
+    fails { SyncError }
+{
+    if key32.len() != 32u64 { fail SyncError { message: "sync v1 key must be 32 bytes" } }
+    if nonce24.len() != 24u64 { fail SyncError { message: "sync v1 nonce must be 24 bytes" } }
+    let subkey = hsalsa20_subkey(key32, nonce24[0..16])
+    let block: [u8; 64] = [0u8; 64]
+    salsa20_block(subkey[0..32], nonce24[16..24], 0u64, mut block[0..64])
+
+    let poly_key: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { poly_key[i] = block[i] }
+
+    let out: Vec<u8> = Vec.with_capacity(16u64 + plaintext.len())
+    for _i in 0u64..16u64 { out.push(0u8) }
+
+    // First up to 32 bytes use block0[32..64]
+    let pos: u64 = 0u64
+    let first = if plaintext.len() < 32u64 { plaintext.len() } else { 32u64 }
+    for i in 0u64..first {
+        out.push(plaintext[i] ^ block[32u64 + i])
+    }
+    pos = first
+
+    let counter: u64 = 1u64
+    while pos < plaintext.len() {
+        salsa20_block(subkey[0..32], nonce24[16..24], counter, mut block[0..64])
+        let rem = plaintext.len() - pos
+        let take = if rem >= 64u64 { 64u64 } else { rem }
+        for i in 0u64..take {
+            out.push(plaintext[pos + i] ^ block[i])
+        }
+        pos += take
+        counter += 1u64
+    }
+
+    let tag = poly1305_mac(poly_key[0..32], out.view_of()[16..out.len()])
+    for i in 0u64..16u64 {
+        out.items[i] = tag[i]
+    }
+    SodiumNative.memzero(mut subkey[0..32])
+    SodiumNative.memzero(mut poly_key[0..32])
+    SodiumNative.memzero(mut block[0..64])
+    out
+}
+
+priv fn sync_v1_secretbox_decrypt(ciphertext: [u8], nonce24: [u8], key32: [u8]) -> Vec<u8>
+    needs { SodiumNative }
+    fails { SyncError }
+{
+    if key32.len() != 32u64 { fail SyncError { message: "sync v1 key must be 32 bytes" } }
+    if nonce24.len() != 24u64 { fail SyncError { message: "sync v1 nonce must be 24 bytes" } }
+    if ciphertext.len() < 16u64 { fail SyncError { message: "sync v1 ciphertext too short" } }
+
+    let subkey = hsalsa20_subkey(key32, nonce24[0..16])
+    let block: [u8; 64] = [0u8; 64]
+    salsa20_block(subkey[0..32], nonce24[16..24], 0u64, mut block[0..64])
+
+    let poly_key: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 { poly_key[i] = block[i] }
+
+    let ct_body = ciphertext[16..ciphertext.len()]
+    let expected = poly1305_mac(poly_key[0..32], ct_body)
+    let mac_ok = SodiumNative.memcmp_ct(ciphertext[0..16], expected[0..16]) == 1i32
+    SodiumNative.memzero(mut poly_key[0..32])
+    if !mac_ok {
+        SodiumNative.memzero(mut subkey[0..32])
+        SodiumNative.memzero(mut block[0..64])
+        fail SyncError { message: "XSalsa20-Poly1305 secretbox authentication/key mismatch" }
+    }
+
+    let out: Vec<u8> = Vec.with_capacity(ct_body.len())
+    let first = if ct_body.len() < 32u64 { ct_body.len() } else { 32u64 }
+    for i in 0u64..first {
+        out.push(ct_body[i] ^ block[32u64 + i])
+    }
+    let pos: u64 = first
+    let counter: u64 = 1u64
+    while pos < ct_body.len() {
+        salsa20_block(subkey[0..32], nonce24[16..24], counter, mut block[0..64])
+        let rem = ct_body.len() - pos
+        let take = if rem >= 64u64 { 64u64 } else { rem }
+        for i in 0u64..take {
+            out.push(ct_body[pos + i] ^ block[i])
+        }
+        pos += take
+        counter += 1u64
+    }
+    SodiumNative.memzero(mut subkey[0..32])
+    SodiumNative.memzero(mut block[0..64])
+    out
+}
+
+priv fn sync_v1_mp_read_bytes_or_u8_array(mut r: msgpack.Reader) -> Vec<u8> fails { SyncError } {
+    let b = try { r.peek_byte()? } catch { _ => fail SyncError { message: "unexpected EOF reading msgpack bytes" } }
+    // MessagePack bin8/bin16/bin32
+    if b == 0xc4u8 || b == 0xc5u8 || b == 0xc6u8 {
+        let bs = try { r.read_bin()? } catch { _ => fail SyncError { message: "invalid msgpack bin" } }
+        let out: Vec<u8> = Vec.with_capacity(bs.len())
+        for i in 0u64..bs.len() { out.push(bs[i]) }
+        return out
+    }
+    // MessagePack fixarray / array16 / array32 of u8 (rmp_serde default for Vec<u8> / [u8; 24])
+    let n = try { r.read_array_len()? } catch { _ => fail SyncError { message: "expected msgpack bin or byte array" } }
+    let out: Vec<u8> = Vec.with_capacity(n.to_u64())
+    for _i in 0u32..n {
+        let v = try { r.read_uint64()? } catch { _ => fail SyncError { message: "invalid byte element in msgpack array" } }
+        if v > 255u64 { fail SyncError { message: "byte element > 255 in msgpack array" } }
+        out.push(v.to_u8())
+    }
+    out
+}
+
+priv fn sync_v1_encode_history_msgpack(entry: HistoryEntry) -> Vec<u8> fails { SyncError } {
+    let w = msgpack.Writer.with_capacity(256u64)
+    try {
+        w.write_array_len(13u32)
+        w.write_str(entry.id)?
+        w.write_int64(entry.timestamp)
+        w.write_int64(entry.duration)
+        w.write_int64(entry.exit)
+        w.write_str(entry.command)?
+        w.write_str(entry.cwd)?
+        w.write_str(entry.session)?
+        w.write_str(entry.hostname)?
+        match entry.deleted_at {
+            .Some(v) => w.write_int64(v),
+            .None => w.write_nil(),
+        }
+        match entry.author {
+            .Some(v) => w.write_str(v)?,
+            .None => w.write_nil(),
+        }
+        match entry.intent {
+            .Some(v) => w.write_str(v)?,
+            .None => w.write_nil(),
+        }
+        match entry.shell {
+            .Some(v) => w.write_str(v)?,
+            .None => w.write_nil(),
+        }
+        match entry.author_kind {
+            .Some(v) => w.write_int64(v),
+            .None => w.write_nil(),
+        }
+    } catch {
+        _ => fail SyncError { message: "failed to encode Sync v1 HistoryEntry msgpack" },
+    }
+    let out: Vec<u8> = Vec.with_capacity(w.view_of().len())
+    let view = w.view_of()
+    for i in 0u64..view.len() { out.push(view[i]) }
+    out
+}
+
+priv fn sync_v1_mp_read_str(mut r: msgpack.Reader) -> str fails { SyncError } {
+    let bs = try { r.read_str_bytes()? } catch { _ => fail SyncError { message: "expected msgpack string" } }
+    try { std.text.from_utf8_slice(bs)? } catch { std.Malformed { .. } => fail SyncError { message: "invalid UTF-8 in msgpack string" } }
+}
+
+priv fn sync_v1_mp_read_opt_str(mut r: msgpack.Reader) -> Option<str> fails { SyncError } {
+    let b = try { r.peek_byte()? } catch { _ => fail SyncError { message: "unexpected EOF" } }
+    if b == 0xc0u8 {
+        try { r.read_nil()? } catch { _ => fail SyncError { message: "expected nil" } }
+        return .None
+    }
+    .Some(sync_v1_mp_read_str(mut r)?)
+}
+
+priv fn sync_v1_mp_read_opt_i64(mut r: msgpack.Reader) -> Option<i64> fails { SyncError } {
+    let b = try { r.peek_byte()? } catch { _ => fail SyncError { message: "unexpected EOF" } }
+    if b == 0xc0u8 {
+        try { r.read_nil()? } catch { _ => fail SyncError { message: "expected nil" } }
+        return .None
+    }
+    let v = try { r.read_int64()? } catch { _ => fail SyncError { message: "expected int64" } }
+    .Some(v)
+}
+
+priv fn sync_v1_decode_history_plaintext(pt: [u8]) -> HistoryEntry fails { SyncError } {
+    if pt.len() == 0u64 { fail SyncError { message: "empty decrypted Sync v1 payload" } }
+    // Case 1: JSON object plaintext
+    if pt[0] == '{' {
+        let txt = try { std.text.from_utf8_slice(pt)? } catch {
+            std.Malformed { .. } => fail SyncError { message: "invalid UTF-8 in Sync v1 JSON payload" },
+        }
+        let v = try { std.json.Value.parse(txt)? } catch {
+            _ => fail SyncError { message: "invalid JSON in Sync v1 decrypted payload" },
+        }
+        let id = match v.get_view("id") { .Some(x) => x.as_str() ?? "", .None => "" }
+        let ts = match v.get_view("timestamp") { .Some(x) => sync_v1_parse_json_ts_ns(x), .None => 0i64 }
+        let dur = match v.get_view("duration") { .Some(x) => x.as_i64() ?? -1i64, .None => -1i64 }
+        let ex = match v.get_view("exit") { .Some(x) => x.as_i64() ?? -1i64, .None => -1i64 }
+        let cmd = match v.get_view("command") { .Some(x) => x.as_str() ?? "", .None => "" }
+        let cwd = match v.get_view("cwd") { .Some(x) => x.as_str() ?? "", .None => "" }
+        let sess = match v.get_view("session") { .Some(x) => x.as_str() ?? "", .None => "" }
+        let host = match v.get_view("hostname") { .Some(x) => x.as_str() ?? "", .None => "" }
+        let del: Option<i64> = match v.get_view("deleted_at") {
+            .Some(x) => {
+                if x.as_i64() is .Some(n) { .Some(n) }
+                else if x.as_str() is .Some(ds) { sync_v1_parse_rfc3339_ns(ds) }
+                else { .None }
+            },
+            .None => .None,
+        }
+        let author: Option<str> = match v.get_view("author") { .Some(x) => x.as_str(), .None => .None }
+        let intent: Option<str> = match v.get_view("intent") { .Some(x) => x.as_str(), .None => .None }
+        let shell: Option<str> = match v.get_view("shell") { .Some(x) => x.as_str(), .None => .None }
+        let ak: Option<i64> = match v.get_view("author_kind") { .Some(x) => x.as_i64(), .None => .None }
+        if id.len() == 0u64 { fail SyncError { message: "Sync v1 JSON payload missing id" } }
+        return HistoryEntry {
+            id,
+            timestamp: ts,
+            duration: dur,
+            exit: ex,
+            command: cmd,
+            cwd,
+            session: sess,
+            hostname: host,
+            deleted_at: del,
+            author,
+            intent,
+            shell,
+            author_kind: ak,
+        }
+    }
+
+    // Case 2: MessagePack array (Atuin Sync v1 rmp_serde format, 8..13 fields)
+    let r = try { msgpack.Reader.new(pt)? } catch { _ => fail SyncError { message: "invalid Sync v1 msgpack payload" } }
+    let nfields = try { r.read_array_len()? } catch { _ => fail SyncError { message: "expected msgpack array in Sync v1 payload" } }
+    if nfields < 8u32 { fail SyncError { message: "Sync v1 history array too short (${nfields})" } }
+    let id = sync_v1_mp_read_str(mut r)?
+    let ts_peek = try { r.peek_byte()? } catch { _ => 0u8 }
+    let timestamp: i64 = if (ts_peek >= 0xa0u8 && ts_peek <= 0xbfu8) || ts_peek == 0xd9u8 || ts_peek == 0xdau8 || ts_peek == 0xdbu8 {
+        let ts_s = sync_v1_mp_read_str(mut r)?
+        sync_v1_parse_rfc3339_ns(ts_s) ?? 0i64
+    } else {
+        try { r.read_int64()? } catch { _ => fail SyncError { message: "invalid Sync v1 timestamp" } }
+    }
+    let duration = try { r.read_int64()? } catch { _ => fail SyncError { message: "invalid Sync v1 duration" } }
+    let exit_code = try { r.read_int64()? } catch { _ => fail SyncError { message: "invalid Sync v1 exit" } }
+    let command = sync_v1_mp_read_str(mut r)?
+    let cwd = sync_v1_mp_read_str(mut r)?
+    let session = sync_v1_mp_read_str(mut r)?
+    let hostname = sync_v1_mp_read_str(mut r)?
+    let deleted_at: Option<i64> = if nfields >= 9u32 { sync_v1_mp_read_opt_i64(mut r)? } else { .None }
+    let author: Option<str> = if nfields >= 10u32 { sync_v1_mp_read_opt_str(mut r)? } else { .None }
+    let intent: Option<str> = if nfields >= 11u32 { sync_v1_mp_read_opt_str(mut r)? } else { .None }
+    let shell: Option<str> = if nfields >= 12u32 { sync_v1_mp_read_opt_str(mut r)? } else { .None }
+    let author_kind: Option<i64> = if nfields >= 13u32 { sync_v1_mp_read_opt_i64(mut r)? } else { .None }
+    HistoryEntry {
+        id,
+        timestamp,
+        duration,
+        exit: exit_code,
+        command,
+        cwd,
+        session,
+        hostname,
+        deleted_at,
+        author,
+        intent,
+        shell,
+        author_kind,
+    }
+}
+
+/// Encrypts a `HistoryEntry` using Atuin Sync v1 `libsodium` XSalsa20-Poly1305 (`crypto_secretbox_easy`):
+/// random 24-byte nonce from `SodiumNative.random` + 32-byte key -> Base64(MessagePack([ct, nonce])).
+pub fn sync_v1_encrypt_entry(entry: HistoryEntry, key32: [u8]) -> str
+    needs { SodiumNative }
+    fails { SyncError }
+{
+    if key32.len() != 32u64 { fail SyncError { message: "sync v1 key must be 32 bytes" } }
+    let pt = sync_v1_encode_history_msgpack(entry)?
+    let nonce: [u8; 24] = [0u8; 24]
+    if SodiumNative.random(mut nonce[0..24]) != 0i32 {
+        fail SyncError { message: "libsodium randombytes failed for Sync v1 nonce" }
+    }
+    let ct = sync_v1_secretbox_encrypt(pt.view_of(), nonce[0..24], key32)?
+
+    // Pack EncryptedData { data: ct, nonce: [u8; 24] } as MessagePack 2-array, then Base64
+    let w = msgpack.Writer.with_capacity(ct.len() + 36u64)
+    try {
+        w.write_array_len(2u32)
+        w.write_bin(ct.view_of())?
+        w.write_bin(nonce[0..24])?
+    } catch {
+        _ => fail SyncError { message: "failed to pack Sync v1 EncryptedData envelope" },
+    }
+    base64_std_encode(w.view_of())
+}
+
+priv fn sync_v1_extract_json_bytes_field(v: std.json.Value, name: str) -> Vec<u8> fails { SyncError } {
+    let .Some(fv) = v.get_view(name) else {
+        fail SyncError { message: "missing '${name}' field in Sync v1 JSON envelope" }
+    }
+    if fv.as_str() is .Some(b64) {
+        return try { base64_decode_any(b64)? } catch { CryptoError { message } => fail SyncError { message } }
+    }
+    if fv is std.json.Value.List { items } {
+        let out: Vec<u8> = Vec.with_capacity(items.len())
+        for i in 0u64..items.len() {
+            let n = items.get(i).as_i64() ?? -1i64
+            if n < 0i64 || n > 255i64 { fail SyncError { message: "invalid byte value in '${name}'" } }
+            out.push(n.to_u8())
+        }
+        return out
+    }
+    fail SyncError { message: "unsupported '${name}' type in Sync v1 JSON envelope" }
+}
+
+/// Decrypts an Atuin Sync v1 encrypted blob (Base64(MsgPack([ct, nonce])), JSON `{"data","nonce"}`,
+/// or Base64(`nonce24 || ct`)) using `libsodium` `crypto_secretbox_open_easy` and deserializes
+/// the decrypted MessagePack or JSON `HistoryEntry`.
+pub fn sync_v1_decrypt_entry(blob: str, key32: [u8]) -> HistoryEntry
+    needs { SodiumNative }
+    fails { SyncError }
+{
+    if key32.len() != 32u64 { fail SyncError { message: "sync v1 key must be 32 bytes" } }
+    let trimmed = blob.trim()
+    if trimmed.len() == 0u64 { fail SyncError { message: "empty Sync v1 encrypted blob" } }
+
+    let ct: Vec<u8> = []
+    let nonce: [u8; 24] = [0u8; 24]
+
+    if trimmed.starts_with("{") {
+        // JSON envelope: {"data": "<b64 or [u8]>", "nonce": "<b64 or [u8]>"}
+        let root = try { std.json.Value.parse(trimmed)? } catch {
+            _ => fail SyncError { message: "invalid Sync v1 JSON envelope" },
+        }
+        ct = sync_v1_extract_json_bytes_field(root, "data")?
+        let nv = sync_v1_extract_json_bytes_field(root, "nonce")?
+        if nv.len() != 24u64 { fail SyncError { message: "Sync v1 JSON nonce must be 24 bytes" } }
+        for i in 0u64..24u64 { nonce[i] = nv[i] }
+    } else {
+        let raw = try { base64_decode_any(trimmed)? } catch {
+            CryptoError { message } => fail SyncError { message: "invalid Sync v1 base64 blob: ${message}" },
+        }
+        if raw.len() == 0u64 { fail SyncError { message: "empty decoded Sync v1 blob" } }
+        if raw[0] == 0x92u8 {
+            // MessagePack fixarray(2): [ciphertext_bytes, nonce_bytes]
+            let r = try { msgpack.Reader.new(raw.view_of())? } catch {
+                _ => fail SyncError { message: "invalid Sync v1 msgpack envelope" },
+            }
+            let alen = try { r.read_array_len()? } catch {
+                _ => fail SyncError { message: "expected 2-element msgpack array in Sync v1 envelope" },
+            }
+            if alen != 2u32 { fail SyncError { message: "expected 2-element Sync v1 envelope" } }
+            ct = sync_v1_mp_read_bytes_or_u8_array(mut r)?
+            let nv = sync_v1_mp_read_bytes_or_u8_array(mut r)?
+            if nv.len() != 24u64 { fail SyncError { message: "Sync v1 msgpack nonce must be 24 bytes" } }
+            for i in 0u64..24u64 { nonce[i] = nv[i] }
+        } else {
+            // Fallback raw envelope: nonce(24) || ciphertext(>=16)
+            if raw.len() < 40u64 { fail SyncError { message: "Sync v1 raw blob too short" } }
+            for i in 0u64..24u64 { nonce[i] = raw[i] }
+            for i in 24u64..raw.len() { ct.push(raw[i]) }
+        }
+    }
+
+    let pt = sync_v1_secretbox_decrypt(ct.view_of(), nonce[0..24], key32)?
+    sync_v1_decode_history_plaintext(pt.view_of())?
+}
+
+/// Queries `GET /sync/count` on an Atuin Sync v1 server and returns the remote history count.
+pub fn sync_v1_get_count(cfg: Config, token: str) -> i64
+    needs { OpenSslNative, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    fails { SyncError }
+{
+    let base = trim_trailing_slash(cfg.sync_address)
+    let rep = sync_http_request(http.Method.Get, "${base}/sync/count", .Some(token.clone()), .None)?
+    if rep.status < 200u16 || rep.status >= 300u16 {
+        fail SyncError { message: "GET /sync/count returned HTTP ${rep.status}: ${rep.body}" }
+    }
+    let body = rep.body.trim()
+    let plain_opt: Option<i64> = try { .Some(std.num.parse_i64(body)?) } catch { _ => .None }
+    if plain_opt is .Some(n) { return n }
+    let root = try { std.json.Value.parse(body)? } catch {
+        _ => fail SyncError { message: "invalid JSON from GET /sync/count: ${body}" },
+    }
+    if root.as_i64() is .Some(n) { return n }
+    if root.get_view("count") is .Some(cv) {
+        if cv.as_i64() is .Some(n) { return n }
+    }
+    fail SyncError { message: "unexpected GET /sync/count payload: ${body}" }
+}
+
+priv fn sync_v1_upsert_history_batch(db: SqliteDb, entries: [HistoryEntry]) -> u64
+    needs { SqliteNative }
+    fails { SqliteError }
+{
+    if entries.len() == 0u64 { return 0u64 }
+    db.exec("BEGIN IMMEDIATE")?
+    let stmt = db.prepare(
+        "INSERT INTO history(id, timestamp, duration, exit, command, cwd, session, hostname, deleted_at, author, intent, shell, author_kind)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT(id) DO UPDATE SET
+            duration = CASE WHEN excluded.duration >= 0 THEN excluded.duration ELSE history.duration END,
+            exit = CASE WHEN excluded.duration >= 0 THEN excluded.exit ELSE history.exit END,
+            deleted_at = COALESCE(excluded.deleted_at, history.deleted_at)"
+    )?
+    defer stmt.finalize()
+    let applied: u64 = 0u64
+    for i in 0u64..entries.len() {
+        stmt.reset()?
+        stmt.clear_bindings()?
+        stmt.bind_text(1i32, entries[i].id)?
+        stmt.bind_i64(2i32, entries[i].timestamp)?
+        stmt.bind_i64(3i32, entries[i].duration)?
+        stmt.bind_i64(4i32, entries[i].exit)?
+        stmt.bind_text(5i32, entries[i].command)?
+        stmt.bind_text(6i32, entries[i].cwd)?
+        stmt.bind_text(7i32, entries[i].session)?
+        stmt.bind_text(8i32, entries[i].hostname)?
+        stmt.bind_opt_i64(9i32, entries[i].deleted_at)?
+        stmt.bind_opt_text(10i32, entries[i].author)?
+        stmt.bind_opt_text(11i32, entries[i].intent)?
+        stmt.bind_opt_text(12i32, entries[i].shell)?
+        stmt.bind_opt_i64(13i32, entries[i].author_kind)?
+        let ok = try { let _ = stmt.step()?; true } catch { _ => false }
+        if ok { applied += 1u64 }
+    }
+    db.exec("COMMIT")?
+    applied
+}
+
+priv fn sync_v1_contains_str(list: [str], needle: str) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == needle { return true }
+    }
+    false
+}
+
+priv fn sync_v1_read_effective_since_secs(cfg: Config) -> i64 needs { SqliteNative, std.sys.Fs } {
+    let pending_opt: Option<str> = try {
+        let mdb = SqliteDb.open(cfg.meta_store_path, true, false)?
+        defer mdb.close()
+        meta_get(mdb, "sync_v1_pending_since")?
+    } catch { _ => .None }
+    if pending_opt is .Some(ps) {
+        let v_opt: Option<i64> = try { .Some(std.num.parse_i64(ps.trim())?) } catch { _ => .None }
+        if v_opt is .Some(v) { return v }
+    }
+    read_last_sync_time_secs(cfg)
+}
+
+priv fn sync_v1_clear_pending_since(cfg: Config) needs { SqliteNative, std.sys.Fs } {
+    let mdb_opt: Option<SqliteDb> = try { .Some(open_meta_db(cfg.meta_store_path, false)?) } catch { _ => .None }
+    if mdb_opt is .Some(mdb) {
+        defer mdb.close()
+        let _ = try { meta_delete(mdb, "sync_v1_pending_since")? } catch { _ => () }
+    }
+}
+
+/// Executes a full Atuin Sync v1 round-trip (`GET /sync/count`, paginated `GET /sync/history`,
+/// batched `POST /sync/history`) and updates `last_sync_time` on success.
+pub fn sync_v1_execute(cfg: Config, token: str, force: bool) -> SyncV1Summary
+    needs { OpenSslNative, SodiumNative, SqliteNative, SysNative, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    fails { SyncError }
+{
+    let key = try { load_or_create_key(cfg.key_path)? } catch {
+        CryptoError { message } => fail SyncError { message: "sync v1 key load failed: ${message}" },
+    }
+    let base = trim_trailing_slash(cfg.sync_address)
+    let since_secs: i64 = if force { 0i64 } else { sync_v1_read_effective_since_secs(cfg) }
+    let since_ns: i64 = if since_secs > 0i64 { since_secs * 1_000_000_000i64 } else { 0i64 }
+    let now_ns = sys_wall_time_ns()
+
+    // 1. GET /sync/count
+    let remote_count = sync_v1_get_count(cfg, token.clone())?
+
+    ensure_parent_dir(cfg.db_path)
+    let hdb = try { open_history_db(cfg.db_path, false)? } catch {
+        SqliteError { message, .. } => fail SyncError { message: "sync v1 open history.db failed: ${message}" },
+    }
+    defer hdb.close()
+
+    // 2. Download remote history pages via GET /sync/history?sync_ts=...&history_ts=...&page=N
+    let downloaded: u64 = 0u64
+    let downloaded_ids: Vec<str> = []
+    if remote_count > 0i64 || force {
+        let sync_ts = sync_v1_format_rfc3339_ns(since_ns)
+        let history_ts = sync_v1_format_rfc3339_ns(now_ns)
+        let page: i64 = 0i64
+        while page < 10_000i64 {
+            let url = "${base}/sync/history?sync_ts=${url_encode_component(sync_ts)}&history_ts=${url_encode_component(history_ts)}&page=${page}"
+            let rep = sync_http_request(http.Method.Get, url, .Some(token.clone()), .None)?
+            if rep.status < 200u16 || rep.status >= 300u16 {
+                fail SyncError { message: "GET /sync/history returned HTTP ${rep.status}: ${rep.body}" }
+            }
+            let root = try { std.json.Value.parse(rep.body)? } catch {
+                _ => fail SyncError { message: "invalid JSON from GET /sync/history" },
+            }
+            let hist_opt = root.get_view("history")
+            let .Some(hist_val) = hist_opt else { break }
+            let page_entries: Vec<HistoryEntry> = []
+            match hist_val {
+                std.json.Value.List { items } => {
+                    if items.len() == 0u64 { break }
+                    for i in 0u64..items.len() {
+                        let it = items.get(i)
+                        let blob_opt: Option<str> = if it.as_str() is .Some(bs) {
+                            .Some(bs)
+                        } else {
+                            match it.get_view("data") {
+                                .Some(dv) => dv.as_str(),
+                                .None => .None,
+                            }
+                        }
+                        if blob_opt is .Some(blob) {
+                            let entry = sync_v1_decrypt_entry(blob, key[0..32])?
+                            downloaded_ids.push(entry.id.clone())
+                            page_entries.push(entry)
+                        }
+                    }
+                },
+                _ => break,
+            }
+            if page_entries.len() == 0u64 { break }
+            let applied = try { sync_v1_upsert_history_batch(hdb, page_entries.view_of())? } catch {
+                SqliteError { message, .. } => fail SyncError { message: "sync v1 upsert failed: ${message}" },
+            }
+            downloaded += applied
+            page += 1i64
+        }
+    }
+
+    // 3. Gather local entries newer than `since_ns` (or all when `force == true`) and batch POST /sync/history
+    let to_upload: Vec<HistoryEntry> = []
+    let stmt = try {
+        if force || since_ns <= 0i64 {
+            hdb.prepare(
+                "SELECT id, timestamp, duration, exit, command, cwd, session, hostname, deleted_at, author, intent, shell, author_kind
+                 FROM history WHERE deleted_at IS NULL ORDER BY timestamp ASC"
+            )?
+        } else {
+            hdb.prepare(
+                "SELECT id, timestamp, duration, exit, command, cwd, session, hostname, deleted_at, author, intent, shell, author_kind
+                 FROM history WHERE deleted_at IS NULL AND timestamp > ?1 ORDER BY timestamp ASC"
+            )?
+        }
+    } catch {
+        SqliteError { message, .. } => fail SyncError { message: "sync v1 query local history failed: ${message}" },
+    }
+    defer stmt.finalize()
+    if !force && since_ns > 0i64 {
+        let _ = try { stmt.bind_i64(1i32, since_ns)? } catch {
+            SqliteError { message, .. } => fail SyncError { message },
+        }
+    }
+    while true {
+        let has_row = try { stmt.step()? } catch { _ => false }
+        if !has_row { break }
+        let eid = stmt.col_text(0i32)
+        if sync_v1_contains_str(downloaded_ids.view_of(), eid) { continue }
+        to_upload.push(HistoryEntry {
+            id: eid,
+            timestamp: stmt.col_i64(1i32),
+            duration: stmt.col_i64(2i32),
+            exit: stmt.col_i64(3i32),
+            command: stmt.col_text(4i32),
+            cwd: stmt.col_text(5i32),
+            session: stmt.col_text(6i32),
+            hostname: stmt.col_text(7i32),
+            deleted_at: stmt.col_opt_i64(8i32),
+            author: stmt.col_opt_text(9i32),
+            intent: stmt.col_opt_text(10i32),
+            shell: stmt.col_opt_text(11i32),
+            author_kind: stmt.col_opt_i64(12i32),
+        })
+    }
+
+    let uploaded: u64 = 0u64
+    let idx: u64 = 0u64
+    let batch_size: u64 = 100u64
+    while idx < to_upload.len() {
+        let end_idx = std.num.min(idx + batch_size, to_upload.len())
+        let payload = std.bytes.Bytes.with_capacity((end_idx - idx) * 256u64 + 16u64)
+        payload.push_byte('[')
+        let j = idx
+        while j < end_idx {
+            if j > idx { payload.push_byte(',') }
+            let ent = to_upload[j]
+            let enc_data = sync_v1_encrypt_entry(ent, key[0..32])?
+            let ts_rfc = sync_v1_format_rfc3339_ns(ent.timestamp)
+            payload.push_str("{\"id\":")
+            json_escape_into(mut payload, ent.id)
+            payload.push_str(",\"timestamp\":")
+            json_escape_into(mut payload, ts_rfc)
+            payload.push_str(",\"data\":")
+            json_escape_into(mut payload, enc_data)
+            payload.push_str(",\"hostname\":")
+            json_escape_into(mut payload, ent.hostname)
+            payload.push_byte('}')
+            j += 1u64
+        }
+        payload.push_byte(']')
+        let body_str = try { payload.to_str()? } catch { std.Malformed { .. } => "[]" }
+        let post_rep = sync_http_request(http.Method.Post, "${base}/sync/history", .Some(token.clone()), .Some(body_str))?
+        if post_rep.status < 200u16 || post_rep.status >= 300u16 {
+            fail SyncError { message: "POST /sync/history returned HTTP ${post_rep.status}: ${post_rep.body}" }
+        }
+        uploaded += (end_idx - idx)
+        idx = end_idx
+    }
+
+    // 4. Update last_sync_time & clear any auto-sync pending cursor
+    record_last_sync_time(cfg)
+    sync_v1_clear_pending_since(cfg)
+
+    SyncV1Summary { remote_count, uploaded, downloaded }
+}
+
+/// CLI entrypoint for Atuin Sync v1 fallback (`[sync] records = false`).
+pub fn run_sync_v1(cfg: Config, force: bool) -> u8
+    needs { OpenSslNative, SodiumNative, SqliteNative, SysNative, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+{
+    let .Some(tok) = read_session_token(cfg) else {
+        std.sys.Stdio.eprintln("batuin sync: not logged in (run `batuin login` or `batuin register` first)")
+        return 1u8
+    }
+    let summary = try { sync_v1_execute(cfg, tok, force)? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin sync v1 failed: ${message}")
+            return 1u8
+        },
+    }
+    io_println("Sync v1 complete: uploaded ${summary.uploaded}, downloaded ${summary.downloaded}")
+    0u8
+}
+
 pub fn run_sync(cfg: Config, force: bool) -> u8
     needs { OpenSslNative, SodiumNative, SqliteNative, SysNative, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
 {
+    if !cfg.sync_records {
+        return run_sync_v1(cfg, force)
+    }
     let .Some(tok) = read_session_token(cfg) else {
         std.sys.Stdio.eprintln("batuin sync: not logged in (run `batuin login` or `batuin register` first)")
         return 1u8
@@ -2026,6 +2982,20 @@ pub fn should_auto_sync(cfg: Config, now_secs: i64) -> bool needs { SqliteNative
 pub fn maybe_auto_sync(cfg: Config) -> bool needs { SqliteNative, SysNative, std.sys.Fs, std.sys.Process } {
     let now_secs = sys_wall_time_ns() / 1_000_000_000i64
     if !should_auto_sync(cfg, now_secs) { return false }
+
+    // For Sync v1 (`sync_records == false`), preserve the previous `last_sync_time` cursor
+    // before claiming the auto-sync slot so the detached `batuin sync` child uploads entries since the prior sync.
+    if !cfg.sync_records {
+        let prev_since = read_last_sync_time_secs(cfg)
+        let mdb_opt: Option<SqliteDb> = try { .Some(open_meta_db(cfg.meta_store_path, false)?) } catch { _ => .None }
+        if mdb_opt is .Some(mdb) {
+            defer mdb.close()
+            let existing: Option<str> = try { meta_get(mdb, "sync_v1_pending_since")? } catch { _ => .None }
+            if existing.is_none() {
+                let _ = try { meta_set(mdb, "sync_v1_pending_since", "${prev_since}")? } catch { _ => () }
+            }
+        }
+    }
 
     // Claim slot in meta.db first to avoid concurrent storms from rapid shell prompts
     record_last_sync_time(cfg)

@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
+#include <sodium.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -713,6 +714,144 @@ int32_t batuin_daemon_fd_read_line(
 int32_t batuin_daemon_fd_close(int32_t fd) {
     if (fd < 0) return 0;
     return close(fd) == 0 ? 0 : -errno;
+}
+
+/*
+ * Non-destructive MSG_PEEK read of initial bytes on a socket (used to auto-detect
+ * HTTP/2 h2c connection preface vs BatUin NDJSON line IPC without consuming bytes).
+ * Returns: 1 = bytes peeked (*out_len > 0), 0 = EOF, -2 = timeout, -1 = error.
+ */
+int32_t batuin_daemon_fd_peek(
+    int32_t fd,
+    uint8_t *dst,
+    size_t cap,
+    int32_t timeout_ms,
+    uint64_t *out_len
+) {
+    if (!out_len) return -1;
+    *out_len = 0;
+    if (fd < 0 || !dst || cap == 0) return -1;
+
+    while (1) {
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int prc = poll(&pfd, 1, timeout_ms);
+        if (prc == 0) return -2;
+        if (prc < 0) {
+            if (errno == EINTR) {
+                if (g_daemon_stop_flag) return -2;
+                continue;
+            }
+            return -1;
+        }
+        ssize_t r = recv(fd, dst, cap, MSG_PEEK);
+        if (r == 0) return 0;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            return -1;
+        }
+        *out_len = (uint64_t)r;
+        return 1;
+    }
+}
+
+/*
+ * Reads exactly `len` bytes from `fd` into `dst` (for binary HTTP/2 framing).
+ * Returns: 0 = exact `len` bytes read, 1 = clean EOF before any byte read,
+ *         -2 = timeout, -1 = error or truncated EOF.
+ */
+int32_t batuin_daemon_fd_read_exact(
+    int32_t fd,
+    uint8_t *dst,
+    size_t len,
+    int32_t timeout_ms
+) {
+    if (fd < 0) return -1;
+    if (len == 0) return 0;
+    if (!dst) return -1;
+
+    size_t got = 0;
+    int eff_timeout = timeout_ms > 0 ? timeout_ms : 2000;
+    while (got < len) {
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int prc = poll(&pfd, 1, eff_timeout);
+        if (prc == 0) return -2;
+        if (prc < 0) {
+            if (errno == EINTR) {
+                if (g_daemon_stop_flag) return -2;
+                continue;
+            }
+            return -1;
+        }
+        ssize_t r = read(fd, dst + got, len - got);
+        if (r == 0) {
+            return got == 0 ? 1 : -1;
+        }
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            return -1;
+        }
+        got += (size_t)r;
+    }
+    return 0;
+}
+
+/* ---------- libsodium XSalsa20-Poly1305 Secretbox (Atuin Sync v1) ---------- */
+
+int32_t batuin_sodium_secretbox_easy(
+    uint8_t *out,
+    size_t out_cap,
+    uint64_t *out_len,
+    const uint8_t *msg,
+    size_t msg_len,
+    const uint8_t *nonce,
+    size_t nonce_len,
+    const uint8_t *key,
+    size_t key_len
+) {
+    if (sodium_init() < 0) return -1;
+    if (!out || !out_len || !nonce || !key) return -2;
+    if (nonce_len != crypto_secretbox_NONCEBYTES) return -3;
+    if (key_len != crypto_secretbox_KEYBYTES) return -4;
+    if (out_cap < msg_len + crypto_secretbox_MACBYTES) return -5;
+    const unsigned char *m = (msg_len > 0 && msg) ? msg : (const unsigned char *)"";
+    int rc = crypto_secretbox_easy(out, m, (unsigned long long)msg_len, nonce, key);
+    if (rc != 0) return -6;
+    *out_len = (uint64_t)(msg_len + crypto_secretbox_MACBYTES);
+    return 0;
+}
+
+int32_t batuin_sodium_secretbox_open_easy(
+    uint8_t *out,
+    size_t out_cap,
+    uint64_t *out_len,
+    const uint8_t *ct,
+    size_t ct_len,
+    const uint8_t *nonce,
+    size_t nonce_len,
+    const uint8_t *key,
+    size_t key_len
+) {
+    if (sodium_init() < 0) return -1;
+    if (!out_len || !ct || !nonce || !key) return -2;
+    if (nonce_len != crypto_secretbox_NONCEBYTES) return -3;
+    if (key_len != crypto_secretbox_KEYBYTES) return -4;
+    if (ct_len < crypto_secretbox_MACBYTES) return -5;
+    size_t need = ct_len - crypto_secretbox_MACBYTES;
+    if (out_cap < need) return -6;
+    unsigned char dummy = 0;
+    unsigned char *dst = (need > 0 && out) ? out : &dummy;
+    int rc = crypto_secretbox_open_easy(dst, ct, (unsigned long long)ct_len, nonce, key);
+    if (rc != 0) return -7;
+    *out_len = (uint64_t)need;
+    return 0;
 }
 
 /* ---------- PTY Proxy & Command Output Capture ---------- */
