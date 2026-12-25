@@ -153,6 +153,23 @@ pub fn config_resolved_value(cfg: Config, key: str) -> Option<str> {
     if key == "timezone" { return .Some(cfg.timezone.clone()) }
     if key == "bind_ctrl_r" { return .Some(if cfg.bind_ctrl_r { "true" } else { "false" }) }
     if key == "bind_up_arrow" { return .Some(if cfg.bind_up_arrow { "true" } else { "false" }) }
+    if key == "enter_accept" { return .Some(if cfg.enter_accept { "true" } else { "false" }) }
+    if key == "secrets_filter" { return .Some(if cfg.secrets_filter { "true" } else { "false" }) }
+    if key == "filter_mode_shell_up_key_binding" {
+        return match cfg.filter_mode_shell_up_key_binding {
+            .Some(v) => .Some(v.clone()),
+            .None => .None,
+        }
+    }
+    if key == "keymap_mode" { return .Some(cfg.keymap_mode.clone()) }
+    if key == "update_check" { return .Some(if cfg.update_check { "true" } else { "false" }) }
+    if key == "sync_frequency" { return .Some(cfg.sync_frequency.clone()) }
+    if key == "daemon.enabled" { return .Some(if cfg.daemon_enabled { "true" } else { "false" }) }
+    if key == "daemon.socket_path" { return .Some(cfg.daemon_socket_path.clone()) }
+    if key == "daemon.sync_frequency" { return .Some("${cfg.daemon_sync_frequency}") }
+    if key == "show_help" { return .Some(if cfg.show_help { "true" } else { "false" }) }
+    if key == "show_tabs" { return .Some(if cfg.show_tabs { "true" } else { "false" }) }
+    if key == "max_preview_height" { return .Some("${cfg.max_preview_height}") }
     .None
 }
 
@@ -433,12 +450,22 @@ pub fn default_config_toml() -> str {
     out.push_str("# auto_sync = false\n\n")
     out.push_str("## Address of the Atuin Sync v2 server\n")
     out.push_str("# sync_address = \"https://api.atuin.sh\"\n\n")
-    out.push_str("## Sync interval (e.g. \"5m\", \"1h\", \"0\")\n")
-    out.push_str("# sync_frequency = \"5m\"\n\n")
+    out.push_str("## Sync interval (e.g. \"10m\", \"1h\", \"0\")\n")
+    out.push_str("# sync_frequency = \"10m\"\n\n")
+    out.push_str("## Check for updates automatically\n")
+    out.push_str("# update_check = false\n\n")
     out.push_str("## Search mode: \"prefix\", \"fulltext\", \"fuzzy\", \"daemon-fuzzy\"\n")
     out.push_str("# search_mode = \"fuzzy\"\n\n")
     out.push_str("## Filter mode: \"global\", \"host\", \"session\", \"directory\", \"workspace\"\n")
     out.push_str("# filter_mode = \"global\"\n\n")
+    out.push_str("## Optional filter mode override for Up arrow key binding\n")
+    out.push_str("# filter_mode_shell_up_key_binding = \"session\"\n\n")
+    out.push_str("## Keymap mode: \"emacs\", \"vim-insert\", \"vim-normal\"\n")
+    out.push_str("# keymap_mode = \"emacs\"\n\n")
+    out.push_str("## Immediately execute command on Enter (false = insert for editing)\n")
+    out.push_str("# enter_accept = true\n\n")
+    out.push_str("## Filter out commands containing common secrets/tokens automatically\n")
+    out.push_str("# secrets_filter = true\n\n")
     out.push_str("## Enable git workspace filtering\n")
     out.push_str("# workspaces = true\n\n")
     out.push_str("## TUI style: \"auto\", \"full\", \"compact\"\n")
@@ -447,8 +474,11 @@ pub fn default_config_toml() -> str {
     out.push_str("# inline_height = 40\n\n")
     out.push_str("## Invert UI layout (prompt at top)\n")
     out.push_str("# invert = false\n\n")
-    out.push_str("## Show selected command preview bar\n")
-    out.push_str("# show_preview = true\n\n")
+    out.push_str("## Show selected command preview bar, help hints, and tabs\n")
+    out.push_str("# show_preview = true\n")
+    out.push_str("# max_preview_height = 4\n")
+    out.push_str("# show_help = true\n")
+    out.push_str("# show_tabs = true\n\n")
     out.push_str("## Keybindings enabled by `batuin init`\n")
     out.push_str("# bind_ctrl_r = true\n")
     out.push_str("# bind_up_arrow = true\n\n")
@@ -465,7 +495,9 @@ pub fn default_config_toml() -> str {
     out.push_str("# records = true\n\n")
     out.push_str("[daemon]\n")
     out.push_str("# enabled = false\n")
-    out.push_str("# autostart = false\n\n")
+    out.push_str("# autostart = false\n")
+    out.push_str("# sync_frequency = 300\n")
+    out.push_str("# socket_path = \"~/.local/share/atuin/atuin.sock\"\n\n")
     out.push_str("[pty_proxy]\n")
     out.push_str("# enabled = false\n\n")
     out.push_str("[threads]\n")
@@ -598,8 +630,39 @@ pub fn cmd_contributors() -> u8 needs { std.sys.Stdio } {
     0u8
 }
 
-pub fn cmd_setup(cfg: Config, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let yes = false
+priv fn normalize_setup_shell(raw: str) -> str {
+    let base = resolve_cli_bin_name(raw)
+    if base == "bash" { return "bash" }
+    if base == "fish" { return "fish" }
+    if base == "nu" || base == "nushell" { return "nu" }
+    if base == "xonsh" { return "xonsh" }
+    if base == "powershell" || base == "pwsh" { return "powershell" }
+    "zsh"
+}
+
+priv fn shell_rc_hint(sh_name: str, bin: str) -> (str, str) {
+    if sh_name == "bash" {
+        return ("~/.bashrc", "eval \"$$(${bin} init bash)\"")
+    }
+    if sh_name == "fish" {
+        return ("~/.config/fish/config.fish", "${bin} init fish | source")
+    }
+    if sh_name == "nu" {
+        return ("~/.config/nushell/config.nu", "${bin} init nu | save -f ~/.local/share/atuin/init.nu && source ~/.local/share/atuin/init.nu")
+    }
+    if sh_name == "xonsh" {
+        return ("~/.xonshrc", "execx($$(${bin} init xonsh))")
+    }
+    if sh_name == "powershell" {
+        return ("$$PROFILE", "${bin} init powershell | Out-String | Invoke-Expression")
+    }
+    ("~/.zshrc", "eval \"$$(${bin} init zsh)\"")
+}
+
+pub fn cmd_setup(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let bin = if args.len() > 0u64 { resolve_cli_bin_name(args[0]) } else { "batuin" }
+    let non_interactive = false
+    let shell_override: Option<str> = .None
     let no_shell_history = false
     let no_threads = false
     let no_agent_history = false
@@ -608,11 +671,16 @@ pub fn cmd_setup(cfg: Config, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs
     let no_mcp = false
     let no_import = false
     let sync_opt: Option<str> = .None
+    let sync_addr_opt: Option<str> = .None
 
     let i: u64 = 2u64
     while i < args.len() {
         let a = args[i]
-        if a == "--yes" { yes = true; i += 1u64; continue }
+        if a == "-h" || a == "--help" {
+            io_println("Usage: ${bin} setup [--shell <zsh|bash|fish|nu|xonsh|powershell>] [--non-interactive] [--sync-address <URL>] [--sync <off|cloud|URL>] [--no-ctrl-r] [--no-up-arrow] [--no-shell-history] [--no-import]")
+            return 0u8
+        }
+        if a == "--yes" || a == "-y" || a == "--non-interactive" { non_interactive = true; i += 1u64; continue }
         if a == "--no-shell-history" { no_shell_history = true; i += 1u64; continue }
         if a == "--no-threads" { no_threads = true; i += 1u64; continue }
         if a == "--no-agent-history" { no_agent_history = true; i += 1u64; continue }
@@ -620,6 +688,26 @@ pub fn cmd_setup(cfg: Config, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs
         if a == "--no-up-arrow" { no_up_arrow = true; i += 1u64; continue }
         if a == "--no-mcp" { no_mcp = true; i += 1u64; continue }
         if a == "--no-import" { no_import = true; i += 1u64; continue }
+        if (a == "--shell" || a == "-s") && i + 1u64 < args.len() {
+            shell_override = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--shell=") {
+            shell_override = .Some(a[8..a.len()].clone())
+            i += 1u64
+            continue
+        }
+        if a == "--sync-address" && i + 1u64 < args.len() {
+            sync_addr_opt = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--sync-address=") {
+            sync_addr_opt = .Some(a[15..a.len()].clone())
+            i += 1u64
+            continue
+        }
         if a == "--sync" && i + 1u64 < args.len() {
             sync_opt = .Some(args[i + 1u64].clone())
             i += 2u64
@@ -633,11 +721,24 @@ pub fn cmd_setup(cfg: Config, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs
         i += 1u64
     }
 
+    // 1. Initialize config.toml with default_config_toml() if missing (never overwriting existing comments/settings)
     let config_file = "${cfg.config_dir}/config.toml"
-    let _ = config_file_set_raw(config_file, "bind_ctrl_r", if no_ctrl_r { "false" } else { "true" })
-    let _ = config_file_set_raw(config_file, "bind_up_arrow", if no_up_arrow { "false" } else { "true" })
-    if no_threads {
-        let _ = config_file_set_raw(config_file, "threads.enabled", "false")
+    ensure_parent_dir(config_file)
+    let cfg_existed = try { std.sys.Fs.exists(config_file)? } catch { _ => false }
+    let cfg_state = if cfg_existed { "existing" } else { "created" }
+    if !cfg_existed {
+        let wrote = try { std.sys.write_text(config_file, default_config_toml())?; true } catch { _ => false }
+        if !wrote {
+            std.sys.Stdio.eprintln("${bin} setup: failed to initialize ${config_file}")
+            return 1u8
+        }
+    }
+
+    if no_ctrl_r { let _ = config_file_set_raw(config_file, "bind_ctrl_r", "false") }
+    if no_up_arrow { let _ = config_file_set_raw(config_file, "bind_up_arrow", "false") }
+    if no_threads { let _ = config_file_set_raw(config_file, "threads.enabled", "false") }
+    if sync_addr_opt is .Some(url) {
+        let _ = config_file_set_raw(config_file, "sync_address", escape_toml_string(url))
     }
     if sync_opt is .Some(st) {
         if st == "off" {
@@ -651,60 +752,236 @@ pub fn cmd_setup(cfg: Config, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs
         }
     }
 
-    let sh_env = std.sys.Env.var("SHELL") ?? "zsh"
-    let sh_name = if sh_env.ends_with("bash") { "bash" }
-        else if sh_env.ends_with("fish") { "fish" }
-        else if sh_env.ends_with("nu") { "nu" }
-        else if sh_env.ends_with("xonsh") { "xonsh" }
-        else { "zsh" }
+    // 2. Verify/initialize history.db & enforce 0600 permissions on key/session files
+    ensure_parent_dir(cfg.db_path)
+    let db_status = "ready"
+    let db_count: i64 = 0i64
+    let db_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, false)?) } catch { _ => .None }
+    match db_opt {
+        .Some(db) => {
+            db_count = try { history_count(db)? } catch { _ => 0i64 }
+            db.close()
+        },
+        .None => {
+            std.sys.Stdio.eprintln("${bin} setup: failed to open/initialize ${cfg.db_path}")
+            return 1u8
+        },
+    }
 
-    let sh_status = if no_shell_history { "disabled" } else { "enabled" }
+    let key_exists = try { std.sys.Fs.exists(cfg.key_path)? } catch { _ => false }
+    if key_exists { sys_chmod_0600(cfg.key_path) }
+    let sess_exists = try { std.sys.Fs.exists(cfg.session_path)? } catch { _ => false }
+    if sess_exists { sys_chmod_0600(cfg.session_path) }
+
+    // 3. Detect target shell and print exact setup guidance
+    let detected_shell = match shell_override {
+        .Some(s) => normalize_setup_shell(s),
+        .None => normalize_setup_shell(std.sys.Env.var("SHELL") ?? "zsh"),
+    }
+    let (rc_file, init_line) = shell_rc_hint(detected_shell, bin)
+    let eff_sync_addr = sync_addr_opt ?? cfg.sync_address
+
+    let sh_status = if no_shell_history { "disabled" } else { "enabled (${detected_shell})" }
     let kr_status = if no_ctrl_r { "off" } else { "on" }
     let ua_status = if no_up_arrow { "off" } else { "on" }
     let th_status = if no_threads { "off" } else { "available" }
     let ah_status = if no_agent_history { "off" } else { "available" }
     let mcp_status = if no_mcp { "off" } else { "available" }
-    io_println("batuin setup complete (non-destructive).")
-    io_println("  Config file:   ${config_file}")
+    let key_status = if key_exists { "present (0600 verified)" } else { "not created yet (created on register/login/key)" }
+
+    io_println("${bin} setup complete (${if non_interactive { "non-interactive" } else { "guided" }}).")
+    io_println("  Config file:   ${config_file} (${cfg_state})")
+    io_println("  History DB:    ${cfg.db_path} (${db_status}, ${db_count} entries)")
+    io_println("  Key hygiene:   ${cfg.key_path} (${key_status})")
+    io_println("  Sync server:   ${eff_sync_addr}")
     io_println("  Shell history: ${sh_status}")
     io_println("  Keybindings:   ctrl-r=${kr_status}, up-arrow=${ua_status}")
     io_println("  Threads/MCP:   threads=${th_status}, agent-history=${ah_status}, mcp=${mcp_status}")
     if !no_shell_history {
-        io_println("\nAdd to your shell rc:")
-        io_println("  eval \"$$(batuin init ${sh_name})\"")
+        io_println("\n1. Enable shell hooks in ${rc_file}:")
+        io_println("   ${init_line}")
     }
-    if !no_import && !yes {
-        io_println("To import existing shell history, run:")
-        io_println("  batuin import auto")
+    if !no_import {
+        io_println("\n2. Import existing shell history:")
+        io_println("   ${bin} import auto")
     }
+    io_println("\n3. Optional Sync v2 account setup (${eff_sync_addr}):")
+    io_println("   ${bin} account register -u <USERNAME> -e <EMAIL>")
+    io_println("   ${bin} account login -u <USERNAME>")
     0u8
 }
 
-pub fn cmd_update(args: [str]) -> u8 needs { std.sys.Stdio } {
+// ---------- `batuin update` (Real OpenSSL HTTPS GitHub Releases check) ----------
+
+pub struct ReleaseInfo {
+    pub tag_name: str,
+    pub html_url: str,
+}
+
+/// Parses GitHub Releases API JSON (`/repos/<owner>/<repo>/releases/latest`)
+/// extracting `tag_name` and `html_url`.
+pub fn parse_github_release_json(body: str) -> Option<ReleaseInfo> {
+    let val_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(body)?) } catch { _ => .None }
+    let .Some(v) = val_opt else { return .None }
+    let tag_opt: Option<str> = match v.get_view("tag_name") {
+        .Some(tv) => tv.as_str(),
+        .None => .None,
+    }
+    let .Some(tag) = tag_opt else { return .None }
+    let tag_t = tag.trim()
+    if tag_t.len() == 0u64 { return .None }
+    let url = match v.get_view("html_url") {
+        .Some(uv) => uv.as_str() ?? "https://github.com/minpeter/batuin/releases",
+        .None => "https://github.com/minpeter/batuin/releases",
+    }
+    .Some(ReleaseInfo { tag_name: tag_t.clone(), html_url: url.clone() })
+}
+
+priv fn parse_semver_parts(ver: str) -> (u64, u64, u64, bool) {
+    let s = ver.trim()
+    if s.starts_with("v") || s.starts_with("V") {
+        s = s[1..s.len()].clone()
+    }
+    let is_pre = false
+    let dash_opt: Option<u64> = try { .Some(s.find("-")?) } catch { std.NotFound { .. } => .None }
+    if dash_opt is .Some(pos) {
+        is_pre = true
+        s = s[0..pos].clone()
+    }
+    let plus_opt: Option<u64> = try { .Some(s.find("+")?) } catch { std.NotFound { .. } => .None }
+    if plus_opt is .Some(pos) {
+        s = s[0..pos].clone()
+    }
+    let parts = s.split(".")
+    let maj: u64 = if parts.len() >= 1u64 { try { std.num.parse_u64(parts[0])? } catch { _ => 0u64 } } else { 0u64 }
+    let min: u64 = if parts.len() >= 2u64 { try { std.num.parse_u64(parts[1])? } catch { _ => 0u64 } } else { 0u64 }
+    let pat: u64 = if parts.len() >= 3u64 { try { std.num.parse_u64(parts[2])? } catch { _ => 0u64 } } else { 0u64 }
+    (maj, min, pat, is_pre)
+}
+
+/// Compares two semver strings (`v0.1.0` vs `0.2.0`): returns `-1` if `a < b`, `0` if equal, `1` if `a > b`.
+pub fn compare_semver(a: str, b: str) -> i32 {
+    let (a0, a1, a2, ap) = parse_semver_parts(a)
+    let (b0, b1, b2, bp) = parse_semver_parts(b)
+    if a0 != b0 { return if a0 < b0 { -1i32 } else { 1i32 } }
+    if a1 != b1 { return if a1 < b1 { -1i32 } else { 1i32 } }
+    if a2 != b2 { return if a2 < b2 { -1i32 } else { 1i32 } }
+    if ap && !bp { return -1i32 }
+    if !ap && bp { return 1i32 }
+    0i32
+}
+
+priv fn fetch_github_latest_release(url: str) -> HttpReply
+    needs { OpenSslNative, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    fails { SyncError }
+{
+    let req = http.ClientRequest.new(http.Method.Get, url)
+    req = try { req.with_header("User-Agent", "batuin/${BATUIN_VERSION}")? } catch {
+        _ => fail SyncError { message: "failed to set User-Agent header" },
+    }
+    req = try { req.with_header("Accept", "application/vnd.github+json")? } catch {
+        _ => fail SyncError { message: "failed to set Accept header" },
+    }
+    let scfg = http.StreamConfig {
+        allow_http: false,
+        allow_private_ips: false,
+        max_body_bytes: Option.Some(2_097_152u64),
+    }
+    let cap = http.TlsIssuer.next()
+    provide {
+        OpenSslTls(cap),
+        http.DnsLookup,
+    } {
+        let stream = try {
+            http.HttpStream.open(req, scfg)?
+        } catch {
+            e => fail SyncError { message: "HTTPS request failed: ${e}" },
+        }
+        defer http.HttpStream.close(move stream)
+        let status = stream.status()
+        let body = try {
+            stream.read_all_text()?
+        } catch {
+            e => fail SyncError { message: "failed to read response body: ${e}" },
+        }
+        HttpReply { status, body }
+    }
+}
+
+pub fn cmd_update(args: [str]) -> u8
+    needs { OpenSslNative, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Stdio }
+{
+    let bin = if args.len() > 0u64 { resolve_cli_bin_name(args[0]) } else { "batuin" }
     let check_only = false
     let prerelease = false
     let target_ver: Option<str> = .None
     let i: u64 = 2u64
     while i < args.len() {
         let a = args[i]
-        if a == "--check" { check_only = true; i += 1u64; continue }
+        if a == "-h" || a == "--help" {
+            io_println("Usage: ${bin} update [--check|--dry-run] [--prerelease] [--version <VER>]")
+            return 0u8
+        }
+        if a == "--check" || a == "--dry-run" { check_only = true; i += 1u64; continue }
         if a == "--prerelease" { prerelease = true; i += 1u64; continue }
         if a == "--version" && i + 1u64 < args.len() {
             target_ver = .Some(args[i + 1u64].clone())
             i += 2u64
             continue
         }
+        if a.starts_with("--version=") {
+            target_ver = .Some(a[10..a.len()].clone())
+            i += 1u64
+            continue
+        }
         i += 1u64
     }
-    let channel = if prerelease { "nightly" } else { "stable" }
+
+    let channel = if prerelease { "prerelease" } else { "stable" }
+    let release_api = "https://api.github.com/repos/minpeter/batuin/releases/latest"
     io_println("batuin ${BATUIN_VERSION} (channel: ${channel})")
     if target_ver is .Some(v) {
         io_println("Requested version: ${v}")
     }
-    if check_only {
-        io_println("Up to date: batuin is a local Blood build (Atuin 18.24.5 compatible).")
-    } else {
-        io_println("batuin is built from source via Blood; rebuild with `blood build` to update.")
+
+    let reply = try {
+        fetch_github_latest_release(release_api)?
+    } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("${bin} update: unable to reach GitHub releases (${message})")
+            return 1u8
+        },
     }
+
+    if reply.status == 404u16 {
+        io_println("No published releases found at https://github.com/minpeter/batuin/releases (HTTP 404).")
+        io_println("Current build: batuin ${BATUIN_VERSION} (up to date for source build; rebuild with `blood build`).")
+        return 0u8
+    }
+    if reply.status < 200u16 || reply.status >= 300u16 {
+        std.sys.Stdio.eprintln("${bin} update: GitHub API returned HTTP ${reply.status}")
+        return 1u8
+    }
+
+    let .Some(rel) = parse_github_release_json(reply.body) else {
+        std.sys.Stdio.eprintln("${bin} update: unexpected response payload from GitHub releases API")
+        return 1u8
+    }
+
+    let cmp = compare_semver(BATUIN_VERSION, rel.tag_name)
+    if cmp < 0i32 {
+        io_println("Update available: ${BATUIN_VERSION} -> ${rel.tag_name}")
+        io_println("Release URL: ${rel.html_url}")
+        if check_only {
+            io_println("Run `${bin} update` or download the release from ${rel.html_url} to upgrade.")
+        } else {
+            io_println("To upgrade:")
+            io_println("  1. Download release ${rel.tag_name} from ${rel.html_url}")
+            io_println("  2. Or update from source: git pull && blood build --release")
+        }
+        return 0u8
+    }
+
+    io_println("Up to date: batuin ${BATUIN_VERSION} (latest release: ${rel.tag_name}, ${rel.html_url})")
     0u8
 }

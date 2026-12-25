@@ -382,3 +382,390 @@ test "cli_tui: config set/enable/disable and gen-completions for all 6 shells" {
         }
     }
 }
+
+// ---------- 7. Track A Audit Tests: Drop-in Init, OSC 18188735, Secrets, Config, TUI Scroll/EnterAccept, Search -i Filters, Format, Setup/Update ----------
+
+test "cli_tui: resolve_cli_bin_name, bin_name=atuin across 6 shells, zsh &! disown, OSC 18188735 markers" {
+    assert resolve_cli_bin_name("") == "batuin"
+    assert resolve_cli_bin_name("   ") == "batuin"
+    assert resolve_cli_bin_name("atuin") == "atuin"
+    assert resolve_cli_bin_name("/home/minpeter/.atuin/bin/atuin") == "atuin"
+    assert resolve_cli_bin_name("/usr/local/bin/atuin/") == "atuin"
+    assert resolve_cli_bin_name("./target/batuin") == "batuin"
+
+    let opts = InitOptions {
+        disable_ctrl_r: false,
+        disable_up_arrow: false,
+        disable_ai: false,
+        bind_ai_resume: true,
+        bin_name: "atuin",
+    }
+    let shells: [str; 6] = ["zsh", "bash", "fish", "nu", "xonsh", "powershell"]
+    for sh in shells {
+        let sc_opt = generate_init_shell(sh, opts)
+        assert sc_opt.is_some()
+        if sc_opt is .Some(sc) {
+            assert sc.contains("ATUIN_PTY_PROXY_ACTIVE")
+            assert sc.contains("18188735;C;")
+            assert sc.contains("18188735;D;")
+            assert sc.contains("133;C")
+            assert sc.contains("133;D;")
+            // No hardcoded `batuin ` CLI invocations when bin_name is "atuin"
+            assert !sc.contains("batuin uuid")
+            assert !sc.contains("batuin history start")
+            assert !sc.contains("batuin history end")
+            assert !sc.contains("batuin search")
+            assert !sc.contains("batuin ai inline")
+            assert !sc.contains("batuin threads resume")
+            assert !sc.contains("'batuin'")
+        }
+    }
+
+    // Zsh-specific checks: &!) disown + atuin binary calls + OSC 18188735
+    let z = generate_init_zsh_opts(opts)
+    assert z.contains("atuin history end --exit")
+    assert z.contains(">/dev/null 2>&1 &!)")
+    assert z.contains("atuin history start --")
+    assert z.contains("atuin search")
+
+    // Bash-specific checks: cb877c8 hardening preserved + atuin binary calls
+    let b = generate_init_bash_opts(opts)
+    assert b.contains("__batuin_is_prompt_cmd")
+    assert b.contains("HISTTIMEFORMAT='' builtin history 1")
+    assert b.contains("accept-line")
+    assert b.contains("atuin history start --")
+    assert b.contains("atuin history end --exit")
+    assert b.contains("atuin search")
+
+    // Fish-specific checks
+    let f = generate_init_fish_opts(opts)
+    assert f.contains("ATUIN_SHELL=fish atuin history start --")
+    assert f.contains("atuin history end --exit")
+    assert f.contains("atuin search")
+}
+
+test "cli_tui: config.toml new Atuin keys and [daemon] section in isolated TempDir" {
+    provide { std.sys.Host } {
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-cfg2")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let cfg_dir = "${root}/cfg"
+        let data_dir = "${root}/data"
+        let cfg_file = "${cfg_dir}/config.toml"
+        ensure_parent_dir(cfg_file)
+
+        let toml_text = "enter_accept = false\nsecrets_filter = false\nfilter_mode_shell_up_key_binding = \"session\"\nkeymap_mode = \"vim-normal\"\nupdate_check = true\nsync_frequency = \"5m\"\nshow_help = false\nshow_tabs = false\nmax_preview_height = 6\n\n[daemon]\nenabled = true\nsocket_path = \"~/custom/atuin.sock\"\nsync_frequency = 120\n"
+        let wrote = try { std.sys.write_text(cfg_file, toml_text)?; true } catch { _ => false }
+        assert wrote
+
+        let cfg = load_config_from_dirs("/tmp/fakehome", cfg_dir, data_dir)
+        assert !cfg.enter_accept
+        assert !cfg.secrets_filter
+        assert cfg.filter_mode_shell_up_key_binding == .Some("session")
+        assert cfg.keymap_mode == "vim-normal"
+        assert cfg.update_check
+        assert cfg.sync_frequency == "5m"
+        assert !cfg.show_help
+        assert !cfg.show_tabs
+        assert cfg.max_preview_height == 6u64
+        assert cfg.daemon_enabled
+        assert cfg.daemon_socket_path == "/tmp/fakehome/custom/atuin.sock"
+        assert cfg.daemon_sync_frequency == 120u64
+
+        // Defaults when config.toml is absent
+        let def_cfg = load_config_from_dirs("/tmp/fakehome", "${root}/missing", data_dir)
+        assert def_cfg.enter_accept
+        assert def_cfg.secrets_filter
+        assert def_cfg.filter_mode_shell_up_key_binding.is_none()
+        assert def_cfg.keymap_mode == "emacs"
+        assert !def_cfg.update_check
+        assert def_cfg.sync_frequency == "10m"
+        assert !def_cfg.daemon_enabled
+        assert def_cfg.daemon_socket_path == "${data_dir}/atuin.sock"
+        assert def_cfg.daemon_sync_frequency == 300u64
+        assert def_cfg.show_help
+        assert def_cfg.show_tabs
+        assert def_cfg.max_preview_height == 4u64
+    }
+}
+
+test "cli_tui: command_contains_secret and should_ignore_history_command" {
+    provide { std.sys.Host, RegexNative } {
+        // Positive detections
+        assert command_contains_secret("export AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE")
+        assert command_contains_secret("curl -u ASIA0123456789ABCDEF:foo https://example.com")
+        assert command_contains_secret("git clone https://ghp_1234567890abcdef1234567890@github.com/a/b")
+        assert command_contains_secret("echo gho_abcdefgh12345678")
+        assert command_contains_secret("echo ghu_abcdefgh12345678")
+        assert command_contains_secret("echo ghs_abcdefgh12345678")
+        assert command_contains_secret("echo ghr_abcdefgh12345678")
+        assert command_contains_secret("curl -H 'Authorization: token github_pat_11ABCDEF0123456789'")
+        assert command_contains_secret("stripe --api-key sk_live_51Hxyz123456789")
+        assert command_contains_secret("echo pk_live_51Hxyz123456789")
+        assert command_contains_secret("curl -d token=xoxb-123456789-abcdef")
+        assert command_contains_secret("curl -d token=xoxp-123456789-abcdef")
+        assert command_contains_secret("curl -H 'x-api-key: sk-ant-api03-abcdef1234567890'")
+        assert command_contains_secret("curl -H 'Authorization: sk-proj-abcdefghijklmnop123456'")
+        assert command_contains_secret("echo '-----BEGIN OPENSSH PRIVATE KEY-----'")
+        assert command_contains_secret("curl -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload'")
+        assert command_contains_secret("curl -H 'Authorization: Basic dXNlcjpwYXNz'")
+        assert command_contains_secret("echo v4.local.abcdefghijklmnop")
+        assert command_contains_secret("echo k4.local.abcdefghijklmnop")
+        assert command_contains_secret("DB_PASSWORD=hunter2 psql")
+        assert command_contains_secret("MY_SECRET=\"supersecret\" ./run")
+        assert command_contains_secret("API_TOKEN=tok_abc123 ./deploy")
+        assert command_contains_secret("OPENAI_API_KEY=foo123 python app.py")
+
+        // Safe non-secret commands
+        assert !command_contains_secret("git status --short")
+        assert !command_contains_secret("cargo test --workspace")
+        assert !command_contains_secret("DB_PASSWORD=$$MY_ENV_PASS psql")
+        assert !command_contains_secret("curl -H \"Authorization: Bearer $$JWT_TOKEN\" https://api.example.com")
+        assert !command_contains_secret("echo disk-partition-table-check-utility")
+        assert !command_contains_secret("PASSWORD= psql")
+
+        // should_ignore_history_command respects secrets_filter, leading space, history_filter, cwd_filter
+        let cfg = load_config_from_dirs("/tmp", "/tmp/nonexistent-cfg-dir", "/tmp/nonexistent-data-dir")
+        assert should_ignore_history_command(cfg, " secret-leading-space", "/work")
+        assert should_ignore_history_command(cfg, "DB_PASSWORD=hunter2 psql", "/work")
+        assert !should_ignore_history_command(cfg, "git status", "/work")
+
+        cfg.secrets_filter = false
+        assert !should_ignore_history_command(cfg, "DB_PASSWORD=hunter2 psql", "/work")
+        cfg.history_filter.push("^private-cmd")
+        cfg.cwd_filter.push("^/tmp/hidden")
+        assert should_ignore_history_command(cfg, "private-cmd --flag", "/work")
+        assert should_ignore_history_command(cfg, "ls -la", "/tmp/hidden/sub")
+    }
+}
+
+test "cli_tui: TUI scroll_top tracking (normal & inverted), Alt+1..9 on scrolled viewport, and enter_accept=false" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-scroll")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = "${std.r#test.TempDir.path(td)}/history.db"
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db(db_path, false)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { assert false; return }
+        defer db.close()
+
+        let base_ts: i64 = 1_750_000_000_000_000_000i64
+        // Insert 20 distinct entries; newest is cmd_19 (hit 0), oldest is cmd_00 (hit 19)
+        for i in 0u64..20u64 {
+            let e = HistoryEntry {
+                id: "sc_${i}",
+                timestamp: base_ts + (i.to_i64() * 1_000_000_000i64),
+                duration: 10_000_000i64,
+                exit: 0i64,
+                command: "echo cmd_${i}",
+                cwd: "/proj",
+                session: "s1",
+                hostname: "box:u",
+                deleted_at: .None,
+                author: .Some("u"),
+                intent: .None,
+                shell: .Some("zsh"),
+                author_kind: .None,
+            }
+            let _ = try { history_save(db, e)? } catch { _ => assert false }
+        }
+        let table = try { history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, true, 0u64)? } catch { _ => HistoryTable.empty() }
+        assert table.rows == 20u64
+
+        // Test in BOTH normal (invert=false) and inverted (invert=true) layouts
+        let modes: [bool; 2] = [false, true]
+        for inv in modes {
+            let t_copy = try { history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, true, 0u64)? } catch { _ => HistoryTable.empty() }
+            let st = BatuinTuiState.new(
+                move t_copy, "", FilterMode.Global, SearchMode.Fuzzy,
+                "box:u", "s1", "/proj", "", false,
+                base_ts + 30_000_000_000i64, 0i64, true, "return-original",
+            )
+            st.configure(KeymapMode.VimNormal, inv, "compact", db_path)
+            // Resize terminal to 11 rows -> compact + preview(2) + chrome(4) => visible_rows = 5
+            let _ = handle_tui_event(mut st, terminal.Event.Resize { cols: 80u32, rows: 11u32, width: 0u32, height: 0u32, inband: false })
+            assert st.visible_rows == 5u64
+            assert st.scroll_top == 0u64
+
+            // Move down 7 times -> selected = 7, scroll_top MUST advance to 3 so selected in [3, 8)
+            for _k in 0u64..7u64 {
+                let _ = handle_tui_event(mut st, terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0u8, kind: terminal.KEY_PRESS })
+            }
+            assert st.selected == 7u64
+            assert st.scroll_top == 3u64
+            assert st.selected >= st.scroll_top && st.selected < st.scroll_top + st.visible_rows
+
+            // PageDown -> selected = 12, scroll_top = 8
+            let _ = handle_tui_event(mut st, terminal.Event.Key { code: terminal.KEY_PAGE_DOWN, mods: 0u8, kind: terminal.KEY_PRESS })
+            assert st.selected == 12u64
+            assert st.scroll_top == 8u64
+
+            // Vim 'G' (End) -> selected = 19, scroll_top = 15
+            let _ = handle_tui_event(mut st, terminal.Event.Key { code: 71u32, mods: 0u8, kind: terminal.KEY_PRESS })
+            assert st.selected == 19u64
+            assert st.scroll_top == 15u64
+
+            // Alt+2 while scrolled to scroll_top=15 selects hit index 15+1 = 16 -> "echo cmd_3"
+            let expected_cmd = st.table.cmd_str(st.hits[16u64].row)
+            let act_alt = handle_tui_event(mut st, terminal.Event.Key { code: 50u32, mods: terminal.MOD_ALT, kind: terminal.KEY_PRESS })
+            assert act_alt == tui.Action.Quit
+            match st.outcome {
+                TuiOutcome.Execute { cmd } => assert cmd == expected_cmd,
+                _ => assert false,
+            }
+
+            // Vim 'g' (Home) -> resets selected=0, scroll_top=0
+            let _ = handle_tui_event(mut st, terminal.Event.Key { code: 103u32, mods: 0u8, kind: terminal.KEY_PRESS })
+            assert st.selected == 0u64
+            assert st.scroll_top == 0u64
+
+            // enter_accept=false -> Enter returns TuiOutcome.Edit (bare command, no __atuin_accept__:)
+            st.set_enter_accept(false)
+            let act_ent = handle_tui_event(mut st, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS })
+            assert act_ent == tui.Action.Quit
+            match st.outcome {
+                TuiOutcome.Edit { cmd } => assert cmd == "echo cmd_19",
+                _ => assert false,
+            }
+
+            // enter_accept=true -> Enter returns TuiOutcome.Execute
+            st.set_enter_accept(true)
+            let act_ent2 = handle_tui_event(mut st, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS })
+            assert act_ent2 == tui.Action.Quit
+            match st.outcome {
+                TuiOutcome.Execute { cmd } => assert cmd == "echo cmd_19",
+                _ => assert false,
+            }
+
+            // Tab ALWAYS returns TuiOutcome.Edit even when enter_accept=true
+            let act_tab = handle_tui_event(mut st, terminal.Event.Key { code: terminal.KEY_TAB, mods: 0u8, kind: terminal.KEY_PRESS })
+            assert act_tab == tui.Action.Quit
+            match st.outcome {
+                TuiOutcome.Edit { cmd } => assert cmd == "echo cmd_19",
+                _ => assert false,
+            }
+        }
+    }
+}
+
+test "cli_tui: search -i filter propagation and format_history_line placeholders" {
+    provide { std.sys.Host, SysNative } {
+        let cfg = load_config_from_dirs("/tmp", "/tmp/nonexistent-cfg-dir", "/tmp/nonexistent-data-dir")
+        cfg.filter_mode = "global"
+        cfg.filter_mode_shell_up_key_binding = .Some("directory")
+        cfg.enter_accept = false
+        cfg.keymap_mode = "vim-insert"
+
+        let now_ns: i64 = 1_750_000_000_000_000_000i64
+        let args: [str; 18] = [
+            "batuin", "search", "-i",
+            "--shell-up-key-binding",
+            "--exclude-cwd", "/tmp/skip",
+            "--exit", "0",
+            "--exclude-exit", "127",
+            "--before", "now",
+            "--after", "1h ago",
+            "--author", "alice",
+            "--shell", "zsh",
+        ]
+        let p = parse_search_cli_args(cfg, args[0..18], now_ns)
+        assert p.interactive
+        assert p.shell_up_key_binding
+        assert p.filter_mode == FilterMode.Directory
+        assert p.keymap_mode == KeymapMode.VimInsert
+        assert !p.enter_accept
+        assert p.filter.exclude_cwds.len() == 1u64 && p.filter.exclude_cwds[0] == "/tmp/skip"
+        assert p.filter.exits.len() == 1u64 && p.filter.exits[0] == 0i64
+        assert p.filter.exclude_exits.len() == 1u64 && p.filter.exclude_exits[0] == 127i64
+        assert p.filter.before_opt.is_some()
+        assert p.filter.after_opt.is_some()
+        assert p.filter.authors.len() == 1u64 && p.filter.authors[0] == "alice"
+        assert p.filter.shells.len() == 1u64 && p.filter.shells[0] == "zsh"
+        assert p.filter.dedup
+
+        // Explicit --filter-mode overrides --shell-up-key-binding, plus --include-duplicates / --keymap-mode / --inline-height
+        let args2: [str; 11] = [
+            "batuin", "search", "-i",
+            "--shell-up-key-binding",
+            "--filter-mode", "host",
+            "--include-duplicates",
+            "--keymap-mode=vim-normal",
+            "--inline-height=25",
+            "git",
+            "log",
+        ]
+        let p2 = parse_search_cli_args(cfg, args2[0..11], now_ns)
+        assert p2.filter_mode == FilterMode.Host
+        assert !p2.filter.dedup
+        assert p2.keymap_mode == KeymapMode.VimNormal
+        assert p2.inline_height_override == .Some(25u64)
+        assert p2.query == "git log"
+
+        // format_history_line supports {author}, {intent}, {shell}, {cwd}, {directory}, {time}, {relativetime}, {duration}, {command}, {host}, {user}, {exit}
+        let ent = HistoryEntry {
+            id: "fmt1",
+            timestamp: now_ns - 60_000_000_000i64,
+            duration: 250_000_000i64,
+            exit: 0i64,
+            command: "git status",
+            cwd: "/home/dev/repo",
+            session: "sess1",
+            hostname: "workstation:minpeter",
+            deleted_at: .None,
+            author: .Some("claude"),
+            intent: .Some("check repo state"),
+            shell: .Some("zsh"),
+            author_kind: .Some(1i64),
+        }
+        let formatted = format_history_line(
+            "{time}|{relativetime}|{duration}|{command}|{directory}|{cwd}|{host}|{user}|{exit}|{author}|{intent}|{shell}",
+            ent,
+            0i64,
+            now_ns,
+        )
+        assert formatted.contains("1m ago")
+        assert formatted.contains("250ms")
+        assert formatted.contains("|git status|/home/dev/repo|/home/dev/repo|workstation|minpeter|0|claude|check repo state|zsh")
+    }
+}
+
+test "cli_tui: setup (isolated TempDir), semver comparison, and GitHub release JSON parsing" {
+    provide { std.sys.Host, SqliteNative, SysNative } {
+        assert compare_semver("0.1.0", "0.1.0") == 0i32
+        assert compare_semver("0.1.0", "v0.1.0") == 0i32
+        assert compare_semver("0.1.0", "v0.2.0") < 0i32
+        assert compare_semver("0.2.0", "v0.1.9") > 0i32
+        assert compare_semver("0.2.0-rc1", "0.2.0") < 0i32
+
+        let rel_opt = parse_github_release_json("{\"tag_name\":\"v0.2.1\",\"html_url\":\"https://github.com/minpeter/batuin/releases/tag/v0.2.1\"}")
+        assert rel_opt.is_some()
+        if rel_opt is .Some(rel) {
+            assert rel.tag_name == "v0.2.1"
+            assert rel.html_url == "https://github.com/minpeter/batuin/releases/tag/v0.2.1"
+        }
+        assert parse_github_release_json("{\"message\":\"Not Found\"}").is_none()
+
+        // Run cmd_setup in isolated TempDir (never touches ~/.config/atuin or ~/.local/share/atuin)
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-setup")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let cfg = load_config_from_dirs(root, "${root}/config", "${root}/data")
+        let setup_args: [str; 7] = [
+            "/home/user/.atuin/bin/atuin", "setup",
+            "--shell", "bash",
+            "--non-interactive",
+            "--sync-address", "https://sync.example.com",
+        ]
+        let rc = cmd_setup(cfg, setup_args[0..7])
+        assert rc == 0u8
+        let cfg_txt = try { std.sys.Fs.read_text("${root}/config/config.toml")? } catch { _ => "" }
+        assert cfg_txt.contains("enter_accept")
+        assert cfg_txt.contains("secrets_filter")
+        assert cfg_txt.contains("https://sync.example.com")
+        let db_exists = try { std.sys.Fs.exists("${root}/data/history.db")? } catch { _ => false }
+        assert db_exists
+    }
+}

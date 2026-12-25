@@ -74,6 +74,11 @@ pub struct BatuinTuiState {
     pub inspector_entry: Option<HistoryEntry>,
     pub db_path: str,
     pub last_copied: str,
+    pub visible_rows: u64 = 16u64,
+    pub enter_accept: bool = true,
+    pub show_help: bool = true,
+    pub show_tabs: bool = true,
+    pub max_preview_height: u64 = 4u64,
 }
 
 priv const TUI_RESULT_LIMIT: u64 = 1000u64
@@ -127,6 +132,11 @@ pub fn BatuinTuiState.new(
         inspector_entry: .None,
         db_path: "",
         last_copied: "",
+        visible_rows: 16u64,
+        enter_accept: true,
+        show_help: true,
+        show_tabs: true,
+        max_preview_height: 4u64,
     }
     st.requery()
     st
@@ -143,6 +153,51 @@ pub fn BatuinTuiState.configure(
     s.invert = invert
     s.style = style.clone()
     s.db_path = db_path.clone()
+}
+
+pub fn BatuinTuiState.set_enter_accept(mut s: BatuinTuiState, enter_accept: bool) {
+    s.enter_accept = enter_accept
+}
+
+/// Computes the exact number of visible history list rows for a terminal height `total_rows`.
+pub fn compute_tui_list_rows(s: BatuinTuiState, total_rows: u64) -> u64 {
+    let full_style = s.style == "full" || (s.style == "auto" && total_rows >= 18u64)
+    let border_overhead: u64 = if full_style && total_rows >= 10u64 { 2u64 } else { 0u64 }
+    let help_h: u64 = if s.show_help { 1u64 } else { 0u64 }
+    let preview_h: u64 = if s.show_preview && s.max_preview_height > 0u64 && total_rows >= 8u64 + help_h + border_overhead { 2u64 } else { 0u64 }
+    let chrome: u64 = 3u64 + help_h + preview_h + border_overhead
+    if total_rows > chrome { total_rows - chrome } else { 1u64 }
+}
+
+/// Keeps `s.scroll_top` synchronized so `s.selected` is always within `[s.scroll_top, s.scroll_top + s.visible_rows)`
+/// across both normal and inverted layouts.
+pub fn BatuinTuiState.sync_scroll(mut s: BatuinTuiState) {
+    let n = s.hits.len()
+    if n == 0u64 {
+        s.selected = 0u64
+        s.scroll_top = 0u64
+        return
+    }
+    if s.selected >= n {
+        s.selected = n - 1u64
+    }
+    let vis = if s.visible_rows > 0u64 { s.visible_rows } else { 1u64 }
+    if s.selected < s.scroll_top {
+        s.scroll_top = s.selected
+    } else if s.selected >= s.scroll_top + vis {
+        s.scroll_top = s.selected + 1u64 - vis
+    }
+    if n <= vis {
+        s.scroll_top = 0u64
+    } else if s.scroll_top + vis > n {
+        s.scroll_top = n - vis
+    }
+}
+
+/// Updates the tracked visible list rows from total terminal height and reconciles `scroll_top`.
+pub fn BatuinTuiState.set_viewport_rows(mut s: BatuinTuiState, total_rows: u64) {
+    s.visible_rows = compute_tui_list_rows(s, total_rows)
+    s.sync_scroll()
 }
 
 priv fn is_row_deleted(deleted_rows: [u64], row: u64) -> bool {
@@ -180,6 +235,7 @@ pub fn BatuinTuiState.requery(mut s: BatuinTuiState) needs { SysNative } {
     s.last_query_us = if t1 > t0 { ((t1 - t0) / 1000i64).to_u64() } else { 0u64 }
     s.selected = 0u64
     s.scroll_top = 0u64
+    s.sync_scroll()
 }
 
 priv fn prev_utf8_boundary(s: str, pos: u64) -> u64 {
@@ -446,9 +502,9 @@ pub fn draw_batuin_tui(s: BatuinTuiState, mut v: tui.View<TuiMsg>) {
     let total_rows = v.rows.to_u64()
     let full_style = s.style == "full" || (s.style == "auto" && total_rows >= 18u64)
     let border_overhead: u64 = if full_style && total_rows >= 10u64 { 2u64 } else { 0u64 }
-    let preview_h: u64 = if s.show_preview && total_rows >= 9u64 + border_overhead { 2u64 } else { 0u64 }
-    let chrome: u64 = 4u64 + preview_h + border_overhead
-    let list_rows: u64 = if total_rows > chrome { total_rows - chrome } else { 1u64 }
+    let help_h: u64 = if s.show_help { 1u64 } else { 0u64 }
+    let preview_h: u64 = if s.show_preview && s.max_preview_height > 0u64 && total_rows >= 8u64 + help_h + border_overhead { 2u64 } else { 0u64 }
+    let list_rows: u64 = compute_tui_list_rows(s, total_rows)
 
     let root = v.open_col(tui.Box {
         width: .Fill,
@@ -552,16 +608,19 @@ pub fn draw_batuin_tui(s: BatuinTuiState, mut v: tui.View<TuiMsg>) {
     }
 
     // 6. Footer key hints
-    let ftr = v.open_row(tui.Box {
-        width: .Fill,
-        height: tui.Sizing.fixed(1u16),
-        background: th.base,
-        padding: tui.Insets.x(1u8),
-    })
-    v.text("Enter:run Tab:edit Alt+1-9:quick Ctrl+O:info Ctrl+Y:copy Ctrl+R:filter Ctrl+S:mode Ctrl+D:del Esc:quit", tui.TextOptions {
-        foreground: th.faint.foreground,
-    })
-    v.end(move ftr)
+    if s.show_help {
+        let ftr = v.open_row(tui.Box {
+            width: .Fill,
+            height: tui.Sizing.fixed(1u16),
+            background: th.base,
+            padding: tui.Insets.x(1u8),
+        })
+        let enter_hint = if s.enter_accept { "Enter:run" } else { "Enter:edit" }
+        v.text("${enter_hint} Tab:edit Alt+1-9:quick Ctrl+O:info Ctrl+Y:copy Ctrl+R:filter Ctrl+S:mode Ctrl+D:del Esc:quit", tui.TextOptions {
+            foreground: th.faint.foreground,
+        })
+        v.end(move ftr)
+    }
 
     // 7. Inspector overlay (Ctrl+O)
     draw_inspector_overlay(s, mut v, th)
@@ -581,6 +640,7 @@ priv fn tui_delete_selected(mut s: BatuinTuiState) -> tui.Action {
         if s.selected >= s.hits.len() && s.hits.len() > 0u64 {
             s.selected = s.hits.len() - 1u64
         }
+        s.sync_scroll()
         s.status_msg = "deleted 1 entry"
         return tui.Action.Redraw
     }
@@ -614,6 +674,10 @@ priv fn tui_load_inspector_entry(mut s: BatuinTuiState) needs { SqliteNative, st
 /// Processes one decoded terminal input event and mutates `s`.
 /// Pure state-machine handler (callable from headless tests without TTY/RegexNative).
 pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action needs { SysNative } {
+    if ev is terminal.Event.Resize { rows, .. } {
+        s.set_viewport_rows(rows.to_u64())
+        return tui.Action.Redraw
+    }
     let terminal.Event.Key { code, mods, kind, .. } = ev else {
         return tui.Action.None
     }
@@ -678,13 +742,13 @@ pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action
         return tui.Action.Quit
     }
 
-    // Enter -> execute selected command
+    // Enter -> execute selected command when enter_accept is true, else edit (bare command)
     if code == terminal.KEY_ENTER {
         if s.hits.len() > 0u64 && s.selected < s.hits.len() {
             let cmd = s.table.cmd_str(s.hits[s.selected].row)
-            s.outcome = TuiOutcome.Execute { cmd }
+            s.outcome = if s.enter_accept { TuiOutcome.Execute { cmd } } else { TuiOutcome.Edit { cmd } }
         } else if s.query.len() > 0u64 {
-            s.outcome = TuiOutcome.Execute { cmd: s.query.clone() }
+            s.outcome = if s.enter_accept { TuiOutcome.Execute { cmd: s.query.clone() } } else { TuiOutcome.Edit { cmd: s.query.clone() } }
         } else {
             s.outcome = TuiOutcome.Cancel
         }
@@ -727,7 +791,7 @@ pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action
     if code == terminal.KEY_UP || (ctrl && (code == 112u32 || code == 107u32)) {
         if s.selected > 0u64 {
             s.selected -= 1u64
-            if s.selected < s.scroll_top { s.scroll_top = s.selected }
+            s.sync_scroll()
             return tui.Action.Redraw
         }
         return tui.Action.None
@@ -737,6 +801,7 @@ pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action
     if code == terminal.KEY_DOWN || (ctrl && (code == 110u32 || code == 106u32)) {
         if s.hits.len() > 0u64 && s.selected + 1u64 < s.hits.len() {
             s.selected += 1u64
+            s.sync_scroll()
             return tui.Action.Redraw
         }
         return tui.Action.None
@@ -744,14 +809,17 @@ pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action
 
     // Page Up / Page Down
     if code == terminal.KEY_PAGE_UP {
-        if s.selected >= 10u64 { s.selected -= 10u64 } else { s.selected = 0u64 }
-        if s.selected < s.scroll_top { s.scroll_top = s.selected }
+        let step = if s.visible_rows > 0u64 { s.visible_rows } else { 10u64 }
+        if s.selected >= step { s.selected -= step } else { s.selected = 0u64 }
+        s.sync_scroll()
         return tui.Action.Redraw
     }
     if code == terminal.KEY_PAGE_DOWN {
         if s.hits.len() > 0u64 {
-            let next = s.selected + 10u64
+            let step = if s.visible_rows > 0u64 { s.visible_rows } else { 10u64 }
+            let next = s.selected + step
             s.selected = if next < s.hits.len() { next } else { s.hits.len() - 1u64 }
+            s.sync_scroll()
             return tui.Action.Redraw
         }
         return tui.Action.None
@@ -763,6 +831,7 @@ pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action
         if code == 106u32 {
             if s.hits.len() > 0u64 && s.selected + 1u64 < s.hits.len() {
                 s.selected += 1u64
+                s.sync_scroll()
                 return tui.Action.Redraw
             }
             return tui.Action.None
@@ -771,21 +840,22 @@ pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action
         if code == 107u32 {
             if s.selected > 0u64 {
                 s.selected -= 1u64
-                if s.selected < s.scroll_top { s.scroll_top = s.selected }
+                s.sync_scroll()
                 return tui.Action.Redraw
             }
             return tui.Action.None
         }
-        // g -> first hit
-        if code == 103u32 {
+        // g / Home -> first hit
+        if code == 103u32 || code == terminal.KEY_HOME {
             s.selected = 0u64
-            s.scroll_top = 0u64
+            s.sync_scroll()
             return tui.Action.Redraw
         }
-        // G -> last hit
-        if code == 71u32 {
+        // G / End -> last hit
+        if code == 71u32 || code == terminal.KEY_END {
             if s.hits.len() > 0u64 {
                 s.selected = s.hits.len() - 1u64
+                s.sync_scroll()
                 return tui.Action.Redraw
             }
             return tui.Action.None
@@ -938,7 +1008,7 @@ pub fn run_interactive_search(
     std.sys.Env, std.sys.Fs, std.sys.Stdio,
     terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
 } {
-    run_interactive_search_opts(
+    run_interactive_search_filtered(
         cfg,
         initial_query,
         initial_filter,
@@ -946,8 +1016,10 @@ pub fn run_interactive_search(
         host_filter,
         session_filter,
         cwd_filter,
-        KeymapMode.Emacs,
+        SearchSqlFilter.empty(),
+        parse_keymap_mode(cfg.keymap_mode),
         .None,
+        cfg.enter_accept,
     )
 }
 
@@ -967,6 +1039,39 @@ pub fn run_interactive_search_opts(
     std.sys.Env, std.sys.Fs, std.sys.Stdio,
     terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
 } {
+    run_interactive_search_filtered(
+        cfg,
+        initial_query,
+        initial_filter,
+        initial_mode,
+        host_filter,
+        session_filter,
+        cwd_filter,
+        SearchSqlFilter.empty(),
+        keymap_mode,
+        inline_height_override,
+        cfg.enter_accept,
+    )
+}
+
+/// Runs the live interactive Ctrl+R TUI with full CLI SQL filters, keymap mode, inline height, and `enter_accept`.
+pub fn run_interactive_search_filtered(
+    cfg: Config,
+    initial_query: str,
+    initial_filter: FilterMode,
+    initial_mode: SearchMode,
+    host_filter: str,
+    session_filter: str,
+    cwd_filter: str,
+    sql_filter: SearchSqlFilter,
+    keymap_mode: KeymapMode,
+    inline_height_override: Option<u64>,
+    enter_accept: bool,
+) -> u8 needs {
+    SqliteNative, SodiumNative, SysNative, RegexNative,
+    std.sys.Env, std.sys.Fs, std.sys.Stdio,
+    terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
+} {
     let bench_mode = std.sys.Env.var("BATUIN_BENCH_KEYSTROKES")
     let t0_load = sys_wall_time_ns()
     let db = try { open_history_db(cfg.db_path, true)? } catch {
@@ -975,12 +1080,13 @@ pub fn run_interactive_search_opts(
             return 1u8
         },
     }
-    let want_dedup = match bench_mode {
-        .Some(bm) => bm != "full",
-        .None => true,
+    let eff_flt = sql_filter
+    if bench_mode is .Some(bm) {
+        if bm == "full" { eff_flt.dedup = false }
     }
+    let want_dedup = eff_flt.dedup
     let table = try {
-        history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, want_dedup, 0u64)?
+        history_load_filtered(db, eff_flt, 0u64)?
     } catch {
         SqliteError { message, .. } => {
             db.close()
@@ -1014,6 +1120,10 @@ pub fn run_interactive_search_opts(
         cfg.exit_mode,
     )
     state.configure(keymap_mode, cfg.invert, cfg.style, cfg.db_path)
+    state.enter_accept = enter_accept
+    state.show_help = cfg.show_help
+    state.show_tabs = cfg.show_tabs
+    state.max_preview_height = cfg.max_preview_height
 
     // Headless per-keystroke latency benchmark hook (prints ONLY numeric timings, never history text)
     if bench_mode.is_some() {
@@ -1022,6 +1132,7 @@ pub fn run_interactive_search_opts(
             "d", "do", "doc", "dock", "k", "ku", "kub", "py", "pyt", "s", "ss", "ssh", "cd", "",
         ]
         let app = tui.TestApp.new<TuiMsg>(120u16, 32u16)
+        state.set_viewport_rows(32u64)
         let samples_us: Vec<i64> = Vec.with_capacity(24u64)
         let sum_us: i64 = 0i64
         for p in probes {
@@ -1056,6 +1167,7 @@ pub fn run_interactive_search_opts(
 
     let eff_height = inline_height_override ?? cfg.inline_height
     let use_inline = eff_height > 0u64 && eff_height < 65535u64
+    state.set_viewport_rows(if use_inline { eff_height } else { 24u64 })
     let rcfg = tui.RunConfig {
         alt_screen: !use_inline,
         inline_rows: if use_inline { eff_height.to_u16() } else { 0u16 },
@@ -1074,7 +1186,10 @@ pub fn run_interactive_search_opts(
         rcfg,
         wake,
         inbox,
-        { mut s, mut v => draw_batuin_tui(s, mut v) },
+        { mut s, mut v =>
+            s.set_viewport_rows(v.rows.to_u64())
+            draw_batuin_tui(s, mut v)
+        },
         { mut _s, move _msg => tui.Action.None },
         { mut s, ev, _rx =>
             let prev_insp = s.show_inspector

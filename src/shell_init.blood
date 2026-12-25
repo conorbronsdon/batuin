@@ -3,12 +3,12 @@
 /// and `__atuin_accept__:` protocol so batuin works as a drop-in replacement for atuin.
 namespace batuin
 
-@derive(Copy)
 pub struct InitOptions {
-    pub disable_ctrl_r: bool,
-    pub disable_up_arrow: bool,
-    pub disable_ai: bool,
-    pub bind_ai_resume: bool,
+    pub disable_ctrl_r: bool = false,
+    pub disable_up_arrow: bool = false,
+    pub disable_ai: bool = false,
+    pub bind_ai_resume: bool = false,
+    pub bin_name: str = "batuin",
 }
 
 pub fn InitOptions.default() -> InitOptions {
@@ -17,7 +17,34 @@ pub fn InitOptions.default() -> InitOptions {
         disable_up_arrow: false,
         disable_ai: false,
         bind_ai_resume: false,
+        bin_name: "batuin",
     }
+}
+
+/// Extracts the basename from `argv0` (e.g. `/home/user/.atuin/bin/atuin` -> `atuin`),
+/// falling back to `"batuin"` when empty.
+pub fn resolve_cli_bin_name(argv0: str) -> str {
+    let s = argv0.trim()
+    while s.len() > 0u64 && (s.ends_with("/") || s.ends_with("\\")) {
+        s = s[0..(s.len() - 1u64)].clone()
+    }
+    if s.len() == 0u64 { return "batuin" }
+    let b: [u8] = s
+    let last_sep: Option<u64> = .None
+    for i in 0u64..b.len() {
+        if b[i] == '/' || b[i] == '\\' {
+            last_sep = .Some(i)
+        }
+    }
+    let base = match last_sep {
+        .Some(pos) => s[(pos + 1u64)..s.len()].trim(),
+        .None => s.trim(),
+    }
+    if base.len() == 0u64 { "batuin" } else { base.clone() }
+}
+
+priv fn effective_bin_name(opts: InitOptions) -> str {
+    resolve_cli_bin_name(opts.bin_name)
 }
 
 pub fn generate_init_zsh(disable_ctrl_r: bool, disable_up_arrow: bool) -> str {
@@ -26,44 +53,56 @@ pub fn generate_init_zsh(disable_ctrl_r: bool, disable_up_arrow: bool) -> str {
         disable_up_arrow,
         disable_ai: false,
         bind_ai_resume: false,
+        bin_name: "batuin",
     })
 }
 
 pub fn generate_init_zsh_opts(opts: InitOptions) -> str {
-    let out = std.bytes.Bytes.with_capacity(3072u64)
-    out.push_str("# batuin zsh integration (MIT)\n")
+    let bin = effective_bin_name(opts)
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("# ${bin} zsh integration (MIT)\n")
     out.push_str("autoload -U add-zsh-hook\n")
     out.push_str("zmodload zsh/datetime 2>/dev/null\n\n")
     out.push_str("_zsh_autosuggest_strategy_batuin() {\n")
-    out.push_str("    suggestion=$$(ATUIN_QUERY=\"$$1\" batuin search --cmd-only --author '$$all-user' --limit 1 --search-mode prefix 2>/dev/null)\n")
+    out.push_str("    suggestion=$$(ATUIN_QUERY=\"$$1\" ${bin} search --cmd-only --author '$$all-user' --limit 1 --search-mode prefix 2>/dev/null)\n")
     out.push_str("}\n\n")
     out.push_str("if [[ -z \"$${ATUIN_SESSION:-}\" || \"$${ATUIN_SHLVL:-}\" != \"$$SHLVL\" ]]; then\n")
-    out.push_str("    export ATUIN_SESSION=$$(batuin uuid)\n")
+    out.push_str("    export ATUIN_SESSION=$$(${bin} uuid)\n")
     out.push_str("    export ATUIN_SHLVL=$$SHLVL\n")
     out.push_str("fi\n")
     out.push_str("ATUIN_HISTORY_ID=\"\"\n\n")
     out.push_str("_batuin_preexec() {\n")
     out.push_str("    local id\n")
-    out.push_str("    id=$$(ATUIN_SHELL=zsh batuin history start -- \"$$1\" 2>/dev/null)\n")
+    out.push_str("    id=$$(ATUIN_SHELL=zsh ${bin} history start -- \"$$1\" 2>/dev/null)\n")
     out.push_str("    export ATUIN_HISTORY_ID=\"$$id\"\n")
     out.push_str("    __batuin_preexec_time=$${EPOCHREALTIME-}\n")
+    out.push_str("    if [[ \"$${ATUIN_PTY_PROXY_ACTIVE:-}\" == \"1\" ]]; then\n")
+    out.push_str("        printf '\\033]133;C\\a'\n")
+    out.push_str("    elif [[ -n \"$${ATUIN_PTY_PROXY_ACTIVE:-}\" ]]; then\n")
+    out.push_str("        printf '\\033]18188735;C;%s\\a' \"$${ATUIN_HISTORY_ID:-}\"\n")
+    out.push_str("    fi\n")
     out.push_str("}\n\n")
     out.push_str("_batuin_precmd() {\n")
     out.push_str("    local EXIT=\"$$?\" __batuin_precmd_time=$${EPOCHREALTIME-}\n")
     out.push_str("    [[ -z \"$${ATUIN_HISTORY_ID:-}\" ]] && return 0\n")
+    out.push_str("    if [[ \"$${ATUIN_PTY_PROXY_ACTIVE:-}\" == \"1\" ]]; then\n")
+    out.push_str("        printf '\\033]133;D;%s;history_id=%s\\a' \"$$EXIT\" \"$$ATUIN_HISTORY_ID\"\n")
+    out.push_str("    elif [[ -n \"$${ATUIN_PTY_PROXY_ACTIVE:-}\" ]]; then\n")
+    out.push_str("        printf '\\033]18188735;D;%s\\a' \"$$ATUIN_HISTORY_ID\"\n")
+    out.push_str("    fi\n")
     out.push_str("    local duration=\"\"\n")
     out.push_str("    if [[ -n $$__batuin_preexec_time && -n $$__batuin_precmd_time ]]; then\n")
     out.push_str("        printf -v duration %.0f $$(((__batuin_precmd_time - __batuin_preexec_time) * 1000000000))\n")
     out.push_str("        ((duration < 0)) && duration=0\n")
     out.push_str("    fi\n")
-    out.push_str("    (batuin history end --exit \"$$EXIT\" $${duration:+--duration=\"$$duration\"} -- \"$$ATUIN_HISTORY_ID\" >/dev/null 2>&1 &)\n")
+    out.push_str("    (${bin} history end --exit \"$$EXIT\" $${duration:+--duration=\"$$duration\"} -- \"$$ATUIN_HISTORY_ID\" >/dev/null 2>&1 &!)\n")
     out.push_str("    export ATUIN_HISTORY_ID=\"\"\n")
     out.push_str("}\n\n")
     out.push_str("_batuin_search() {\n")
     out.push_str("    emulate -L zsh\n")
     out.push_str("    zle -I\n")
     out.push_str("    local output __batuin_status\n")
-    out.push_str("    output=$$(ATUIN_SHELL=zsh ATUIN_QUERY=$$BUFFER batuin search \"$$@\" -i 3>&1 1>&2 2>&3 3>&-)\n")
+    out.push_str("    output=$$(ATUIN_SHELL=zsh ATUIN_QUERY=$$BUFFER ${bin} search \"$$@\" -i 3>&1 1>&2 2>&3 3>&-)\n")
     out.push_str("    __batuin_status=$$?\n")
     out.push_str("    zle reset-prompt\n")
     out.push_str("    if (( __batuin_status != 0 )); then\n")
@@ -110,7 +149,7 @@ pub fn generate_init_zsh_opts(opts: InitOptions) -> str {
         out.push_str("    if [[ -z \"$$BUFFER\" || \"$$BUFFER\" == \"?\" ]]; then\n")
         out.push_str("        BUFFER=\"\"\n")
         out.push_str("        local output\n")
-        out.push_str("        output=$$(batuin ai inline 3>&1 1>&2 2>&3 3>&-)\n")
+        out.push_str("        output=$$(${bin} ai inline 3>&1 1>&2 2>&3 3>&-)\n")
         out.push_str("        if [[ -n $$output ]]; then\n")
         out.push_str("            RBUFFER=\"\"\n")
         out.push_str("            LBUFFER=$$output\n")
@@ -127,7 +166,7 @@ pub fn generate_init_zsh_opts(opts: InitOptions) -> str {
         out.push_str("_batuin_ai_resume() {\n")
         out.push_str("    emulate -L zsh\n")
         out.push_str("    zle -I\n")
-        out.push_str("    batuin threads resume </dev/tty >/dev/tty 2>&1\n")
+        out.push_str("    ${bin} threads resume </dev/tty >/dev/tty 2>&1\n")
         out.push_str("    zle reset-prompt\n")
         out.push_str("}\n")
         out.push_str("zle -N batuin-ai-resume _batuin_ai_resume\n")
@@ -144,17 +183,19 @@ pub fn generate_init_bash(disable_ctrl_r: bool, disable_up_arrow: bool) -> str {
         disable_up_arrow,
         disable_ai: false,
         bind_ai_resume: false,
+        bin_name: "batuin",
     })
 }
 
 pub fn generate_init_bash_opts(opts: InitOptions) -> str {
-    let out = std.bytes.Bytes.with_capacity(4096u64)
-    out.push_str("# batuin bash integration (MIT)\n")
+    let bin = effective_bin_name(opts)
+    let out = std.bytes.Bytes.with_capacity(4608u64)
+    out.push_str("# ${bin} bash integration (MIT)\n")
     out.push_str("[[ $$- == *i* ]] || return 0\n")
     out.push_str("[[ \"$${__batuin_initialized:-}\" == \"true\" ]] && return 0\n")
     out.push_str("__batuin_initialized=true\n")
     out.push_str("if [[ -z \"$${ATUIN_SESSION:-}\" || \"$${ATUIN_SHLVL:-}\" != \"$$SHLVL\" ]]; then\n")
-    out.push_str("    export ATUIN_SESSION=$$(batuin uuid)\n")
+    out.push_str("    export ATUIN_SESSION=$$(${bin} uuid)\n")
     out.push_str("    export ATUIN_SHLVL=$$SHLVL\n")
     out.push_str("fi\n")
     out.push_str("ATUIN_HISTORY_ID=\"\"\n")
@@ -196,27 +237,37 @@ pub fn generate_init_bash_opts(opts: InitOptions) -> str {
     out.push_str("    fi\n")
     out.push_str("    [[ -z \"$$cmd\" ]] && return\n")
     out.push_str("    __batuin_start_ns=$$(date +%s%N 2>/dev/null || echo 0)\n")
-    out.push_str("    ATUIN_HISTORY_ID=$$(ATUIN_SHELL=bash batuin history start -- \"$$cmd\" 2>/dev/null)\n")
+    out.push_str("    ATUIN_HISTORY_ID=$$(ATUIN_SHELL=bash ${bin} history start -- \"$$cmd\" 2>/dev/null)\n")
     out.push_str("    export ATUIN_HISTORY_ID\n")
+    out.push_str("    if [[ \"$${ATUIN_PTY_PROXY_ACTIVE:-}\" == \"1\" ]]; then\n")
+    out.push_str("        printf '\\033]133;C\\a'\n")
+    out.push_str("    elif [[ -n \"$${ATUIN_PTY_PROXY_ACTIVE:-}\" ]]; then\n")
+    out.push_str("        printf '\\033]18188735;C;%s\\a' \"$${ATUIN_HISTORY_ID:-}\"\n")
+    out.push_str("    fi\n")
     out.push_str("}\n\n")
     out.push_str("_batuin_precmd() {\n")
     out.push_str("    local EXIT=\"$$?\"\n")
     out.push_str("    __batuin_in_cmd=0\n")
     out.push_str("    __batuin_ready=1\n")
     out.push_str("    if [[ -n \"$${ATUIN_HISTORY_ID:-}\" ]]; then\n")
+    out.push_str("        if [[ \"$${ATUIN_PTY_PROXY_ACTIVE:-}\" == \"1\" ]]; then\n")
+    out.push_str("            printf '\\033]133;D;%s;history_id=%s\\a' \"$$EXIT\" \"$$ATUIN_HISTORY_ID\"\n")
+    out.push_str("        elif [[ -n \"$${ATUIN_PTY_PROXY_ACTIVE:-}\" ]]; then\n")
+    out.push_str("            printf '\\033]18188735;D;%s\\a' \"$$ATUIN_HISTORY_ID\"\n")
+    out.push_str("        fi\n")
     out.push_str("        local end_ns duration=0\n")
     out.push_str("        end_ns=$$(date +%s%N 2>/dev/null || echo 0)\n")
     out.push_str("        if [[ \"$${__batuin_start_ns:-0}\" -gt 0 && \"$$end_ns\" -ge \"$$__batuin_start_ns\" ]]; then\n")
     out.push_str("            duration=$$((end_ns - __batuin_start_ns))\n")
     out.push_str("        fi\n")
-    out.push_str("        (batuin history end --exit \"$$EXIT\" --duration \"$$duration\" -- \"$$ATUIN_HISTORY_ID\" >/dev/null 2>&1 &)\n")
+    out.push_str("        (${bin} history end --exit \"$$EXIT\" --duration \"$$duration\" -- \"$$ATUIN_HISTORY_ID\" >/dev/null 2>&1 &)\n")
     out.push_str("        export ATUIN_HISTORY_ID=\"\"\n")
     out.push_str("    fi\n")
     out.push_str("    return \"$$EXIT\"\n")
     out.push_str("}\n\n")
     out.push_str("_batuin_search() {\n")
     out.push_str("    local output\n")
-    out.push_str("    output=$$(ATUIN_SHELL=bash ATUIN_QUERY=\"$$READLINE_LINE\" batuin search \"$$@\" -i 3>&1 1>&2 2>&3 3>&-)\n")
+    out.push_str("    output=$$(ATUIN_SHELL=bash ATUIN_QUERY=\"$$READLINE_LINE\" ${bin} search \"$$@\" -i 3>&1 1>&2 2>&3 3>&-)\n")
     out.push_str("    if [[ -n \"$$output\" ]]; then\n")
     out.push_str("        if [[ \"$$output\" == __atuin_accept__:* ]]; then\n")
     out.push_str("            READLINE_LINE=\"$${output#__atuin_accept__:}\"\n")
@@ -258,7 +309,7 @@ pub fn generate_init_bash_opts(opts: InitOptions) -> str {
         out.push_str("_batuin_ai_question_mark() {\n")
         out.push_str("    if [[ -z \"$$READLINE_LINE\" ]]; then\n")
         out.push_str("        local out\n")
-        out.push_str("        out=$$(batuin ai inline 3>&1 1>&2 2>&3 3>&-)\n")
+        out.push_str("        out=$$(${bin} ai inline 3>&1 1>&2 2>&3 3>&-)\n")
         out.push_str("        if [[ -n \"$$out\" ]]; then READLINE_LINE=\"$$out\"; READLINE_POINT=$${#READLINE_LINE}; fi\n")
         out.push_str("    else\n")
         out.push_str("        READLINE_LINE=\"$${READLINE_LINE:0:$$READLINE_POINT}?$${READLINE_LINE:$$READLINE_POINT}\"\n")
@@ -268,7 +319,7 @@ pub fn generate_init_bash_opts(opts: InitOptions) -> str {
         out.push_str("bind -x '\"?\": _batuin_ai_question_mark' 2>/dev/null\n")
     }
     if opts.bind_ai_resume {
-        out.push_str("bind -x '\"\\C-]\": batuin threads resume' 2>/dev/null\n")
+        out.push_str("bind -x '\"\\C-]\": ${bin} threads resume' 2>/dev/null\n")
     }
     try { out.to_str()? } catch { std.Malformed { .. } => "" }
 }
@@ -279,33 +330,45 @@ pub fn generate_init_fish(disable_ctrl_r: bool, disable_up_arrow: bool) -> str {
         disable_up_arrow,
         disable_ai: false,
         bind_ai_resume: false,
+        bin_name: "batuin",
     })
 }
 
 pub fn generate_init_fish_opts(opts: InitOptions) -> str {
-    let out = std.bytes.Bytes.with_capacity(2048u64)
-    out.push_str("# batuin fish integration (MIT)\n")
+    let bin = effective_bin_name(opts)
+    let out = std.bytes.Bytes.with_capacity(2560u64)
+    out.push_str("# ${bin} fish integration (MIT)\n")
     out.push_str("if not set -q ATUIN_SESSION; or test \"$$ATUIN_SHLVL\" != \"$$SHLVL\"\n")
-    out.push_str("    set -gx ATUIN_SESSION (batuin uuid)\n")
+    out.push_str("    set -gx ATUIN_SESSION (${bin} uuid)\n")
     out.push_str("    set -gx ATUIN_SHLVL $$SHLVL\n")
     out.push_str("end\n")
     out.push_str("set --erase ATUIN_HISTORY_ID\n\n")
     out.push_str("function _batuin_preexec --on-event fish_preexec\n")
     out.push_str("    if not test -n \"$$fish_private_mode\"\n")
-    out.push_str("        set -g ATUIN_HISTORY_ID (ATUIN_SHELL=fish batuin history start -- \"$$argv[1]\" 2>/dev/null)\n")
+    out.push_str("        set -g ATUIN_HISTORY_ID (ATUIN_SHELL=fish ${bin} history start -- \"$$argv[1]\" 2>/dev/null)\n")
+    out.push_str("    end\n")
+    out.push_str("    if test \"$$ATUIN_PTY_PROXY_ACTIVE\" = \"1\"\n")
+    out.push_str("        printf '\\033]133;C\\a'\n")
+    out.push_str("    else if test -n \"$$ATUIN_PTY_PROXY_ACTIVE\"\n")
+    out.push_str("        printf '\\033]18188735;C;%s\\a' \"$$ATUIN_HISTORY_ID\"\n")
     out.push_str("    end\n")
     out.push_str("end\n\n")
     out.push_str("function _batuin_postexec --on-event fish_postexec\n")
     out.push_str("    set -l s $$status\n")
     out.push_str("    if test -n \"$$ATUIN_HISTORY_ID\"\n")
+    out.push_str("        if test \"$$ATUIN_PTY_PROXY_ACTIVE\" = \"1\"\n")
+    out.push_str("            printf '\\033]133;D;%s;history_id=%s\\a' \"$$s\" \"$$ATUIN_HISTORY_ID\"\n")
+    out.push_str("        else if test -n \"$$ATUIN_PTY_PROXY_ACTIVE\"\n")
+    out.push_str("            printf '\\033]18188735;D;%s\\a' \"$$ATUIN_HISTORY_ID\"\n")
+    out.push_str("        end\n")
     out.push_str("        set -l dur (math \"$$CMD_DURATION * 1000000\")\n")
-    out.push_str("        batuin history end --exit $$s --duration $$dur -- $$ATUIN_HISTORY_ID >/dev/null 2>&1 &\n")
+    out.push_str("        ${bin} history end --exit $$s --duration $$dur -- $$ATUIN_HISTORY_ID >/dev/null 2>&1 &\n")
     out.push_str("        disown 2>/dev/null\n")
     out.push_str("        set --erase ATUIN_HISTORY_ID\n")
     out.push_str("    end\n")
     out.push_str("end\n\n")
     out.push_str("function _batuin_search\n")
-    out.push_str("    set -l output (ATUIN_SHELL=fish ATUIN_QUERY=(commandline -b) batuin search $$argv -i 3>&1 1>&2 2>&3 3>&-)\n")
+    out.push_str("    set -l output (ATUIN_SHELL=fish ATUIN_QUERY=(commandline -b) ${bin} search $$argv -i 3>&1 1>&2 2>&3 3>&-)\n")
     out.push_str("    if test -n \"$$output\"\n")
     out.push_str("        if string match -q '__atuin_accept__:*' -- \"$$output\"\n")
     out.push_str("            commandline -r -- (string replace -- '__atuin_accept__:' '' \"$$output\")\n")
@@ -327,7 +390,7 @@ pub fn generate_init_fish_opts(opts: InitOptions) -> str {
     if !opts.disable_ai {
         out.push_str("function _batuin_ai_question_mark\n")
         out.push_str("    if test -z (commandline -b)\n")
-        out.push_str("        set -l output (batuin ai inline 3>&1 1>&2 2>&3 3>&-)\n")
+        out.push_str("        set -l output (${bin} ai inline 3>&1 1>&2 2>&3 3>&-)\n")
         out.push_str("        if test -n \"$$output\"; commandline -r -- \"$$output\"; end\n")
         out.push_str("        commandline -f repaint\n")
         out.push_str("    else\n")
@@ -338,18 +401,19 @@ pub fn generate_init_fish_opts(opts: InitOptions) -> str {
         out.push_str("bind -M insert '?' _batuin_ai_question_mark\n")
     }
     if opts.bind_ai_resume {
-        out.push_str("bind \\c] 'batuin threads resume; commandline -f repaint'\n")
-        out.push_str("bind -M insert \\c] 'batuin threads resume; commandline -f repaint'\n")
+        out.push_str("bind \\c] '${bin} threads resume; commandline -f repaint'\n")
+        out.push_str("bind -M insert \\c] '${bin} threads resume; commandline -f repaint'\n")
     }
     try { out.to_str()? } catch { std.Malformed { .. } => "" }
 }
 
 pub fn generate_init_nu(opts: InitOptions) -> str {
-    let out = std.bytes.Bytes.with_capacity(2048u64)
-    out.push_str("# batuin nushell integration (MIT)\n")
+    let bin = effective_bin_name(opts)
+    let out = std.bytes.Bytes.with_capacity(2560u64)
+    out.push_str("# ${bin} nushell integration (MIT)\n")
     out.push_str("# Source this in your ~/.config/nushell/config.nu\n\n")
     out.push_str("if 'ATUIN_SESSION' not-in $$env or ('ATUIN_SHLVL' not-in $$env) or ($$env.ATUIN_SHLVL != ($$env.SHLVL? | default \"\")) {\n")
-    out.push_str("    $$env.ATUIN_SESSION = (batuin uuid | str trim)\n")
+    out.push_str("    $$env.ATUIN_SESSION = (${bin} uuid | str trim)\n")
     out.push_str("    $$env.ATUIN_SHLVL = ($$env.SHLVL? | default \"\")\n")
     out.push_str("}\n")
     out.push_str("hide-env -i ATUIN_HISTORY_ID\n\n")
@@ -359,20 +423,32 @@ pub fn generate_init_nu(opts: InitOptions) -> str {
     out.push_str("    if ($$cmd | is-empty) { return }\n")
     out.push_str("    if not ($$cmd | str starts-with $$BATUIN_KEYBINDING_TOKEN) {\n")
     out.push_str("        $$env.ATUIN_HISTORY_ID = (with-env { ATUIN_SHELL: nu } {\n")
-    out.push_str("            batuin history start -- $$cmd | complete | get stdout | str trim\n")
+    out.push_str("            ${bin} history start -- $$cmd | complete | get stdout | str trim\n")
     out.push_str("        })\n")
+    out.push_str("        let pty_active = ($$env.ATUIN_PTY_PROXY_ACTIVE? | default \"\")\n")
+    out.push_str("        if $$pty_active == \"1\" {\n")
+    out.push_str("            print -n \"\\e]133;C\\u{07}\"\n")
+    out.push_str("        } else if not ($$pty_active | is-empty) {\n")
+    out.push_str("            print -n $$\"\\e]18188735;C;($$env.ATUIN_HISTORY_ID? | default '')\\u{07}\"\n")
+    out.push_str("        }\n")
     out.push_str("    }\n")
     out.push_str("}\n\n")
     out.push_str("let _batuin_pre_prompt = {||\n")
     out.push_str("    let last_exit = $$env.LAST_EXIT_CODE\n")
     out.push_str("    if 'ATUIN_HISTORY_ID' not-in $$env { return }\n")
-    out.push_str("    do { batuin history end --exit $$last_exit -- $$env.ATUIN_HISTORY_ID } | complete | ignore\n")
+    out.push_str("    let pty_active = ($$env.ATUIN_PTY_PROXY_ACTIVE? | default \"\")\n")
+    out.push_str("    if $$pty_active == \"1\" {\n")
+    out.push_str("        print -n $$\"\\e]133;D;($$last_exit);history_id=($$env.ATUIN_HISTORY_ID)\\u{07}\"\n")
+    out.push_str("    } else if not ($$pty_active | is-empty) {\n")
+    out.push_str("        print -n $$\"\\e]18188735;D;($$env.ATUIN_HISTORY_ID)\\u{07}\"\n")
+    out.push_str("    }\n")
+    out.push_str("    do { ${bin} history end --exit $$last_exit -- $$env.ATUIN_HISTORY_ID } | complete | ignore\n")
     out.push_str("    hide-env -i ATUIN_HISTORY_ID\n")
     out.push_str("}\n\n")
     out.push_str("def _batuin_search_cmd [...flags: string] {\n")
     out.push_str("    [\n")
     out.push_str("        $$BATUIN_KEYBINDING_TOKEN,\n")
-    out.push_str("        `with-env { ATUIN_QUERY: (commandline), ATUIN_SHELL: nu } { let output = (batuin search -i e>| str trim); if ($$output | is-empty) {} else if ($$output | str starts-with \"__atuin_accept__:\") { commandline edit --accept ($$output | str replace \"__atuin_accept__:\" \"\") } else { commandline edit $$output } }`,\n")
+    out.push_str("        `with-env { ATUIN_QUERY: (commandline), ATUIN_SHELL: nu } { let output = (${bin} search -i e>| str trim); if ($$output | is-empty) {} else if ($$output | str starts-with \"__atuin_accept__:\") { commandline edit --accept ($$output | str replace \"__atuin_accept__:\" \"\") } else { commandline edit $$output } }`,\n")
     out.push_str("    ] | str join \"\\n\"\n")
     out.push_str("}\n\n")
     out.push_str("$$env.config = ($$env.config? | default {})\n")
@@ -387,39 +463,51 @@ pub fn generate_init_nu(opts: InitOptions) -> str {
         out.push_str("\n    | append { name: batuin_up_search, modifier: none, keycode: up, mode: [emacs, vi_normal, vi_insert], event: { send: executehostcommand, cmd: (_batuin_search_cmd '--shell-up-key-binding') } }")
     }
     if opts.bind_ai_resume {
-        out.push_str("\n    | append { name: batuin_ai_resume, modifier: control, keycode: char_], mode: [emacs, vi_normal, vi_insert], event: { send: executehostcommand, cmd: 'batuin threads resume' } }")
+        out.push_str("\n    | append { name: batuin_ai_resume, modifier: control, keycode: char_], mode: [emacs, vi_normal, vi_insert], event: { send: executehostcommand, cmd: '${bin} threads resume' } }")
     }
     out.push_str("\n)\n")
     try { out.to_str()? } catch { std.Malformed { .. } => "" }
 }
 
 pub fn generate_init_xonsh(opts: InitOptions) -> str {
-    let out = std.bytes.Bytes.with_capacity(2048u64)
-    out.push_str("# batuin xonsh integration (MIT)\n")
+    let bin = effective_bin_name(opts)
+    let out = std.bytes.Bytes.with_capacity(2560u64)
+    out.push_str("# ${bin} xonsh integration (MIT)\n")
     out.push_str("import os, subprocess\n")
     out.push_str("from prompt_toolkit.keys import Keys\n")
     out.push_str("from prompt_toolkit.filters import Condition\n")
     out.push_str("from prompt_toolkit.application.current import get_app\n\n")
     out.push_str("if not $$ATUIN_SESSION:\n")
-    out.push_str("    $$ATUIN_SESSION = subprocess.check_output(['batuin', 'uuid'], text=True).strip()\n")
+    out.push_str("    $$ATUIN_SESSION = subprocess.check_output(['${bin}', 'uuid'], text=True).strip()\n")
     out.push_str("$$ATUIN_HISTORY_ID = ''\n\n")
     out.push_str("@events.on_precommand\n")
     out.push_str("def _batuin_precommand(cmd: str, **kw):\n")
     out.push_str("    env = dict(os.environ, ATUIN_SHELL='xonsh', ATUIN_SESSION=$$ATUIN_SESSION)\n")
-    out.push_str("    res = subprocess.run(['batuin', 'history', 'start', '--', cmd], capture_output=True, text=True, env=env)\n")
-    out.push_str("    $$ATUIN_HISTORY_ID = res.stdout.strip()\n\n")
+    out.push_str("    res = subprocess.run(['${bin}', 'history', 'start', '--', cmd], capture_output=True, text=True, env=env)\n")
+    out.push_str("    hid = res.stdout.strip()\n")
+    out.push_str("    $$ATUIN_HISTORY_ID = hid\n")
+    out.push_str("    pty_active = os.environ.get('ATUIN_PTY_PROXY_ACTIVE', '')\n")
+    out.push_str("    if pty_active == '1':\n")
+    out.push_str("        print('\\033]133;C\\a', end='', flush=True)\n")
+    out.push_str("    elif pty_active:\n")
+    out.push_str("        print(f'\\033]18188735;C;{hid}\\a', end='', flush=True)\n\n")
     out.push_str("@events.on_postcommand\n")
     out.push_str("def _batuin_postcommand(cmd: str, rtn: int, ts, **kw):\n")
     out.push_str("    hid = $$ATUIN_HISTORY_ID\n")
     out.push_str("    if not hid:\n")
     out.push_str("        return\n")
+    out.push_str("    pty_active = os.environ.get('ATUIN_PTY_PROXY_ACTIVE', '')\n")
+    out.push_str("    if pty_active == '1':\n")
+    out.push_str("        print(f'\\033]133;D;{rtn};history_id={hid}\\a', end='', flush=True)\n")
+    out.push_str("    elif pty_active:\n")
+    out.push_str("        print(f'\\033]18188735;D;{hid}\\a', end='', flush=True)\n")
     out.push_str("    dur_ns = int(max(0.0, (ts[1] - ts[0])) * 1_000_000_000) if ts else 0\n")
-    out.push_str("    subprocess.Popen(['batuin', 'history', 'end', '--exit', str(rtn), '--duration', str(dur_ns), '--', hid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n")
+    out.push_str("    subprocess.Popen(['${bin}', 'history', 'end', '--exit', str(rtn), '--duration', str(dur_ns), '--', hid], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n")
     out.push_str("    $$ATUIN_HISTORY_ID = ''\n\n")
     out.push_str("def _batuin_search(event, extra_args=None):\n")
     out.push_str("    buf = event.current_buffer\n")
     out.push_str("    env = dict(os.environ, ATUIN_SHELL='xonsh', ATUIN_SESSION=$$ATUIN_SESSION, ATUIN_QUERY=buf.text)\n")
-    out.push_str("    args = ['batuin', 'search', '-i'] + (extra_args or [])\n")
+    out.push_str("    args = ['${bin}', 'search', '-i'] + (extra_args or [])\n")
     out.push_str("    res = subprocess.run(args, stderr=subprocess.PIPE, text=True, env=env)\n")
     out.push_str("    out = (res.stderr or '').strip()\n")
     out.push_str("    if not out:\n")
@@ -453,12 +541,13 @@ pub fn generate_init_xonsh(opts: InitOptions) -> str {
 }
 
 pub fn generate_init_powershell(opts: InitOptions) -> str {
-    let out = std.bytes.Bytes.with_capacity(2048u64)
-    out.push_str("# batuin PowerShell integration (MIT)\n")
-    out.push_str("# Usage: batuin init powershell | Out-String | Invoke-Expression\n\n")
+    let bin = effective_bin_name(opts)
+    let out = std.bytes.Bytes.with_capacity(2560u64)
+    out.push_str("# ${bin} PowerShell integration (MIT)\n")
+    out.push_str("# Usage: ${bin} init powershell | Out-String | Invoke-Expression\n\n")
     out.push_str("New-Module -Name Batuin -ScriptBlock {\n")
     out.push_str("    if (-not $$env:ATUIN_SESSION -or $$env:ATUIN_PID -ne $$PID) {\n")
-    out.push_str("        $$env:ATUIN_SESSION = (batuin uuid).Trim()\n")
+    out.push_str("        $$env:ATUIN_SESSION = (${bin} uuid).Trim()\n")
     out.push_str("        $$env:ATUIN_PID = $$PID\n")
     out.push_str("    }\n")
     out.push_str("    $$script:batuinHistoryId = $$null\n")
@@ -468,7 +557,7 @@ pub fn generate_init_powershell(opts: InitOptions) -> str {
     out.push_str("        [Microsoft.PowerShell.PSConsoleReadLine]::GetBufferState([ref]$$line, [ref]$$cursor)\n")
     out.push_str("        $$env:ATUIN_SHELL = 'powershell'\n")
     out.push_str("        $$env:ATUIN_QUERY = $$line\n")
-    out.push_str("        $$out = (batuin search -i @ExtraArgs 2>&1 | Out-String).Trim()\n")
+    out.push_str("        $$out = (${bin} search -i @ExtraArgs 2>&1 | Out-String).Trim()\n")
     out.push_str("        if ([string]::IsNullOrEmpty($$out)) { return }\n")
     out.push_str("        if ($$out.StartsWith('__atuin_accept__:')) {\n")
     out.push_str("            $$cmd = $$out.Substring(17)\n")
@@ -481,13 +570,23 @@ pub fn generate_init_powershell(opts: InitOptions) -> str {
     out.push_str("    function global:PSConsoleHostReadLine {\n")
     out.push_str("        $$lastExit = if ($$?) { 0 } else { if ($$LASTEXITCODE) { $$LASTEXITCODE } else { 1 } }\n")
     out.push_str("        if ($$script:batuinHistoryId) {\n")
-    out.push_str("            batuin history end --exit $$lastExit -- $$script:batuinHistoryId | Out-Null\n")
+    out.push_str("            if ($$env:ATUIN_PTY_PROXY_ACTIVE -eq '1') {\n")
+    out.push_str("                [Console]::Write(\"$$([char]27)]133;D;$$lastExit;history_id=$$($$script:batuinHistoryId)$$([char]7)\")\n")
+    out.push_str("            } elseif (-not [string]::IsNullOrEmpty($$env:ATUIN_PTY_PROXY_ACTIVE)) {\n")
+    out.push_str("                [Console]::Write(\"$$([char]27)]18188735;D;$$($$script:batuinHistoryId)$$([char]7)\")\n")
+    out.push_str("            }\n")
+    out.push_str("            ${bin} history end --exit $$lastExit -- $$script:batuinHistoryId | Out-Null\n")
     out.push_str("            $$script:batuinHistoryId = $$null\n")
     out.push_str("        }\n")
     out.push_str("        $$cmd = & $$script:prevReadLine\n")
     out.push_str("        if (-not [string]::IsNullOrWhiteSpace($$cmd)) {\n")
     out.push_str("            $$env:ATUIN_SHELL = 'powershell'\n")
-    out.push_str("            $$script:batuinHistoryId = (batuin history start -- $$cmd | Out-String).Trim()\n")
+    out.push_str("            $$script:batuinHistoryId = (${bin} history start -- $$cmd | Out-String).Trim()\n")
+    out.push_str("            if ($$env:ATUIN_PTY_PROXY_ACTIVE -eq '1') {\n")
+    out.push_str("                [Console]::Write(\"$$([char]27)]133;C$$([char]7)\")\n")
+    out.push_str("            } elseif (-not [string]::IsNullOrEmpty($$env:ATUIN_PTY_PROXY_ACTIVE)) {\n")
+    out.push_str("                [Console]::Write(\"$$([char]27)]18188735;C;$$($$script:batuinHistoryId)$$([char]7)\")\n")
+    out.push_str("            }\n")
     out.push_str("        }\n")
     out.push_str("        return $$cmd\n")
     out.push_str("    }\n\n")
@@ -514,18 +613,34 @@ pub fn generate_init_shell(shell: str, opts: InitOptions) -> Option<str> {
 pub fn cmd_init_entry(args: [str]) -> u8 needs { std.sys.Stdio } {
     let shell = ""
     let opts = InitOptions.default()
-    for i in 2u64..args.len() {
+    if args.len() > 0u64 {
+        opts.bin_name = resolve_cli_bin_name(args[0])
+    }
+    let i: u64 = 2u64
+    while i < args.len() {
         let a = args[i]
-        if a == "--disable-ctrl-r" { opts.disable_ctrl_r = true }
-        else if a == "--disable-up-arrow" { opts.disable_up_arrow = true }
-        else if a == "--disable-ai" { opts.disable_ai = true }
-        else if a == "--bind-ai-resume" { opts.bind_ai_resume = true }
-        else if !a.starts_with("-") && shell.len() == 0u64 { shell = a.clone() }
+        if a == "--disable-ctrl-r" { opts.disable_ctrl_r = true; i += 1u64; continue }
+        if a == "--disable-up-arrow" { opts.disable_up_arrow = true; i += 1u64; continue }
+        if a == "--disable-ai" { opts.disable_ai = true; i += 1u64; continue }
+        if a == "--bind-ai-resume" { opts.bind_ai_resume = true; i += 1u64; continue }
+        if a == "--bin-name" && i + 1u64 < args.len() {
+            opts.bin_name = resolve_cli_bin_name(args[i + 1u64])
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--bin-name=") {
+            opts.bin_name = resolve_cli_bin_name(a[11..a.len()])
+            i += 1u64
+            continue
+        }
+        if !a.starts_with("-") && shell.len() == 0u64 { shell = a.clone() }
+        i += 1u64
     }
     if generate_init_shell(shell, opts) is .Some(script) {
         io_print(script)
         return 0u8
     }
-    std.sys.Stdio.eprintln("usage: batuin init <zsh|bash|fish|nu|xonsh|powershell> [--disable-ctrl-r] [--disable-up-arrow] [--disable-ai] [--bind-ai-resume]")
+    let bin = effective_bin_name(opts)
+    std.sys.Stdio.eprintln("usage: ${bin} init <zsh|bash|fish|nu|xonsh|powershell> [--disable-ctrl-r] [--disable-up-arrow] [--disable-ai] [--bind-ai-resume]")
     2u8
 }

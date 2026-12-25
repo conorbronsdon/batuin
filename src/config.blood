@@ -1,4 +1,5 @@
-/// Atuin-compatible configuration loader (`~/.config/atuin/config.toml` + env overrides).
+/// Atuin-compatible configuration loader (`~/.config/atuin/config.toml` + env overrides)
+/// and clean-room default secret detection for shell history filtering.
 namespace batuin
 
 pub struct Config {
@@ -27,6 +28,18 @@ pub struct Config {
     pub cwd_filter: Vec<str>,
     pub bind_ctrl_r: bool,
     pub bind_up_arrow: bool,
+    pub enter_accept: bool = true,
+    pub secrets_filter: bool = true,
+    pub filter_mode_shell_up_key_binding: Option<str> = .None,
+    pub keymap_mode: str = "emacs",
+    pub update_check: bool = false,
+    pub sync_frequency: str = "10m",
+    pub daemon_enabled: bool = false,
+    pub daemon_socket_path: str = "",
+    pub daemon_sync_frequency: u64 = 300u64,
+    pub show_help: bool = true,
+    pub show_tabs: bool = true,
+    pub max_preview_height: u64 = 4u64,
 }
 
 priv fn expand_tilde(path: str, home: str) -> str {
@@ -71,11 +84,64 @@ priv fn extract_str_array(doc: toml.Value, key: str) -> Vec<str> {
     out
 }
 
-pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
-    let home = default_home()
-    let config_dir = resolve_config_dir(home)
-    let data_dir = resolve_data_dir(home)
+/// Applies parsed `config.toml` text onto `cfg` (with `~` expanded using `home`).
+pub fn parse_config_toml_into(mut cfg: Config, text: str, home: str) {
+    let parsed: Option<toml.Value> = try {
+        .Some(toml.parse(text)?)
+    } catch {
+        toml.Error { .. } => .None,
+    }
+    if parsed is .Some(doc) {
+        if doc.get_str("db_path") is .Some(v) { cfg.db_path = expand_tilde(v, home) }
+        if doc.get_str("record_store_path") is .Some(v) { cfg.record_store_path = expand_tilde(v, home) }
+        if doc.get_str("meta_store_path") is .Some(v) { cfg.meta_store_path = expand_tilde(v, home) }
+        if doc.get_str("key_path") is .Some(v) { cfg.key_path = expand_tilde(v, home) }
+        if doc.get_str("session_path") is .Some(v) { cfg.session_path = expand_tilde(v, home) }
+        if doc.get_str("sync_address") is .Some(v) { cfg.sync_address = v }
+        if doc.get_str("search_mode") is .Some(v) { cfg.search_mode = v }
+        if doc.get_str("filter_mode") is .Some(v) { cfg.filter_mode = v }
+        if doc.get_int("inline_height") is .Some(v) { if v >= 0i64 { cfg.inline_height = v.to_u64() } }
+        if doc.get_str("style") is .Some(v) { cfg.style = v }
+        if doc.get_bool("invert") is .Some(v) { cfg.invert = v }
+        if doc.get_bool("show_preview") is .Some(v) { cfg.show_preview = v }
+        if doc.get_str("history_format") is .Some(v) { cfg.history_format = v }
+        if doc.get_bool("strip_trailing_whitespace") is .Some(v) { cfg.strip_trailing_whitespace = v }
+        if doc.get_bool("workspaces") is .Some(v) { cfg.workspaces = v }
+        if doc.get_bool("auto_sync") is .Some(v) { cfg.auto_sync = v }
+        if doc.get_str("exit_mode") is .Some(v) { cfg.exit_mode = v }
+        if doc.get_str("timezone") is .Some(v) { cfg.timezone = v }
+        if doc.get_bool("bind_ctrl_r") is .Some(v) { cfg.bind_ctrl_r = v }
+        if doc.get_bool("bind_up_arrow") is .Some(v) { cfg.bind_up_arrow = v }
+        if doc.get_bool("enter_accept") is .Some(v) { cfg.enter_accept = v }
+        if doc.get_bool("secrets_filter") is .Some(v) { cfg.secrets_filter = v }
+        if doc.get_str("filter_mode_shell_up_key_binding") is .Some(v) {
+            if v.len() > 0u64 { cfg.filter_mode_shell_up_key_binding = .Some(v) }
+        }
+        if doc.get_str("keymap_mode") is .Some(v) { cfg.keymap_mode = v }
+        if doc.get_bool("update_check") is .Some(v) { cfg.update_check = v }
+        if doc.get_str("sync_frequency") is .Some(v) { cfg.sync_frequency = v }
+        if doc.get_bool("show_help") is .Some(v) { cfg.show_help = v }
+        if doc.get_bool("show_tabs") is .Some(v) { cfg.show_tabs = v }
+        if doc.get_int("max_preview_height") is .Some(v) { if v >= 0i64 { cfg.max_preview_height = v.to_u64() } }
+        cfg.history_filter = extract_str_array(doc, "history_filter")
+        cfg.cwd_filter = extract_str_array(doc, "cwd_filter")
+        if doc.get_table("sync") is .Some(st) {
+            if st.get_bool("records") is .Some(b) { cfg.sync_records = b }
+        }
+        if doc.get_table("daemon") is .Some(dt) {
+            if dt.get_bool("enabled") is .Some(b) { cfg.daemon_enabled = b }
+            if dt.get_str("socket_path") is .Some(sp) {
+                if sp.len() > 0u64 { cfg.daemon_socket_path = expand_tilde(sp, home) }
+            }
+            if dt.get_int("sync_frequency") is .Some(sf) {
+                if sf >= 0i64 { cfg.daemon_sync_frequency = sf.to_u64() }
+            }
+        }
+    }
+}
 
+/// Loads `Config` from explicit `(home, config_dir, data_dir)` paths (without reading process env overrides).
+pub fn load_config_from_dirs(home: str, config_dir: str, data_dir: str) -> Config needs { std.sys.Fs } {
     let cfg = Config {
         config_dir: config_dir.clone(),
         data_dir: data_dir.clone(),
@@ -102,6 +168,18 @@ pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
         cwd_filter: [],
         bind_ctrl_r: true,
         bind_up_arrow: true,
+        enter_accept: true,
+        secrets_filter: true,
+        filter_mode_shell_up_key_binding: .None,
+        keymap_mode: "emacs",
+        update_check: false,
+        sync_frequency: "10m",
+        daemon_enabled: false,
+        daemon_socket_path: "${data_dir}/atuin.sock",
+        daemon_sync_frequency: 300u64,
+        show_help: true,
+        show_tabs: true,
+        max_preview_height: 4u64,
     }
 
     let config_file = "${config_dir}/config.toml"
@@ -113,39 +191,16 @@ pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
     }
 
     if raw_opt is .Some(text) {
-        let parsed: Option<toml.Value> = try {
-            .Some(toml.parse(text)?)
-        } catch {
-            toml.Error { .. } => .None,
-        }
-        if parsed is .Some(doc) {
-            if doc.get_str("db_path") is .Some(v) { cfg.db_path = expand_tilde(v, home) }
-            if doc.get_str("record_store_path") is .Some(v) { cfg.record_store_path = expand_tilde(v, home) }
-            if doc.get_str("meta_store_path") is .Some(v) { cfg.meta_store_path = expand_tilde(v, home) }
-            if doc.get_str("key_path") is .Some(v) { cfg.key_path = expand_tilde(v, home) }
-            if doc.get_str("session_path") is .Some(v) { cfg.session_path = expand_tilde(v, home) }
-            if doc.get_str("sync_address") is .Some(v) { cfg.sync_address = v }
-            if doc.get_str("search_mode") is .Some(v) { cfg.search_mode = v }
-            if doc.get_str("filter_mode") is .Some(v) { cfg.filter_mode = v }
-            if doc.get_int("inline_height") is .Some(v) { if v >= 0i64 { cfg.inline_height = v.to_u64() } }
-            if doc.get_str("style") is .Some(v) { cfg.style = v }
-            if doc.get_bool("invert") is .Some(v) { cfg.invert = v }
-            if doc.get_bool("show_preview") is .Some(v) { cfg.show_preview = v }
-            if doc.get_str("history_format") is .Some(v) { cfg.history_format = v }
-            if doc.get_bool("strip_trailing_whitespace") is .Some(v) { cfg.strip_trailing_whitespace = v }
-            if doc.get_bool("workspaces") is .Some(v) { cfg.workspaces = v }
-            if doc.get_bool("auto_sync") is .Some(v) { cfg.auto_sync = v }
-            if doc.get_str("exit_mode") is .Some(v) { cfg.exit_mode = v }
-            if doc.get_str("timezone") is .Some(v) { cfg.timezone = v }
-            if doc.get_bool("bind_ctrl_r") is .Some(v) { cfg.bind_ctrl_r = v }
-            if doc.get_bool("bind_up_arrow") is .Some(v) { cfg.bind_up_arrow = v }
-            cfg.history_filter = extract_str_array(doc, "history_filter")
-            cfg.cwd_filter = extract_str_array(doc, "cwd_filter")
-            if doc.get_table("sync") is .Some(st) {
-                if st.get_bool("records") is .Some(b) { cfg.sync_records = b }
-            }
-        }
+        parse_config_toml_into(mut cfg, text, home)
     }
+    cfg
+}
+
+pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
+    let home = default_home()
+    let config_dir = resolve_config_dir(home)
+    let data_dir = resolve_data_dir(home)
+    let cfg = load_config_from_dirs(home, config_dir, data_dir)
 
     // Environment overrides (Atuin-compatible)
     if std.sys.Env.var("ATUIN_DB_PATH") is .Some(v) {
@@ -168,6 +223,210 @@ pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
     }
 
     cfg
+}
+
+// ---------- Clean-room default secret detection ----------
+
+@inline
+priv fn sec_is_upper_alnum(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+@inline
+priv fn sec_is_alnum(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+@inline
+priv fn sec_is_ident(c: u8) -> bool {
+    sec_is_alnum(c) || c == '_'
+}
+
+@inline
+priv fn sec_is_tok_char(c: u8) -> bool {
+    sec_is_alnum(c) || c == '_' || c == '-'
+}
+
+@inline
+priv fn sec_is_auth_tok_char(c: u8) -> bool {
+    sec_is_alnum(c) || c == '.' || c == '_' || c == '~' || c == '+' || c == '/' || c == '=' || c == '-'
+}
+
+@inline
+priv fn sec_to_upper(c: u8) -> u8 {
+    if c >= 'a' && c <= 'z' { c - 32u8 } else { c }
+}
+
+priv fn sec_match_lit(b: [u8], pos: u64, lit: [u8]) -> bool {
+    if pos + lit.len() > b.len() { return false }
+    for j in 0u64..lit.len() {
+        if b[pos + j] != lit[j] { return false }
+    }
+    true
+}
+
+priv fn sec_match_lit_icase(b: [u8], pos: u64, upper_lit: [u8]) -> bool {
+    if pos + upper_lit.len() > b.len() { return false }
+    for j in 0u64..upper_lit.len() {
+        if sec_to_upper(b[pos + j]) != upper_lit[j] { return false }
+    }
+    true
+}
+
+priv fn sec_is_boundary_before(b: [u8], pos: u64) -> bool {
+    if pos == 0u64 { return true }
+    let prev = b[pos - 1u64]
+    !sec_is_ident(prev) && prev != '-'
+}
+
+priv fn sec_count_tok(b: [u8], start: u64) -> u64 {
+    let i = start
+    while i < b.len() && sec_is_tok_char(b[i]) { i += 1u64 }
+    i - start
+}
+
+priv fn sec_suffix_eq_icase(b: [u8], start: u64, end: u64, upper_suffix: [u8]) -> bool {
+    let slen = upper_suffix.len()
+    if end < start || (end - start) < slen { return false }
+    let off = end - slen
+    for j in 0u64..slen {
+        if sec_to_upper(b[off + j]) != upper_suffix[j] { return false }
+    }
+    true
+}
+
+/// Clean-room default secret detector for shell commands (`secrets_filter = true`).
+/// Detects AWS `AKIA`/`ASIA` keys, GitHub tokens (`ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_`/`github_pat_`),
+/// Stripe `sk_live_`/`pk_live_`, Slack `xox[baprs]-`, OpenAI `sk-` / Anthropic `sk-ant-`,
+/// PEM private key headers, HTTP `Bearer `/`Basic ` tokens, PASETO `v4.local.`/`k4.local.`,
+/// and inline `PASSWORD=`/`SECRET=`/`TOKEN=`/`API_KEY=` assignments with literal values.
+pub fn command_contains_secret(cmd: str) -> bool {
+    let b: [u8] = cmd
+    let n = b.len()
+    if n < 6u64 { return false }
+
+    // PEM private key header check
+    if cmd.contains("-----BEGIN ") && cmd.contains("PRIVATE KEY-----") {
+        return true
+    }
+
+    let i: u64 = 0u64
+    while i < n {
+        let c = b[i]
+
+        // 1. AWS Access Key ID: AKIA / ASIA + 16 [A-Z0-9]
+        if c == 'A' && sec_is_boundary_before(b, i) && i + 20u64 <= n {
+            if sec_match_lit(b, i, b"AKIA") || sec_match_lit(b, i, b"ASIA") {
+                let ok = true
+                for k in 4u64..20u64 {
+                    if !sec_is_upper_alnum(b[i + k]) { ok = false; break }
+                }
+                if ok && (i + 20u64 == n || !sec_is_alnum(b[i + 20u64])) {
+                    return true
+                }
+            }
+        }
+
+        // 2. GitHub tokens: ghp_, gho_, ghu_, ghs_, ghr_, github_pat_
+        if c == 'g' && sec_is_boundary_before(b, i) {
+            if sec_match_lit(b, i, b"github_pat_") {
+                if sec_count_tok(b, i + 11u64) >= 8u64 { return true }
+            } else if i + 4u64 < n && b[i + 1u64] == 'h' && b[i + 3u64] == '_' {
+                let kch = b[i + 2u64]
+                if kch == 'p' || kch == 'o' || kch == 'u' || kch == 's' || kch == 'r' {
+                    if sec_count_tok(b, i + 4u64) >= 8u64 { return true }
+                }
+            }
+        }
+
+        // 3. Stripe sk_live_ / pk_live_ & OpenAI sk- / Anthropic sk-ant-
+        if (c == 's' || c == 'p') && sec_is_boundary_before(b, i) {
+            if sec_match_lit(b, i, b"sk_live_") || sec_match_lit(b, i, b"pk_live_") {
+                if sec_count_tok(b, i + 8u64) >= 8u64 { return true }
+            } else if c == 's' && sec_match_lit(b, i, b"sk-ant-") {
+                if sec_count_tok(b, i + 7u64) >= 8u64 { return true }
+            } else if c == 's' && sec_match_lit(b, i, b"sk-") {
+                if sec_count_tok(b, i + 3u64) >= 16u64 { return true }
+            }
+        }
+
+        // 4. Slack tokens: xox[baprs]-
+        if c == 'x' && sec_is_boundary_before(b, i) && i + 5u64 < n {
+            if b[i + 1u64] == 'o' && b[i + 2u64] == 'x' && b[i + 4u64] == '-' {
+                let st = b[i + 3u64]
+                if st == 'b' || st == 'a' || st == 'p' || st == 'r' || st == 's' {
+                    if sec_count_tok(b, i + 5u64) >= 8u64 { return true }
+                }
+            }
+        }
+
+        // 5. PASETO / PASERK: v4.local. / k4.local.
+        if (c == 'v' || c == 'k') && sec_is_boundary_before(b, i) {
+            if sec_match_lit(b, i, b"v4.local.") || sec_match_lit(b, i, b"k4.local.") {
+                if sec_count_tok(b, i + 9u64) >= 8u64 { return true }
+            }
+        }
+
+        // 6. HTTP Authorization Bearer / Basic tokens
+        if (c == 'B' || c == 'b') && sec_is_boundary_before(b, i) {
+            let off_opt: Option<u64> = if sec_match_lit_icase(b, i, b"BEARER ") {
+                .Some(i + 7u64)
+            } else if sec_match_lit_icase(b, i, b"BASIC ") {
+                .Some(i + 6u64)
+            } else {
+                .None
+            }
+            if off_opt is .Some(vstart) {
+                let p = vstart
+                while p < n && b[p] == ' ' { p += 1u64 }
+                if p < n && b[p] != '$' {
+                    let tlen: u64 = 0u64
+                    while p + tlen < n && sec_is_auth_tok_char(b[p + tlen]) { tlen += 1u64 }
+                    if tlen >= 6u64 { return true }
+                }
+            }
+        }
+
+        // 7. Inline KEY=VALUE assignments: *PASSWORD=, *SECRET=, *TOKEN=, *API_KEY=
+        if c == '=' && i > 0u64 {
+            let kstart = i
+            while kstart > 0u64 && sec_is_ident(b[kstart - 1u64]) { kstart -= 1u64 }
+            if kstart < i {
+                let is_secret_key = sec_suffix_eq_icase(b, kstart, i, b"PASSWORD")
+                    || sec_suffix_eq_icase(b, kstart, i, b"PASSWD")
+                    || sec_suffix_eq_icase(b, kstart, i, b"SECRET")
+                    || sec_suffix_eq_icase(b, kstart, i, b"TOKEN")
+                    || sec_suffix_eq_icase(b, kstart, i, b"API_KEY")
+                    || sec_suffix_eq_icase(b, kstart, i, b"APIKEY")
+                    || sec_suffix_eq_icase(b, kstart, i, b"PRIVATE_KEY")
+                    || sec_suffix_eq_icase(b, kstart, i, b"ACCESS_KEY")
+                if is_secret_key {
+                    let vp = i + 1u64
+                    let quote: u8 = 0u8
+                    if vp < n && (b[vp] == '"' || b[vp] == '\'') {
+                        quote = b[vp]
+                        vp += 1u64
+                    }
+                    if vp < n && b[vp] != '$' && b[vp] != ' ' && b[vp] != '\t' && b[vp] != quote {
+                        return true
+                    }
+                }
+            }
+        }
+
+        i += 1u64
+    }
+    false
+}
+
+/// Returns `true` if `history start` should ignore recording `(cmd, cwd)` based on
+/// leading-space rule, `cfg.secrets_filter`, `cfg.history_filter`, and `cfg.cwd_filter`.
+pub fn should_ignore_history_command(cfg: Config, cmd: str, cwd: str) -> bool needs { RegexNative } {
+    if cmd.len() == 0u64 || cmd.starts_with(" ") { return true }
+    if cfg.secrets_filter && command_contains_secret(cmd) { return true }
+    if matches_any_regex(cmd, cfg.history_filter.view_of()) { return true }
+    if matches_any_regex(cwd, cfg.cwd_filter.view_of()) { return true }
+    false
 }
 
 pub fn ensure_parent_dir(path: str) needs { std.sys.Fs } {

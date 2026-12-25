@@ -559,7 +559,7 @@ pub fn format_history_template_ext(
             if close is .Some(end_i) {
                 let key = fmt[(i + 1u64)..end_i]
                 if key == "command" { out.push_str(command); i = end_i + 1u64; continue }
-                if key == "directory" { out.push_str(cwd); i = end_i + 1u64; continue }
+                if key == "directory" || key == "cwd" { out.push_str(cwd); i = end_i + 1u64; continue }
                 if key == "duration" { out.push_str(format_duration_ns(dur_ns)); i = end_i + 1u64; continue }
                 if key == "exit" { out.push_i64(exit_code); i = end_i + 1u64; continue }
                 if key == "time" { out.push_str(format_timestamp_ns(ts_ns, tz_offset_secs)); i = end_i + 1u64; continue }
@@ -577,6 +577,33 @@ pub fn format_history_template_ext(
         i += 1u64
     }
     try { out.to_str()? } catch { std.Malformed { .. } => command.clone() }
+}
+
+/// Formats a full `HistoryEntry` using an Atuin `--format` template, supporting
+/// `{time}`, `{relativetime}`, `{duration}`, `{command}`, `{directory}`, `{cwd}`,
+/// `{host}`, `{user}`, `{exit}`, `{session}`, `{uuid}`, `{author}`, `{intent}`, `{shell}`.
+pub fn format_history_line(
+    fmt: str,
+    entry: HistoryEntry,
+    tz_offset_secs: i64,
+    now_ns: i64,
+) -> str {
+    format_history_template_ext(
+        fmt,
+        entry.id,
+        entry.timestamp,
+        entry.duration,
+        entry.exit,
+        entry.command,
+        entry.cwd,
+        entry.session,
+        entry.hostname,
+        entry.author ?? "",
+        entry.intent ?? "",
+        entry.shell ?? "",
+        tz_offset_secs,
+        now_ns,
+    )
 }
 
 // ---------- Extended SQL Loader & Full-Parity CLI `batuin search` ----------
@@ -814,12 +841,35 @@ priv fn parse_u64_fb(s: str, fb: u64) -> u64 {
     try { std.num.parse_u64(s)? } catch { _ => fb }
 }
 
-/// Full-parity CLI entry point for `batuin search [OPTIONS] [QUERY...]`.
-pub fn cmd_search_entry(cfg: Config, args: [str]) -> u8 needs {
-    SqliteNative, SodiumNative, SysNative, RegexNative,
-    std.sys.Env, std.sys.Fs, std.sys.Stdio,
-    terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
-} {
+/// Parsed CLI options for `batuin search`, shared between non-interactive search,
+/// interactive `search -i`, and unit tests.
+pub struct ParsedSearchArgs {
+    pub interactive: bool,
+    pub filter: SearchSqlFilter,
+    pub limit: u64,
+    pub offset: u64,
+    pub cmd_only: bool,
+    pub print0: bool,
+    pub reverse: bool,
+    pub human: bool,
+    pub do_delete: bool,
+    pub delete_it_all: bool,
+    pub fmt_override: Option<str>,
+    pub tz: str,
+    pub tz_offset_secs: i64,
+    pub search_mode: SearchMode,
+    pub filter_mode: FilterMode,
+    pub shell_up_key_binding: bool,
+    pub inline_height_override: Option<u64>,
+    pub keymap_mode: KeymapMode,
+    pub enter_accept: bool,
+    pub query: str,
+}
+
+/// Parses CLI arguments for `batuin search [OPTIONS] [QUERY...]` against `cfg` and `now_ns`.
+/// Applies `cfg.filter_mode_shell_up_key_binding` when `--shell-up-key-binding` is set
+/// and `--filter-mode` was not explicitly overridden on the command line.
+pub fn parse_search_cli_args(cfg: Config, args: [str], now_ns: i64) -> ParsedSearchArgs needs { SysNative } {
     let interactive = false
     let flt = SearchSqlFilter.empty()
     let limit: u64 = 0u64
@@ -834,12 +884,13 @@ pub fn cmd_search_entry(cfg: Config, args: [str]) -> u8 needs {
     let tz = cfg.timezone.clone()
     let search_mode = parse_search_mode(cfg.search_mode)
     let filter_mode = parse_filter_mode(cfg.filter_mode)
+    let filter_mode_explicit = false
+    let shell_up_key_binding = false
     let inline_height_override: Option<u64> = .None
-    let keymap_mode = KeymapMode.Emacs
+    let keymap_mode = parse_keymap_mode(cfg.keymap_mode)
     let query_parts: Vec<str> = []
     let before_raw: Option<str> = .None
     let after_raw: Option<str> = .None
-    let now_ns = sys_wall_time_ns()
 
     let after_dd = false
     let i: u64 = 2u64
@@ -855,7 +906,7 @@ pub fn cmd_search_entry(cfg: Config, args: [str]) -> u8 needs {
             if a == "--include-duplicates" || a == "--no-dedup" { flt.dedup = false; i += 1u64; continue }
             if a == "--delete" { do_delete = true; i += 1u64; continue }
             if a == "--delete-it-all" { delete_it_all = true; i += 1u64; continue }
-            if a == "--shell-up-key-binding" { i += 1u64; continue }
+            if a == "--shell-up-key-binding" { shell_up_key_binding = true; i += 1u64; continue }
             if (a == "-c" || a == "--cwd") && i + 1u64 < args.len() {
                 flt.cwd_opt = .Some(args[i + 1u64].clone())
                 i += 2u64
@@ -881,9 +932,19 @@ pub fn cmd_search_entry(cfg: Config, args: [str]) -> u8 needs {
                 i += 2u64
                 continue
             }
+            if a.starts_with("--session=") {
+                flt.session_opt = .Some(a[10..a.len()].clone())
+                i += 1u64
+                continue
+            }
             if a == "--host" && i + 1u64 < args.len() {
                 flt.host_opt = .Some(args[i + 1u64].clone())
                 i += 2u64
+                continue
+            }
+            if a.starts_with("--host=") {
+                flt.host_opt = .Some(a[7..a.len()].clone())
+                i += 1u64
                 continue
             }
             if (a == "-e" || a == "--exit") && i + 1u64 < args.len() {
@@ -988,11 +1049,13 @@ pub fn cmd_search_entry(cfg: Config, args: [str]) -> u8 needs {
             }
             if a == "--filter-mode" && i + 1u64 < args.len() {
                 filter_mode = parse_filter_mode(args[i + 1u64])
+                filter_mode_explicit = true
                 i += 2u64
                 continue
             }
             if a.starts_with("--filter-mode=") {
                 filter_mode = parse_filter_mode(a[14..a.len()])
+                filter_mode_explicit = true
                 i += 1u64
                 continue
             }
@@ -1041,6 +1104,12 @@ pub fn cmd_search_entry(cfg: Config, args: [str]) -> u8 needs {
         i += 1u64
     }
 
+    if shell_up_key_binding && !filter_mode_explicit {
+        if cfg.filter_mode_shell_up_key_binding is .Some(up_fm) {
+            filter_mode = parse_filter_mode(up_fm)
+        }
+    }
+
     let tz_off = resolve_tz_offset_secs(tz, now_ns / 1_000_000_000i64)
     if before_raw is .Some(br) { flt.before_opt = parse_time_filter_ns(br, now_ns, tz_off) }
     if after_raw is .Some(ar) { flt.after_opt = parse_time_filter_ns(ar, now_ns, tz_off) }
@@ -1052,7 +1121,46 @@ pub fn cmd_search_entry(cfg: Config, args: [str]) -> u8 needs {
     }
     let query = if query_parts.len() > 0u64 {
         try { qbuf.to_str()? } catch { std.Malformed { .. } => "" }
-    } else if interactive {
+    } else {
+        ""
+    }
+
+    ParsedSearchArgs {
+        interactive,
+        filter: flt,
+        limit,
+        offset,
+        cmd_only,
+        print0,
+        reverse,
+        human,
+        do_delete,
+        delete_it_all,
+        fmt_override,
+        tz,
+        tz_offset_secs: tz_off,
+        search_mode,
+        filter_mode,
+        shell_up_key_binding,
+        inline_height_override,
+        keymap_mode,
+        enter_accept: cfg.enter_accept,
+        query,
+    }
+}
+
+/// Full-parity CLI entry point for `batuin search [OPTIONS] [QUERY...]`.
+pub fn cmd_search_entry(cfg: Config, args: [str]) -> u8 needs {
+    SqliteNative, SodiumNative, SysNative, RegexNative,
+    std.sys.Env, std.sys.Fs, std.sys.Stdio,
+    terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
+} {
+    let now_ns = sys_wall_time_ns()
+    let parsed = parse_search_cli_args(cfg, args, now_ns)
+    let flt = parsed.filter
+    let query = if parsed.query.len() > 0u64 {
+        parsed.query.clone()
+    } else if parsed.interactive {
         std.sys.Env.var("ATUIN_QUERY") ?? ""
     } else {
         ""
@@ -1062,21 +1170,23 @@ pub fn cmd_search_entry(cfg: Config, args: [str]) -> u8 needs {
     let cur_sess = std.sys.Env.var("ATUIN_SESSION") ?? ""
     let cur_cwd = sys_cwd()
 
-    if interactive {
-        return run_interactive_search_opts(
+    if parsed.interactive {
+        return run_interactive_search_filtered(
             cfg,
             query,
-            filter_mode,
-            search_mode,
+            parsed.filter_mode,
+            parsed.search_mode,
             flt.host_opt ?? cur_host,
             flt.session_opt ?? cur_sess,
             flt.cwd_opt ?? cur_cwd,
-            keymap_mode,
-            inline_height_override,
+            flt,
+            parsed.keymap_mode,
+            parsed.inline_height_override,
+            parsed.enter_accept,
         )
     }
 
-    let need_write = do_delete || delete_it_all
+    let need_write = parsed.do_delete || parsed.delete_it_all
     let db = try { open_history_db(cfg.db_path, !need_write)? } catch {
         SqliteError { message, .. } => {
             std.sys.Stdio.eprintln("batuin search: ${message}")
@@ -1086,7 +1196,7 @@ pub fn cmd_search_entry(cfg: Config, args: [str]) -> u8 needs {
     defer db.close()
 
     // `--delete-it-all` deletes ALL active history entries
-    if delete_it_all {
+    if parsed.delete_it_all {
         let all_tbl = try {
             history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, false, 0u64)?
         } catch {
@@ -1111,7 +1221,7 @@ pub fn cmd_search_entry(cfg: Config, args: [str]) -> u8 needs {
         return 0u8
     }
 
-    flt.cmd_like_opt = build_sql_like_pattern(query, search_mode)
+    flt.cmd_like_opt = build_sql_like_pattern(query, parsed.search_mode)
     let table = try { history_load_filtered(db, flt, 0u64)? } catch {
         SqliteError { message, .. } => {
             std.sys.Stdio.eprintln("batuin search: ${message}")
@@ -1119,15 +1229,15 @@ pub fn cmd_search_entry(cfg: Config, args: [str]) -> u8 needs {
         },
     }
 
-    let ws_root = if filter_mode == FilterMode.Workspace { find_workspace_root(cur_cwd) ?? "" } else { "" }
+    let ws_root = if parsed.filter_mode == FilterMode.Workspace { find_workspace_root(cur_cwd) ?? "" } else { "" }
     let eng = SearchEngine.new()
     // Fetch enough rows to honor offset + limit
-    let fetch_limit: u64 = if limit > 0u64 { limit + offset } else { 0u64 }
+    let fetch_limit: u64 = if parsed.limit > 0u64 { parsed.limit + parsed.offset } else { 0u64 }
     let all_hits = eng.search_table(
         table,
         query,
-        search_mode,
-        filter_mode,
+        parsed.search_mode,
+        parsed.filter_mode,
         flt.host_opt ?? cur_host,
         flt.session_opt ?? cur_sess,
         flt.cwd_opt ?? cur_cwd,
@@ -1136,10 +1246,10 @@ pub fn cmd_search_entry(cfg: Config, args: [str]) -> u8 needs {
     )
 
     // Apply `--offset` and `--limit`
-    let start_i = std.num.min(offset, all_hits.len())
-    let end_i = if limit > 0u64 { std.num.min(start_i + limit, all_hits.len()) } else { all_hits.len() }
+    let start_i = std.num.min(parsed.offset, all_hits.len())
+    let end_i = if parsed.limit > 0u64 { std.num.min(start_i + parsed.limit, all_hits.len()) } else { all_hits.len() }
 
-    if do_delete {
+    if parsed.do_delete {
         let del_ts = sys_wall_time_ns()
         let del_n: u64 = 0u64
         for idx in start_i..end_i {
@@ -1156,17 +1266,38 @@ pub fn cmd_search_entry(cfg: Config, args: [str]) -> u8 needs {
         return 0u8
     }
 
-    let eff_fmt = match fmt_override {
+    let eff_fmt = match parsed.fmt_override {
         .Some(f) => f,
-        .None => if human { "{relativetime}\t{command}\t{duration}" } else { cfg.history_format.clone() },
+        .None => if parsed.human { "{relativetime}\t{command}\t{duration}" } else { cfg.history_format.clone() },
     }
-    let sep = if print0 { "\0" } else { "\n" }
+    let needs_ext_meta = !parsed.cmd_only
+        && (eff_fmt.contains("{author}") || eff_fmt.contains("{intent}") || eff_fmt.contains("{shell}"))
+    let sep = if parsed.print0 { "\0" } else { "\n" }
     let count = end_i - start_i
     for k in 0u64..count {
-        let h = if reverse { all_hits[end_i - 1u64 - k] } else { all_hits[start_i + k] }
+        let h = if parsed.reverse { all_hits[end_i - 1u64 - k] } else { all_hits[start_i + k] }
         let row = h.row
-        let line = if cmd_only {
+        let line = if parsed.cmd_only {
             table.cmd_str(row)
+        } else if needs_ext_meta {
+            let id = table.id_str(row)
+            let ent_opt: Option<HistoryEntry> = try { history_load_by_id(db, id)? } catch { _ => .None }
+            match ent_opt {
+                .Some(ent) => format_history_line(eff_fmt, ent, parsed.tz_offset_secs, now_ns),
+                .None => format_history_template(
+                    eff_fmt,
+                    id,
+                    table.timestamp(row),
+                    table.duration(row),
+                    table.exit_code(row),
+                    table.cmd_str(row),
+                    table.cwd_str(row),
+                    table.session_str(row),
+                    table.host_str(row),
+                    parsed.tz_offset_secs,
+                    now_ns,
+                ),
+            }
         } else {
             format_history_template(
                 eff_fmt,
@@ -1178,7 +1309,7 @@ pub fn cmd_search_entry(cfg: Config, args: [str]) -> u8 needs {
                 table.cwd_str(row),
                 table.session_str(row),
                 table.host_str(row),
-                tz_off,
+                parsed.tz_offset_secs,
                 now_ns,
             )
         }
