@@ -1,0 +1,1623 @@
+/// AI coding-agent threads (`batuin threads` & `batuin resume`),
+/// AI-agent shell hooks (`batuin hook`), and OpenSSL-backed AI assistant (`batuin ai`).
+/// Pure MIT clean-room implementation. Zero Blood `std.crypto`/`pkg/tls`/`pkg/jwt`.
+namespace batuin
+
+pub struct ThreadSummary {
+    pub id: str,
+    pub harness: str,
+    pub session_id: str,
+    pub title: str,
+    pub cwd: str,
+    pub branch: str,
+    pub host: str,
+    pub model: str,
+    pub provider: str,
+    pub parent_session: Option<str>,
+    pub parent_kind: Option<str>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub message_count: i64,
+}
+
+pub struct ThreadMessage {
+    pub id: str,
+    pub thread_id: str,
+    pub seq: i64,
+    pub parent_id: Option<str>,
+    pub role: str,
+    pub timestamp: i64,
+    pub text_content: str,
+    pub tool_names: str,
+    pub raw_json: str,
+    pub model: str,
+    pub cwd: str,
+    pub branch: str,
+}
+
+pub struct ThreadSearchHit {
+    pub thread: ThreadSummary,
+    pub best_seq: i64,
+    pub snippet: str,
+    pub score: i64,
+}
+
+pub struct AiConfig {
+    pub endpoint: str,
+    pub api_token: str,
+    pub model: str,
+}
+
+pub fn resolve_threads_db_path(cfg: Config) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BATUIN_THREADS_DB_PATH") is .Some(p) {
+        if p.len() > 0u64 { return p }
+    }
+    if std.sys.Env.var("ATUIN_THREADS_DB_PATH") is .Some(p) {
+        if p.len() > 0u64 { return p }
+    }
+    "${cfg.data_dir}/threads.db"
+}
+
+pub fn init_threads_schema(db: SqliteDb) needs { SqliteNative } fails { SqliteError } {
+    db.exec(
+        "PRAGMA journal_mode = WAL;
+        PRAGMA journal_size_limit = 4194304;
+        CREATE TABLE IF NOT EXISTS threads (
+            id text primary key,
+            harness text not null,
+            session_id text not null,
+            title text not null,
+            cwd text not null,
+            branch text not null,
+            host text not null,
+            model text not null,
+            provider text not null,
+            parent_session text,
+            parent_kind text,
+            created_at integer not null,
+            updated_at integer not null,
+            message_count integer not null default 0,
+            unique(harness, session_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_threads_updated ON threads(updated_at);
+        CREATE INDEX IF NOT EXISTS idx_threads_harness ON threads(harness, updated_at);
+        CREATE TABLE IF NOT EXISTS thread_messages (
+            id text primary key,
+            thread_id text not null,
+            seq integer not null,
+            parent_id text,
+            role text not null,
+            timestamp integer not null,
+            text_content text not null,
+            tool_names text not null,
+            raw_json text not null,
+            model text not null,
+            cwd text not null,
+            branch text not null
+        );
+        CREATE INDEX IF NOT EXISTS idx_tmsg_thread_seq ON thread_messages(thread_id, seq);"
+    )?
+}
+
+pub fn open_threads_db(path: str, readonly: bool) -> SqliteDb needs { SqliteNative, std.sys.Fs } fails { SqliteError } {
+    if !readonly { ensure_parent_dir(path) }
+    let db = SqliteDb.open(path, readonly, !readonly)?
+    if !readonly { init_threads_schema(db)? }
+    db
+}
+
+priv fn ait_ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32u8) } else { out.push_byte(c) }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn normalize_harness_name(h: str) -> str {
+    let l = ait_ascii_lower(h.trim())
+    if l == "claude" { return "claude-code" }
+    l
+}
+
+priv fn ait_read_thread_row(s: SqliteStmt) -> ThreadSummary needs { SqliteNative } {
+    ThreadSummary {
+        id: s.col_text(0i32),
+        harness: s.col_text(1i32),
+        session_id: s.col_text(2i32),
+        title: s.col_text(3i32),
+        cwd: s.col_text(4i32),
+        branch: s.col_text(5i32),
+        host: s.col_text(6i32),
+        model: s.col_text(7i32),
+        provider: s.col_text(8i32),
+        parent_session: s.col_opt_text(9i32),
+        parent_kind: s.col_opt_text(10i32),
+        created_at: s.col_i64(11i32),
+        updated_at: s.col_i64(12i32),
+        message_count: s.col_i64(13i32),
+    }
+}
+
+priv fn ait_read_msg_row(s: SqliteStmt) -> ThreadMessage needs { SqliteNative } {
+    ThreadMessage {
+        id: s.col_text(0i32),
+        thread_id: s.col_text(1i32),
+        seq: s.col_i64(2i32),
+        parent_id: s.col_opt_text(3i32),
+        role: s.col_text(4i32),
+        timestamp: s.col_i64(5i32),
+        text_content: s.col_text(6i32),
+        tool_names: s.col_text(7i32),
+        raw_json: s.col_text(8i32),
+        model: s.col_text(9i32),
+        cwd: s.col_text(10i32),
+        branch: s.col_text(11i32),
+    }
+}
+
+priv fn ait_extract_content_blocks(root: std.json.Value) -> (str, str) {
+    let text_buf = std.bytes.Bytes.with_capacity(256u64)
+    let tool_buf = std.bytes.Bytes.with_capacity(64u64)
+    let n_tools: u64 = 0u64
+
+    if root.get_view("content") is .Some(cv) {
+        if cv.as_str() is .Some(plain) {
+            text_buf.push_str(plain)
+        } else if cv is std.json.Value.List { items } {
+            for i in 0u64..items.len() {
+                let blk = items.get(i)
+                let btype = match blk.get_view("type") { .Some(v) => v.as_str() ?? "", .None => "" }
+                if btype == "text" || btype == "reasoning" || btype == "summary" || btype == "error" {
+                    if blk.get_view("text") is .Some(tv) {
+                        if tv.as_str() is .Some(ts) {
+                            if text_buf.len() > 0u64 { text_buf.push_byte('\n') }
+                            text_buf.push_str(ts)
+                        }
+                    }
+                } else if btype == "tool_use" {
+                    let tname = match blk.get_view("name") { .Some(v) => v.as_str() ?? "tool", .None => "tool" }
+                    if n_tools > 0u64 { tool_buf.push_byte(',') }
+                    tool_buf.push_str(tname)
+                    n_tools += 1u64
+                } else if btype == "tool_result" {
+                    if blk.get_view("output") is .Some(ov) {
+                        if ov.as_str() is .Some(os) {
+                            if text_buf.len() > 0u64 { text_buf.push_byte('\n') }
+                            text_buf.push_str(os)
+                        }
+                    }
+                } else if btype == "patch" {
+                    if text_buf.len() > 0u64 { text_buf.push_byte('\n') }
+                    text_buf.push_str("[patch]")
+                }
+            }
+        }
+    }
+    let t_str = try { text_buf.to_str()? } catch { std.Malformed { .. } => "" }
+    let tn_str = try { tool_buf.to_str()? } catch { std.Malformed { .. } => "" }
+    (t_str, tn_str)
+}
+
+priv fn ait_content_key(thread_id: str, role: str, ts_ns: i64, text: str) -> str {
+    // Deterministic FNV-1a 64-bit hex key for id-less pushed messages
+    let h: u64 = 14695981039346656037u64
+    let parts: [str; 3] = [thread_id.clone(), role.clone(), text.clone()]
+    for p in parts {
+        let pb: [u8] = p
+        for i in 0u64..pb.len() {
+            h = (h ^ pb[i].to_u64()) * 1099511628211u64
+        }
+        h = (h ^ 0xffu64) * 1099511628211u64
+    }
+    let tsu = if ts_ns < 0i64 { 0u64 } else { ts_ns.to_u64() }
+    h = (h ^ tsu) * 1099511628211u64
+    "msg_${h}"
+}
+
+/// Inserts or updates a thread and appends a single Atuin 18.24.5 `threads push` JSON message.
+/// Duplicate message IDs are skipped (idempotent). Returns `Some(thread_id)` on success.
+pub fn threads_upsert_message(
+    db: SqliteDb,
+    harness_raw: str,
+    session_id: str,
+    msg_json: str,
+    host: str,
+) -> Option<str> needs { SqliteNative, SodiumNative, SysNative } fails { SqliteError } {
+    let harness = normalize_harness_name(harness_raw)
+    if harness.len() == 0u64 || session_id.len() == 0u64 { return .None }
+    let root_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(msg_json)?) } catch { _ => .None }
+    let .Some(root) = root_opt else { return .None }
+
+    let role = match root.get_view("role") { .Some(v) => v.as_str() ?? "", .None => "" }
+    if role.len() == 0u64 { return .None }
+
+    let now_ns = sys_wall_time_ns()
+    let ts_ns = match root.get_view("time") {
+        .Some(tv) => {
+            if tv.as_str() is .Some(ts_str) {
+                parse_time_filter_ns(ts_str, now_ns, 0i64) ?? now_ns
+            } else {
+                tv.as_i64() ?? now_ns
+            }
+        },
+        .None => now_ns,
+    }
+    let cwd = match root.get_view("cwd") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let branch = match root.get_view("branch") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let model = match root.get_view("model") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let provider = match root.get_view("provider") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let parent_id: Option<str> = match root.get_view("parent") { .Some(v) => v.as_str(), .None => .None }
+    let parent_session: Option<str> = match root.get_view("parent_session") { .Some(v) => v.as_str(), .None => .None }
+    let parent_kind: Option<str> = match root.get_view("parent_kind") { .Some(v) => v.as_str(), .None => .None }
+
+    let title_text = ""
+    if root.get_view("title") is .Some(tv) {
+        if tv.as_str() is .Some(ts) {
+            title_text = ts
+        } else if tv.get_view("text") is .Some(ttv) {
+            title_text = ttv.as_str() ?? ""
+        }
+    }
+
+    let (text_content, tool_names) = ait_extract_content_blocks(root)
+    if title_text.len() == 0u64 && role == "user" && text_content.len() > 0u64 {
+        let first_line = text_content.split("\n")[0].trim()
+        title_text = if first_line.len() > 80u64 { first_line[0..80].clone() } else { first_line.clone() }
+    }
+
+    // Look up or create thread row
+    let existing_id: Option<str> = .None
+    let cur_count: i64 = 0i64
+    let cur_title = ""
+    let find_stmt = db.prepare("SELECT id, message_count, title FROM threads WHERE harness = ?1 AND session_id = ?2 LIMIT 1")?
+    defer find_stmt.finalize()
+    find_stmt.bind_text(1i32, harness)?
+    find_stmt.bind_text(2i32, session_id)?
+    if find_stmt.step()? {
+        existing_id = .Some(find_stmt.col_text(0i32))
+        cur_count = find_stmt.col_i64(1i32)
+        cur_title = find_stmt.col_text(2i32)
+    }
+
+    let thread_id = match existing_id {
+        .Some(tid) => tid,
+        .None => {
+            let new_tid = uuid_v7_compact()
+            let ins = db.prepare(
+                "INSERT INTO threads(id, harness, session_id, title, cwd, branch, host, model, provider, parent_session, parent_kind, created_at, updated_at, message_count)
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 0)"
+            )?
+            defer ins.finalize()
+            ins.bind_text(1i32, new_tid)?
+            ins.bind_text(2i32, harness)?
+            ins.bind_text(3i32, session_id)?
+            ins.bind_text(4i32, title_text)?
+            ins.bind_text(5i32, cwd)?
+            ins.bind_text(6i32, branch)?
+            ins.bind_text(7i32, host)?
+            ins.bind_text(8i32, model)?
+            ins.bind_text(9i32, provider)?
+            ins.bind_opt_text(10i32, parent_session)?
+            ins.bind_opt_text(11i32, parent_kind)?
+            ins.bind_i64(12i32, ts_ns)?
+            ins.bind_i64(13i32, ts_ns)?
+            let _ = ins.step()?
+            new_tid
+        },
+    }
+
+    let raw_mid = match root.get_view("id") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let msg_id = if raw_mid.len() > 0u64 {
+        "${thread_id}:${raw_mid}"
+    } else {
+        ait_content_key(thread_id, role, ts_ns, text_content)
+    }
+
+    let minsert = db.prepare(
+        "INSERT OR IGNORE INTO thread_messages(id, thread_id, seq, parent_id, role, timestamp, text_content, tool_names, raw_json, model, cwd, branch)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+    )?
+    defer minsert.finalize()
+    minsert.bind_text(1i32, msg_id)?
+    minsert.bind_text(2i32, thread_id)?
+    minsert.bind_i64(3i32, cur_count)?
+    minsert.bind_opt_text(4i32, parent_id)?
+    minsert.bind_text(5i32, role)?
+    minsert.bind_i64(6i32, ts_ns)?
+    minsert.bind_text(7i32, text_content)?
+    minsert.bind_text(8i32, tool_names)?
+    minsert.bind_text(9i32, msg_json)?
+    minsert.bind_text(10i32, model)?
+    minsert.bind_text(11i32, cwd)?
+    minsert.bind_text(12i32, branch)?
+    let _ = minsert.step()?
+
+    if db.changes() > 0i64 {
+        let new_title = if cur_title.len() > 0u64 { cur_title } else { title_text }
+        let upd = db.prepare(
+            "UPDATE threads SET
+                title = CASE WHEN ?1 != '' THEN ?1 ELSE title END,
+                cwd = CASE WHEN ?2 != '' THEN ?2 ELSE cwd END,
+                branch = CASE WHEN ?3 != '' THEN ?3 ELSE branch END,
+                model = CASE WHEN ?4 != '' THEN ?4 ELSE model END,
+                updated_at = CASE WHEN ?5 > updated_at THEN ?5 ELSE updated_at END,
+                message_count = message_count + 1
+             WHERE id = ?6"
+        )?
+        defer upd.finalize()
+        upd.bind_text(1i32, new_title)?
+        upd.bind_text(2i32, cwd)?
+        upd.bind_text(3i32, branch)?
+        upd.bind_text(4i32, model)?
+        upd.bind_i64(5i32, ts_ns)?
+        upd.bind_text(6i32, thread_id)?
+        let _ = upd.step()?
+    }
+    .Some(thread_id)
+}
+
+pub fn threads_list_query(
+    db: SqliteDb,
+    harness_opt: Option<str>,
+    cwd_opt: Option<str>,
+    since_ns: Option<i64>,
+    include_subagents: bool,
+    limit: u64,
+) -> Vec<ThreadSummary> needs { SqliteNative } fails { SqliteError } {
+    let stmt = db.prepare(
+        "SELECT id, harness, session_id, title, cwd, branch, host, model, provider, parent_session, parent_kind, created_at, updated_at, message_count
+         FROM threads ORDER BY updated_at DESC LIMIT 1000"
+    )?
+    defer stmt.finalize()
+    let norm_h: Option<str> = match harness_opt {
+        .Some(h) => .Some(normalize_harness_name(h)),
+        .None => .None,
+    }
+    let out: Vec<ThreadSummary> = []
+    while stmt.step()? {
+        let t = ait_read_thread_row(stmt)
+        if !include_subagents {
+            if t.parent_kind is .Some(pk) {
+                if pk == "subagent" { continue }
+            }
+        }
+        if norm_h is .Some(h) {
+            if t.harness != h { continue }
+        }
+        if cwd_opt is .Some(c) {
+            if c.len() > 0u64 {
+                let exact = t.cwd == c
+                let under = t.cwd.starts_with("${c}/")
+                if !exact && !under { continue }
+            }
+        }
+        if since_ns is .Some(s) {
+            if t.updated_at < s { continue }
+        }
+        out.push(t)
+        if limit > 0u64 && out.len() >= limit { break }
+    }
+    out
+}
+
+pub fn threads_find_by_id_or_latest(db: SqliteDb, id_or_latest: str) -> Option<ThreadSummary> needs { SqliteNative } fails { SqliteError } {
+    let q = id_or_latest.trim()
+    if q.len() == 0u64 || q == "latest" {
+        let items = threads_list_query(db, .None, .None, .None, false, 1u64)?
+        return if items.len() > 0u64 { .Some(items[0].clone()) } else { .None }
+    }
+    let items = threads_list_query(db, .None, .None, .None, true, 0u64)?
+    // Exact id or session_id match first
+    for t in items {
+        if t.id == q || t.session_id == q { return .Some(t.clone()) }
+    }
+    // Prefix or last-8 suffix match
+    for t in items {
+        if t.id.starts_with(q) || t.session_id.starts_with(q) || t.id.ends_with(q) {
+            return .Some(t.clone())
+        }
+    }
+    .None
+}
+
+pub fn threads_read_messages(
+    db: SqliteDb,
+    thread_id: str,
+    start: i64,
+    limit: u64,
+    query_opt: Option<str>,
+    roles: [str],
+) -> Vec<ThreadMessage> needs { SqliteNative } fails { SqliteError } {
+    let stmt = db.prepare(
+        "SELECT id, thread_id, seq, parent_id, role, timestamp, text_content, tool_names, raw_json, model, cwd, branch
+         FROM thread_messages WHERE thread_id = ?1 ORDER BY seq ASC"
+    )?
+    defer stmt.finalize()
+    stmt.bind_text(1i32, thread_id)?
+    let all: Vec<ThreadMessage> = []
+    while stmt.step()? {
+        all.push(ait_read_msg_row(stmt))
+    }
+
+    let q_terms: Vec<str> = []
+    if query_opt is .Some(q) {
+        for part in q.split(" ") {
+            let tr = part.trim()
+            if tr.len() > 0u64 { q_terms.push(ait_ascii_lower(tr)) }
+        }
+    }
+
+    let filtered: Vec<ThreadMessage> = []
+    for m in all {
+        if roles.len() > 0u64 {
+            let role_ok = false
+            for r in roles {
+                if ait_ascii_lower(m.role) == ait_ascii_lower(r) { role_ok = true; break }
+            }
+            if !role_ok { continue }
+        }
+        if q_terms.len() > 0u64 {
+            let hay = ait_ascii_lower("${m.text_content} ${m.tool_names}")
+            let ok = true
+            for qt in q_terms {
+                if !hay.contains(qt) { ok = false; break }
+            }
+            if !ok { continue }
+        }
+        filtered.push(m.clone())
+    }
+
+    let n = filtered.len().to_i64()
+    if n == 0i64 { return [] }
+    let eff_start = if start < 0i64 { n + start } else { start }
+    if eff_start < 0i64 { eff_start = 0i64 }
+    if eff_start >= n { return [] }
+    let eff_limit = if limit > 0u64 { limit } else { 40u64 }
+
+    let out: Vec<ThreadMessage> = []
+    let idx = eff_start.to_u64()
+    while idx < filtered.len() && out.len() < eff_limit {
+        out.push(filtered[idx].clone())
+        idx += 1u64
+    }
+    out
+}
+
+pub fn threads_search_query(
+    db: SqliteDb,
+    terms: [str],
+    harness_opt: Option<str>,
+    cwd_opt: Option<str>,
+    include_subagents: bool,
+    roles: [str],
+    limit: u64,
+) -> Vec<ThreadSearchHit> needs { SqliteNative } fails { SqliteError } {
+    let norm_terms: Vec<str> = []
+    for t in terms {
+        let tr = t.trim()
+        if tr.len() > 0u64 { norm_terms.push(ait_ascii_lower(tr)) }
+    }
+    if norm_terms.len() == 0u64 { return [] }
+
+    let candidates = threads_list_query(db, harness_opt, cwd_opt, .None, include_subagents, 0u64)?
+    let hits: Vec<ThreadSearchHit> = []
+
+    for thr in candidates {
+        let title_low = ait_ascii_lower(thr.title)
+        let title_hits: i64 = 0i64
+        for nt in norm_terms {
+            if title_low.contains(nt) { title_hits += 1i64 }
+        }
+
+        let msgs = threads_read_messages(db, thr.id, 0i64, 10000u64, .None, roles)?
+        let best_score: i64 = 0i64
+        let best_seq: i64 = 0i64
+        let best_snippet = ""
+
+        // Check combined thread coverage and individual message matches
+        let term_seen: Vec<bool> = Vec.with_capacity(norm_terms.len())
+        for _k in 0u64..norm_terms.len() { term_seen.push(false) }
+        for ti in 0u64..norm_terms.len() {
+            if title_low.contains(norm_terms[ti]) { term_seen[ti] = true }
+        }
+
+        for m in msgs {
+            let hay = ait_ascii_lower("${m.text_content} ${m.tool_names}")
+            let mhits: i64 = 0i64
+            for ti in 0u64..norm_terms.len() {
+                if hay.contains(norm_terms[ti]) {
+                    mhits += 1i64
+                    term_seen[ti] = true
+                }
+            }
+            if mhits > 0i64 {
+                let sc = mhits * 100i64 + (if mhits.to_u64() == norm_terms.len() { 500i64 } else { 0i64 })
+                if sc > best_score {
+                    best_score = sc
+                    best_seq = m.seq
+                    let preview = if m.text_content.len() > 160u64 {
+                        m.text_content[0..160].clone()
+                    } else {
+                        m.text_content.clone()
+                    }
+                    best_snippet = preview
+                }
+            }
+        }
+
+        let all_seen = true
+        for s in term_seen {
+            if !s { all_seen = false; break }
+        }
+        if all_seen {
+            let total_score = best_score + title_hits * 150i64 + 100i64
+            let snip = if best_snippet.len() > 0u64 { best_snippet } else { thr.title.clone() }
+            hits.push(ThreadSearchHit { thread: thr.clone(), best_seq, snippet: snip, score: total_score })
+        }
+    }
+
+    hits.sort_by({ a, b =>
+        if a.score > b.score { std.Ordering.Less }
+        else if a.score < b.score { std.Ordering.Greater }
+        else if a.thread.updated_at > b.thread.updated_at { std.Ordering.Less }
+        else if a.thread.updated_at < b.thread.updated_at { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+
+    if limit > 0u64 && hits.len() > limit {
+        let trimmed: Vec<ThreadSearchHit> = Vec.with_capacity(limit)
+        for i in 0u64..limit { trimmed.push(hits[i].clone()) }
+        return trimmed
+    }
+    hits
+}
+
+priv fn ait_shell_quote(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+    out.push_byte('\'')
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        if b[i] == '\'' {
+            out.push_str("'\\''")
+        } else {
+            out.push_byte(b[i])
+        }
+    }
+    out.push_byte('\'')
+    try { out.to_str()? } catch { std.Malformed { .. } => "''" }
+}
+
+pub fn build_resume_argv(t: ThreadSummary, target_harness_opt: Option<str>, fork: bool) -> Vec<str> {
+    let h = match target_harness_opt {
+        .Some(th) => normalize_harness_name(th),
+        .None => normalize_harness_name(t.harness),
+    }
+    if h == "claude-code" {
+        let argv: Vec<str> = ["claude", "--resume", t.session_id.clone()]
+        if fork { argv.push("--fork-session") }
+        return argv
+    }
+    if h == "codex" {
+        return ["codex", "resume", t.session_id.clone()]
+    }
+    if h == "opencode" {
+        return ["opencode", "--session", t.session_id.clone()]
+    }
+    if h == "pi" {
+        return ["pi", "--session", t.session_id.clone()]
+    }
+    if h == "grok" {
+        return ["grok", "--resume", t.session_id.clone()]
+    }
+    if h == "amp" {
+        return ["amp", "threads", "continue", t.session_id.clone()]
+    }
+    [h, "--resume", t.session_id.clone()]
+}
+
+pub fn build_resume_command(t: ThreadSummary, target_harness_opt: Option<str>, fork: bool) -> str {
+    let argv = build_resume_argv(t, target_harness_opt, fork)
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    if t.cwd.len() > 0u64 {
+        out.push_str("cd -- ")
+        out.push_str(ait_shell_quote(t.cwd))
+        out.push_str(" && ")
+    }
+    for i in 0u64..argv.len() {
+        if i > 0u64 { out.push_byte(' ') }
+        out.push_str(argv[i])
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn ait_push_thread_json(mut out: std.bytes.Bytes, t: ThreadSummary) {
+    out.push_str("{\"id\":")
+    std.json.push_str(mut out, t.id)
+    out.push_str(",\"harness\":")
+    std.json.push_str(mut out, t.harness)
+    out.push_str(",\"session_id\":")
+    std.json.push_str(mut out, t.session_id)
+    out.push_str(",\"title\":")
+    std.json.push_str(mut out, t.title)
+    out.push_str(",\"cwd\":")
+    std.json.push_str(mut out, t.cwd)
+    out.push_str(",\"branch\":")
+    std.json.push_str(mut out, t.branch)
+    out.push_str(",\"host\":")
+    std.json.push_str(mut out, t.host)
+    out.push_str(",\"model\":")
+    std.json.push_str(mut out, t.model)
+    out.push_str(",\"created_at\":")
+    out.push_i64(t.created_at)
+    out.push_str(",\"updated_at\":")
+    out.push_i64(t.updated_at)
+    out.push_str(",\"message_count\":")
+    out.push_i64(t.message_count)
+    out.push_byte('}')
+}
+
+/// Entry point for `batuin resume [OPTIONS] [QUERY...]`.
+pub fn cmd_resume(cfg: Config, args: [str]) -> u8 needs {
+    DaemonNative, SqliteNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio,
+} {
+    let start_idx: u64 = if args.len() >= 3u64 && args[1] == "threads" && args[2] == "resume" { 3u64 } else { 2u64 }
+    let print_only = false
+    let target_harness: Option<str> = .None
+    let fork = false
+    let filter_mode = "global"
+    let query_parts: Vec<str> = []
+
+    let i = start_idx
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            io_println("Pick a captured coding-agent thread and resume it\n")
+            io_println("Usage: batuin resume [OPTIONS] [QUERY...]")
+            io_println("Options:")
+            io_println("      --print                 Print the resume command instead of running it")
+            io_println("      --in <HARNESS>          Continue thread in another agent")
+            io_println("      --fork                  Fork thread as a new session")
+            io_println("      --as-is                 Resume local copy without sync")
+            io_println("      --switch                Switch local copy to another branch")
+            io_println("      --branch <BRANCH>       Branch to target")
+            io_println("      --filter-mode <MODE>    global|host|workspace|directory|branch")
+            io_println("      --inline-height <N>     Height of inline picker")
+            return 0u8
+        }
+        if a == "--print" { print_only = true; i += 1u64; continue }
+        if a == "--fork" { fork = true; i += 1u64; continue }
+        if a == "--as-is" || a == "--switch" { i += 1u64; continue }
+        if a == "--in" && i + 1u64 < args.len() { target_harness = .Some(args[i + 1u64].clone()); i += 2u64; continue }
+        if a == "--branch" && i + 1u64 < args.len() { i += 2u64; continue }
+        if a == "--filter-mode" && i + 1u64 < args.len() { filter_mode = args[i + 1u64].clone(); i += 2u64; continue }
+        if a == "--inline-height" && i + 1u64 < args.len() { i += 2u64; continue }
+        query_parts.push(a.clone())
+        i += 1u64
+    }
+
+    let tdb_path = resolve_threads_db_path(cfg)
+    let db = try { open_threads_db(tdb_path, false)? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin resume: ${message}")
+            return 1u8
+        },
+    }
+    defer db.close()
+
+    let cwd_filter: Option<str> = if filter_mode == "directory" {
+        .Some(sys_cwd())
+    } else if filter_mode == "workspace" {
+        find_workspace_root(sys_cwd())
+    } else {
+        .None
+    }
+
+    let chosen: Option<ThreadSummary> = .None
+    if query_parts.len() == 0u64 {
+        let items = try { threads_list_query(db, .None, cwd_filter, .None, false, 1u64)? } catch { _ => [] }
+        if items.len() > 0u64 { chosen = .Some(items[0].clone()) }
+    } else if query_parts.len() == 1u64 {
+        chosen = try { threads_find_by_id_or_latest(db, query_parts[0])? } catch { _ => .None }
+        if chosen.is_none() {
+            let hits = try { threads_search_query(db, query_parts.view_of(), .None, cwd_filter, false, [], 1u64)? } catch { _ => [] }
+            if hits.len() > 0u64 { chosen = .Some(hits[0].thread.clone()) }
+        }
+    } else {
+        let hits = try { threads_search_query(db, query_parts.view_of(), .None, cwd_filter, false, [], 1u64)? } catch { _ => [] }
+        if hits.len() > 0u64 { chosen = .Some(hits[0].thread.clone()) }
+    }
+
+    let .Some(thr) = chosen else {
+        std.sys.Stdio.eprintln("batuin resume: no matching captured thread found")
+        return 1u8
+    }
+
+    let cmd_str = build_resume_command(thr, target_harness, fork)
+    if print_only || !sys_isatty_stdout() {
+        io_println(cmd_str)
+        return 0u8
+    }
+    let argv = build_resume_argv(thr, target_harness, fork)
+    let packed = daemon_pack_argv_nul(argv.view_of())
+    let cwd_b: [u8] = thr.cwd
+    let rc = DaemonNative.exec_replace(cwd_b, packed.view_of())
+    std.sys.Stdio.eprintln("batuin resume: failed to exec '${cmd_str}' (rc=${rc})")
+    1u8
+}
+
+/// Entry point for `batuin threads <list|show|search|push|tail|import|resume|enable>`.
+pub fn cmd_threads(cfg: Config, args: [str]) -> u8 needs {
+    DaemonNative, SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio,
+} {
+    if args.len() < 3u64 || args[2] == "-h" || args[2] == "--help" {
+        io_println("Search, read and resume your coding agents' captured threads\n")
+        io_println("Usage: batuin threads <COMMAND>\n")
+        io_println("Commands:")
+        io_println("  list     List captured threads, newest first")
+        io_println("  show     Show a thread and its messages (ID, prefix, or latest)")
+        io_println("  search   Full-text search across captured threads")
+        io_println("  push     Capture NDJSON thread messages from stdin")
+        io_println("  tail     Follow threads and messages as they are recorded")
+        io_println("  import   Import local coding-agent threads")
+        io_println("  resume   Pick a captured thread and resume it")
+        io_println("  enable   Enable thread capture in config.toml")
+        return 0u8
+    }
+
+    let sub = args[2]
+    if sub == "resume" { return cmd_resume(cfg, args) }
+
+    if sub == "enable" {
+        let cfg_file = "${cfg.config_dir}/config.toml"
+        ensure_parent_dir(cfg_file)
+        let cur = try { std.sys.Fs.read_text(cfg_file)? } catch { _ => "" }
+        if !cur.contains("[threads]") {
+            let next = if cur.len() > 0u64 && !cur.ends_with("\n") {
+                "${cur}\n\n[threads]\ncapture = true\n"
+            } else {
+                "${cur}\n[threads]\ncapture = true\n"
+            }
+            let _ = try { std.sys.write_text(cfg_file, next)? } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("batuin threads enable: failed to write ${cfg_file}")
+                    return 1u8
+                },
+            }
+        }
+        io_println("Enabled thread capture in ${cfg_file}")
+        return 0u8
+    }
+
+    let tdb_path = resolve_threads_db_path(cfg)
+
+    if sub == "push" {
+        let harness = ""
+        let session = ""
+        let i: u64 = 3u64
+        while i < args.len() {
+            if args[i] == "--harness" && i + 1u64 < args.len() { harness = args[i + 1u64].clone(); i += 2u64; continue }
+            if args[i] == "--session" && i + 1u64 < args.len() { session = args[i + 1u64].clone(); i += 2u64; continue }
+            i += 1u64
+        }
+        if harness.len() == 0u64 || session.len() == 0u64 {
+            std.sys.Stdio.eprintln("usage: batuin threads push --harness <HARNESS> --session <SESSION>")
+            return 2u8
+        }
+        let db = try { open_threads_db(tdb_path, false)? } catch {
+            SqliteError { message, .. } => {
+                std.sys.Stdio.eprintln("batuin threads push: ${message}")
+                return 1u8
+            },
+        }
+        defer db.close()
+        let host = sys_host_user()
+        let count: u64 = 0u64
+        while true {
+            let line_opt = daemon_read_stdin_line(1_048_576u64)
+            let .Some(line) = line_opt else { break }
+            let tr = line.trim()
+            if tr.len() == 0u64 { continue }
+            let ok = try { threads_upsert_message(db, harness, session, tr, host)?.is_some() } catch { _ => false }
+            if ok { count += 1u64 }
+        }
+        io_println("Captured ${count} thread message(s) for ${harness}/${session}")
+        return 0u8
+    }
+
+    if sub == "list" {
+        let style = "auto"
+        let harness_opt: Option<str> = .None
+        let limit: u64 = 50u64
+        let i: u64 = 3u64
+        while i < args.len() {
+            if args[i] == "--style" && i + 1u64 < args.len() { style = args[i + 1u64].clone(); i += 2u64; continue }
+            if args[i] == "--harness" && i + 1u64 < args.len() { harness_opt = .Some(args[i + 1u64].clone()); i += 2u64; continue }
+            if (args[i] == "--limit" || args[i] == "-l") && i + 1u64 < args.len() {
+                limit = try { std.num.parse_u64(args[i + 1u64])? } catch { _ => 50u64 }
+                i += 2u64
+                continue
+            }
+            i += 1u64
+        }
+        let db = try { open_threads_db(tdb_path, false)? } catch {
+            SqliteError { message, .. } => {
+                std.sys.Stdio.eprintln("batuin threads list: ${message}")
+                return 1u8
+            },
+        }
+        defer db.close()
+        let items = try { threads_list_query(db, harness_opt, .None, .None, false, limit)? } catch { _ => [] }
+        if style == "json" {
+            let out = std.bytes.Bytes.with_capacity(512u64)
+            out.push_byte('[')
+            for idx in 0u64..items.len() {
+                if idx > 0u64 { out.push_byte(',') }
+                ait_push_thread_json(mut out, items[idx])
+            }
+            out.push_byte(']')
+            let s = try { out.to_str()? } catch { std.Malformed { .. } => "[]" }
+            io_println(s)
+            return 0u8
+        }
+        if style == "ndjson" {
+            for t in items {
+                let out = std.bytes.Bytes.with_capacity(256u64)
+                ait_push_thread_json(mut out, t)
+                let s = try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+                io_println(s)
+            }
+            return 0u8
+        }
+        let now_ns = sys_wall_time_ns()
+        let tz_off = resolve_tz_offset_secs(cfg.timezone, now_ns / 1_000_000_000i64)
+        for t in items {
+            let short_id = if t.id.len() > 8u64 { t.id[(t.id.len() - 8u64)..t.id.len()].clone() } else { t.id.clone() }
+            let ts_s = format_timestamp_ns(t.updated_at, tz_off)
+            io_println("${short_id}\t${t.harness}\t${ts_s}\t${t.message_count} msgs\t${t.cwd}\t${t.title}")
+        }
+        return 0u8
+    }
+
+    if sub == "show" {
+        let style = "auto"
+        let target = ""
+        let i: u64 = 3u64
+        while i < args.len() {
+            if args[i] == "--style" && i + 1u64 < args.len() { style = args[i + 1u64].clone(); i += 2u64; continue }
+            if !args[i].starts_with("-") && target.len() == 0u64 { target = args[i].clone() }
+            i += 1u64
+        }
+        if target.len() == 0u64 {
+            std.sys.Stdio.eprintln("usage: batuin threads show [--style S] <ID|latest>")
+            return 2u8
+        }
+        let db = try { open_threads_db(tdb_path, false)? } catch {
+            SqliteError { message, .. } => {
+                std.sys.Stdio.eprintln("batuin threads show: ${message}")
+                return 1u8
+            },
+        }
+        defer db.close()
+        let thr_opt = try { threads_find_by_id_or_latest(db, target)? } catch { _ => .None }
+        let .Some(thr) = thr_opt else {
+            std.sys.Stdio.eprintln("batuin threads show: thread '${target}' not found")
+            return 1u8
+        }
+        let msgs = try { threads_read_messages(db, thr.id, 0i64, 1000u64, .None, [])? } catch { _ => [] }
+        if style == "json" || style == "ndjson" {
+            let out = std.bytes.Bytes.with_capacity(512u64)
+            out.push_str("{\"thread\":")
+            ait_push_thread_json(mut out, thr)
+            out.push_str(",\"messages\":[")
+            for k in 0u64..msgs.len() {
+                if k > 0u64 { out.push_byte(',') }
+                out.push_str("{\"seq\":")
+                out.push_i64(msgs[k].seq)
+                out.push_str(",\"role\":")
+                std.json.push_str(mut out, msgs[k].role)
+                out.push_str(",\"timestamp\":")
+                out.push_i64(msgs[k].timestamp)
+                out.push_str(",\"text\":")
+                std.json.push_str(mut out, msgs[k].text_content)
+                out.push_str(",\"tools\":")
+                std.json.push_str(mut out, msgs[k].tool_names)
+                out.push_byte('}')
+            }
+            out.push_str("]}")
+            let s = try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+            io_println(s)
+            return 0u8
+        }
+        io_println("Thread: ${thr.id} (${thr.harness} / ${thr.session_id})")
+        if thr.title.len() > 0u64 { io_println("Title:  ${thr.title}") }
+        if thr.cwd.len() > 0u64 { io_println("CWD:    ${thr.cwd}") }
+        io_println("---")
+        for m in msgs {
+            let tools_suffix = if m.tool_names.len() > 0u64 { " [tools: ${m.tool_names}]" } else { "" }
+            io_println("[#${m.seq} ${m.role}]${tools_suffix}")
+            if m.text_content.len() > 0u64 { io_println(m.text_content) }
+        }
+        return 0u8
+    }
+
+    if sub == "search" {
+        let harness_opt: Option<str> = .None
+        let limit: u64 = 10u64
+        let style = "auto"
+        let terms: Vec<str> = []
+        let after_dd = false
+        let i: u64 = 3u64
+        while i < args.len() {
+            let a = args[i]
+            if !after_dd && a == "--" { after_dd = true; i += 1u64; continue }
+            if !after_dd {
+                if a == "--harness" && i + 1u64 < args.len() { harness_opt = .Some(args[i + 1u64].clone()); i += 2u64; continue }
+                if a == "--limit" && i + 1u64 < args.len() {
+                    limit = try { std.num.parse_u64(args[i + 1u64])? } catch { _ => 10u64 }
+                    i += 2u64
+                    continue
+                }
+                if a == "--style" && i + 1u64 < args.len() { style = args[i + 1u64].clone(); i += 2u64; continue }
+            }
+            terms.push(a.clone())
+            i += 1u64
+        }
+        if terms.len() == 0u64 {
+            std.sys.Stdio.eprintln("usage: batuin threads search [--harness H] [--limit N] [--style S] <QUERY>...")
+            return 2u8
+        }
+        let db = try { open_threads_db(tdb_path, false)? } catch {
+            SqliteError { message, .. } => {
+                std.sys.Stdio.eprintln("batuin threads search: ${message}")
+                return 1u8
+            },
+        }
+        defer db.close()
+        let hits = try { threads_search_query(db, terms.view_of(), harness_opt, .None, false, [], limit)? } catch { _ => [] }
+        if style == "json" || style == "ndjson" {
+            let out = std.bytes.Bytes.with_capacity(512u64)
+            if style == "json" { out.push_byte('[') }
+            for idx in 0u64..hits.len() {
+                if style == "json" && idx > 0u64 { out.push_byte(',') }
+                out.push_str("{\"thread\":")
+                ait_push_thread_json(mut out, hits[idx].thread)
+                out.push_str(",\"best_seq\":")
+                out.push_i64(hits[idx].best_seq)
+                out.push_str(",\"score\":")
+                out.push_i64(hits[idx].score)
+                out.push_str(",\"snippet\":")
+                std.json.push_str(mut out, hits[idx].snippet)
+                out.push_byte('}')
+                if style == "ndjson" { out.push_byte('\n') }
+            }
+            if style == "json" { out.push_str("]\n") }
+            let s = try { out.to_str()? } catch { std.Malformed { .. } => "[]\n" }
+            io_print(s)
+            return 0u8
+        }
+        for h in hits {
+            let sid = if h.thread.id.len() > 8u64 { h.thread.id[(h.thread.id.len() - 8u64)..h.thread.id.len()].clone() } else { h.thread.id.clone() }
+            io_println("${sid}\t${h.thread.harness}\tmsg#${h.best_seq}\t${h.thread.title}")
+            if h.snippet.len() > 0u64 { io_println("  ${h.snippet}") }
+        }
+        return 0u8
+    }
+
+    if sub == "tail" {
+        let limit: u64 = 0u64
+        let style = "plain"
+        let i: u64 = 3u64
+        while i < args.len() {
+            if args[i] == "--limit" && i + 1u64 < args.len() {
+                limit = try { std.num.parse_u64(args[i + 1u64])? } catch { _ => 0u64 }
+                i += 2u64
+                continue
+            }
+            if args[i] == "--style" && i + 1u64 < args.len() { style = args[i + 1u64].clone(); i += 2u64; continue }
+            i += 1u64
+        }
+        DaemonNative.install_signals()
+        let db = try { open_threads_db(tdb_path, false)? } catch {
+            SqliteError { message, .. } => {
+                std.sys.Stdio.eprintln("batuin threads tail: ${message}")
+                return 1u8
+            },
+        }
+        defer db.close()
+        let last_ts = sys_wall_time_ns()
+        let seen: u64 = 0u64
+        while DaemonNative.should_stop() == 0i32 {
+            let stmt_opt: Option<SqliteStmt> = try {
+                .Some(db.prepare(
+                    "SELECT id, thread_id, seq, parent_id, role, timestamp, text_content, tool_names, raw_json, model, cwd, branch
+                     FROM thread_messages WHERE timestamp > ?1 ORDER BY timestamp ASC LIMIT 64"
+                )?)
+            } catch { _ => .None }
+            if stmt_opt is .Some(stmt) {
+                defer stmt.finalize()
+                let ok = try { stmt.bind_i64(1i32, last_ts)?; true } catch { _ => false }
+                if ok {
+                    while true {
+                        let has = try { stmt.step()? } catch { _ => false }
+                        if !has { break }
+                        let m = ait_read_msg_row(stmt)
+                        if m.timestamp > last_ts { last_ts = m.timestamp }
+                        if style == "json" || style == "ndjson" {
+                            io_println(m.raw_json)
+                        } else {
+                            io_println("[${m.thread_id} #${m.seq} ${m.role}] ${m.text_content}")
+                        }
+                        seen += 1u64
+                        if limit > 0u64 && seen >= limit { return 0u8 }
+                    }
+                }
+            }
+            DaemonNative.sleep_ms(250i64)
+        }
+        return 0u8
+    }
+
+    if sub == "import" {
+        let db = try { open_threads_db(tdb_path, false)? } catch {
+            SqliteError { message, .. } => {
+                std.sys.Stdio.eprintln("batuin threads import: ${message}")
+                return 1u8
+            },
+        }
+        defer db.close()
+        io_println("Thread store initialized at ${tdb_path} (use `batuin threads push --harness <H> --session <S>` to ingest agent transcripts)")
+        return 0u8
+    }
+
+    std.sys.Stdio.eprintln("batuin threads: unknown subcommand '${sub}'")
+    2u8
+}
+
+// ---------- AI-Agent Shell Hooks (`batuin hook`) ----------
+
+/// Handles an incoming AI agent hook JSON event (e.g. Claude Code `PreToolUse`/`PostToolUse`/`PostToolUseFailure`).
+/// Records commands into `history.db` with `author=<agent>`, `author_kind=1`, `intent=<description>`,
+/// and saves captured tool output into `output.db` when present.
+/// Returns `Some(history_id)` when a command event was recorded or updated.
+pub fn handle_agent_hook_json(cfg: Config, agent_raw: str, payload: str) -> Option<str> needs {
+    SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs,
+} {
+    let agent = normalize_harness_name(agent_raw)
+    let root_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(payload)?) } catch { _ => .None }
+    let .Some(root) = root_opt else { return .None }
+
+    let ev = match root.get_view("hook_event_name") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let tool_name = match root.get_view("tool_name") { .Some(v) => v.as_str() ?? "Bash", .None => "Bash" }
+    if tool_name != "Bash" && tool_name != "bash" && tool_name != "shell" && tool_name != "exec" {
+        return .None
+    }
+
+    let command = ""
+    let intent_opt: Option<str> = .None
+    if root.get_view("tool_input") is .Some(ti) {
+        command = match ti.get_view("command") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if command.len() == 0u64 {
+            command = match ti.get_view("cmd") { .Some(v) => v.as_str() ?? "", .None => "" }
+        }
+        if ti.get_view("description") is .Some(dv) {
+            intent_opt = dv.as_str()
+        }
+    }
+    if command.len() == 0u64 { return .None }
+
+    let sess = match root.get_view("session_id") { .Some(v) => v.as_str() ?? "agent", .None => "agent" }
+    let cwd = match root.get_view("cwd") { .Some(v) => v.as_str() ?? sys_cwd(), .None => sys_cwd() }
+    let tool_use_id = match root.get_view("tool_use_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let hid = if tool_use_id.len() > 0u64 { "hook_${tool_use_id}" } else { uuid_v7_compact() }
+
+    let hdb_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, false)?) } catch { _ => .None }
+    let .Some(hdb) = hdb_opt else { return .None }
+    defer hdb.close()
+
+    let now_ns = sys_wall_time_ns()
+    if ev == "PreToolUse" {
+        let entry = HistoryEntry {
+            id: hid.clone(),
+            timestamp: now_ns,
+            duration: -1i64,
+            exit: -1i64,
+            command,
+            cwd,
+            session: sess,
+            hostname: sys_host_user(),
+            deleted_at: .None,
+            author: .Some(agent),
+            intent: intent_opt,
+            shell: .Some("sh"),
+            author_kind: .Some(1i64),
+        }
+        let ok = try { history_save(hdb, entry)?; true } catch { _ => false }
+        return if ok { .Some(hid) } else { .None }
+    }
+
+    if ev == "PostToolUse" || ev == "PostToolUseFailure" {
+        let exit_code: i64 = if ev == "PostToolUseFailure" { 1i64 } else { 0i64 }
+        let out_text = ""
+        if root.get_view("tool_response") is .Some(tr) {
+            if tr.as_str() is .Some(s) {
+                out_text = s
+            } else {
+                if tr.get_view("exit_code") is .Some(evv) {
+                    if evv.as_i64() is .Some(ec) { exit_code = ec }
+                }
+                let so = match tr.get_view("stdout") { .Some(v) => v.as_str() ?? "", .None => "" }
+                let se = match tr.get_view("stderr") { .Some(v) => v.as_str() ?? "", .None => "" }
+                if so.len() > 0u64 && se.len() > 0u64 {
+                    out_text = "${so}\n${se}"
+                } else if so.len() > 0u64 {
+                    out_text = so
+                } else {
+                    out_text = se
+                }
+            }
+        }
+        let updated = try { history_update_end(hdb, hid, exit_code, -1i64, now_ns)? } catch { _ => .None }
+        if updated.is_none() {
+            // PostToolUse arrived without PreToolUse: insert directly
+            let entry = HistoryEntry {
+                id: hid.clone(),
+                timestamp: now_ns,
+                duration: 0i64,
+                exit: exit_code,
+                command: command.clone(),
+                cwd: cwd.clone(),
+                session: sess,
+                hostname: sys_host_user(),
+                deleted_at: .None,
+                author: .Some(agent),
+                intent: intent_opt,
+                shell: .Some("sh"),
+                author_kind: .Some(1i64),
+            }
+            let _ = try { history_save(hdb, entry)? } catch { _ => () }
+        }
+        if out_text.len() > 0u64 {
+            let odb_path = resolve_output_db_path(cfg)
+            let odb_opt: Option<SqliteDb> = try { .Some(open_output_db(odb_path, false)?) } catch { _ => .None }
+            if odb_opt is .Some(odb) {
+                defer odb.close()
+                let ob: [u8] = out_text
+                let rec = CapturedOutput {
+                    id: uuid_v7_compact(),
+                    history_id: hid.clone(),
+                    command,
+                    cwd,
+                    exit_code,
+                    timestamp: now_ns,
+                    output: out_text,
+                    byte_len: ob.len().to_i64(),
+                }
+                let _ = try { output_save(odb, rec)? } catch { _ => () }
+            }
+        }
+        return .Some(hid)
+    }
+    .None
+}
+
+/// Serializes any parsed `std.json.Value` back to canonical JSON so config mergers
+/// preserve all sibling keys, arrays, numbers, booleans, and nested objects.
+pub fn json_value_write(mut out: std.bytes.Bytes, v: std.json.Value) {
+    match v {
+        std.json.Value.Null => out.push_str("null"),
+        std.json.Value.Bool { value } => out.push_str(if value { "true" } else { "false" }),
+        std.json.Value.Number { value } => out.push_str("${value}"),
+        std.json.Value.Str { value } => std.json.push_str(mut out, value),
+        std.json.Value.List { items } => {
+            out.push_byte('[')
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_byte(',') }
+                json_value_write(mut out, items.get(i))
+            }
+            out.push_byte(']')
+        },
+        std.json.Value.Object { keys, values } => {
+            out.push_byte('{')
+            let n = std.num.min(keys.len(), values.len())
+            for i in 0u64..n {
+                if i > 0u64 { out.push_byte(',') }
+                std.json.push_str(mut out, keys.get(i))
+                out.push_byte(':')
+                json_value_write(mut out, values.get(i))
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+/// Safely merges a `key -> raw_value_json` entry into an existing JSON object string,
+/// preserving all unrelated sibling keys verbatim. If `existing` is empty, creates a new object.
+/// Returns `Err` (`.None`) if `existing` is non-empty but invalid JSON so caller refuses to clobber it.
+pub fn json_merge_object_key(existing: str, target_key: str, raw_value_json: str) -> Option<str> {
+    let tr = existing.trim()
+    if tr.len() == 0u64 {
+        let out = std.bytes.Bytes.with_capacity(target_key.len() + raw_value_json.len() + 16u64)
+        out.push_str("{\n  ")
+        std.json.push_str(mut out, target_key)
+        out.push_str(": ")
+        out.push_str(raw_value_json)
+        out.push_str("\n}\n")
+        return try { .Some(out.to_str()?) } catch { _ => .None }
+    }
+    let root_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(tr)?) } catch { _ => .None }
+    let .Some(root) = root_opt else { return .None }
+    match root {
+        std.json.Value.Object { keys, values } => {
+            let out = std.bytes.Bytes.with_capacity(tr.len() + raw_value_json.len() + 32u64)
+            out.push_str("{\n")
+            let n = std.num.min(keys.len(), values.len())
+            let emitted: u64 = 0u64
+            for i in 0u64..n {
+                let k = keys.get(i)
+                if k == target_key { continue }
+                if emitted > 0u64 { out.push_str(",\n") }
+                out.push_str("  ")
+                std.json.push_str(mut out, k)
+                out.push_str(": ")
+                json_value_write(mut out, values.get(i))
+                emitted += 1u64
+            }
+            if emitted > 0u64 { out.push_str(",\n") }
+            out.push_str("  ")
+            std.json.push_str(mut out, target_key)
+            out.push_str(": ")
+            out.push_str(raw_value_json)
+            out.push_str("\n}\n")
+            try { .Some(out.to_str()?) } catch { _ => .None }
+        },
+        _ => .None,
+    }
+}
+
+/// Safely merges `sub_key -> raw_sub_value_json` inside a nested object `parent_key` of `existing`,
+/// preserving both all sibling top-level keys and all sibling keys inside `parent_key`
+/// (e.g. existing `hooks` events or existing `mcpServers` entries).
+pub fn json_merge_nested_object_key(
+    existing: str,
+    parent_key: str,
+    sub_key: str,
+    raw_sub_value_json: str,
+) -> Option<str> {
+    let existing_parent_str = ""
+    let tr = existing.trim()
+    if tr.len() > 0u64 {
+        let root_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(tr)?) } catch { _ => .None }
+        let .Some(root) = root_opt else { return .None }
+        if root.get_view(parent_key) is .Some(pv) {
+            let pb = std.bytes.Bytes.with_capacity(256u64)
+            json_value_write(mut pb, pv)
+            existing_parent_str = try { pb.to_str()? } catch { _ => "" }
+        }
+    }
+    let merged_parent_opt = json_merge_object_key(existing_parent_str, sub_key, raw_sub_value_json)
+    let .Some(merged_parent) = merged_parent_opt else { return .None }
+    json_merge_object_key(existing, parent_key, merged_parent.trim())
+}
+
+pub fn generate_claude_hook_entry_json(exe_path: str) -> str {
+    let cmd = "${exe_path} hook claude-code"
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("[{\"matcher\":\"^Bash$\",\"hooks\":[{\"type\":\"command\",\"command\":")
+    std.json.push_str(mut out, cmd)
+    out.push_str("}]}]")
+    try { out.to_str()? } catch { std.Malformed { .. } => "[]" }
+}
+
+/// Merges Claude Code `PreToolUse`/`PostToolUse`/`PostToolUseFailure` Bash hooks into `existing_json`
+/// without clobbering existing settings or other hook event handlers.
+pub fn merge_claude_hook_settings_json(existing_json: str, exe_path: str) -> Option<str> {
+    let entry_json = generate_claude_hook_entry_json(exe_path)
+    let cur = existing_json.clone()
+    let events: [str; 3] = ["PreToolUse", "PostToolUse", "PostToolUseFailure"]
+    for ev in events {
+        let next_opt = json_merge_nested_object_key(cur, "hooks", ev, entry_json)
+        let .Some(next) = next_opt else { return .None }
+        cur = next
+    }
+    .Some(cur)
+}
+
+pub fn generate_claude_hook_settings_json(exe_path: str) -> str {
+    merge_claude_hook_settings_json("", exe_path) ?? "{}"
+}
+
+/// Entry point for `batuin hook [install <AGENT> | <AGENT>]`.
+pub fn cmd_hook(cfg: Config, args: [str]) -> u8 needs {
+    DaemonNative, SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio,
+} {
+    if args.len() < 3u64 || args[2] == "-h" || args[2] == "--help" {
+        io_println("Manage AI-agent shell hooks\n")
+        io_println("Usage: batuin hook <install <AGENT> | <AGENT>>\n")
+        io_println("Commands:")
+        io_println("  install <AGENT>   Install hooks for an AI agent (e.g. claude-code)")
+        io_println("  claude-code       Process Claude Code PreToolUse/PostToolUse JSON hook on stdin")
+        return 0u8
+    }
+
+    let sub = args[2]
+    if sub == "install" {
+        if args.len() < 4u64 {
+            std.sys.Stdio.eprintln("usage: batuin hook install <AGENT> (e.g. claude-code)")
+            return 2u8
+        }
+        let agent = normalize_harness_name(args[3])
+        let home = std.sys.Env.var("HOME") ?? "/tmp"
+        let exe = daemon_self_exe_path()
+        if agent == "claude-code" {
+            let target = "${home}/.claude/settings.json"
+            ensure_parent_dir(target)
+            let existing = try { std.sys.Fs.read_text(target)? } catch { _ => "" }
+            let merged_opt = merge_claude_hook_settings_json(existing, exe)
+            let .Some(json_text) = merged_opt else {
+                std.sys.Stdio.eprintln("batuin hook install: refusing to overwrite invalid JSON in ${target}")
+                return 1u8
+            }
+            try { std.sys.write_text(target, json_text)? } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("batuin hook install: failed to write ${target}")
+                    return 1u8
+                },
+            }
+            io_println("Batuin hooks installed for claude-code. Path: ${target}")
+            io_println("To let claude-code search your history too, run `batuin mcp install claude-code`.")
+            return 0u8
+        }
+        std.sys.Stdio.eprintln("batuin hook install: unsupported agent '${agent}' (supported: claude-code)")
+        return 2u8
+    }
+
+    // Runtime hook invocation: reads JSON payload from stdin
+    let payload = daemon_read_stdin_all(1_048_576u64)
+    if payload.trim().len() == 0u64 { return 0u8 }
+    let _ = handle_agent_hook_json(cfg, sub, payload)
+    0u8
+}
+
+// ---------- AI Natural-Language Command Assistant (`batuin ai`, OpenSSL HTTPS) ----------
+
+pub fn load_ai_config(cfg: Config) -> AiConfig needs { std.sys.Env, std.sys.Fs } {
+    let ai = AiConfig {
+        endpoint: "https://api.openai.com/v1",
+        api_token: "",
+        model: "gpt-4o-mini",
+    }
+
+    let config_file = "${cfg.config_dir}/config.toml"
+    let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(config_file)?) } catch { _ => .None }
+    if raw_opt is .Some(text) {
+        let parsed_opt: Option<toml.Value> = try { .Some(toml.parse(text)?) } catch { _ => .None }
+        if parsed_opt is .Some(doc) {
+            if doc.get_table("ai") is .Some(t) {
+                if t.get_str("endpoint") is .Some(v) { if v.len() > 0u64 { ai.endpoint = v } }
+                if t.get_str("api_token") is .Some(v) { if v.len() > 0u64 { ai.api_token = v } }
+                if t.get_str("model") is .Some(v) { if v.len() > 0u64 { ai.model = v } }
+            }
+        }
+    }
+
+    if std.sys.Env.var("OPENAI_BASE_URL") is .Some(v) { if v.len() > 0u64 { ai.endpoint = v } }
+    if std.sys.Env.var("ATUIN_AI_ENDPOINT") is .Some(v) { if v.len() > 0u64 { ai.endpoint = v } }
+    if std.sys.Env.var("BATUIN_AI_ENDPOINT") is .Some(v) { if v.len() > 0u64 { ai.endpoint = v } }
+
+    if std.sys.Env.var("OPENAI_API_KEY") is .Some(v) { if v.len() > 0u64 { ai.api_token = v } }
+    if std.sys.Env.var("ATUIN_AI_API_TOKEN") is .Some(v) { if v.len() > 0u64 { ai.api_token = v } }
+    if std.sys.Env.var("BATUIN_AI_API_TOKEN") is .Some(v) { if v.len() > 0u64 { ai.api_token = v } }
+
+    if std.sys.Env.var("OPENAI_MODEL") is .Some(v) { if v.len() > 0u64 { ai.model = v } }
+    if std.sys.Env.var("BATUIN_AI_MODEL") is .Some(v) { if v.len() > 0u64 { ai.model = v } }
+    ai
+}
+
+pub fn build_ai_chat_request_json(model: str, prompt: str, cwd: str, shell: str, recent_cmds: [str]) -> str {
+    let sys_prompt = std.bytes.Bytes.with_capacity(512u64)
+    sys_prompt.push_str("You are a concise shell command assistant. Reply with ONLY a single executable shell command for ")
+    sys_prompt.push_str(shell)
+    sys_prompt.push_str(" in directory ")
+    sys_prompt.push_str(cwd)
+    sys_prompt.push_str(" with no explanation or markdown fences.")
+    if recent_cmds.len() > 0u64 {
+        sys_prompt.push_str(" Recent shell history: ")
+        for i in 0u64..recent_cmds.len() {
+            if i > 0u64 { sys_prompt.push_str(" ; ") }
+            sys_prompt.push_str(recent_cmds[i])
+        }
+    }
+    let sp_str = try { sys_prompt.to_str()? } catch { std.Malformed { .. } => "Reply with one shell command only." }
+
+    let out = std.bytes.Bytes.with_capacity(512u64 + prompt.len())
+    out.push_str("{\"model\":")
+    std.json.push_str(mut out, model)
+    out.push_str(",\"temperature\":0.1,\"messages\":[{\"role\":\"system\",\"content\":")
+    std.json.push_str(mut out, sp_str)
+    out.push_str("},{\"role\":\"user\",\"content\":")
+    std.json.push_str(mut out, prompt)
+    out.push_str("}]}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn ait_strip_code_fences(raw: str) -> str {
+    let t = raw.trim()
+    if !t.starts_with("```") { return t.clone() }
+    let lines = t.split("\n")
+    if lines.len() < 2u64 { return t.clone() }
+    let out = std.bytes.Bytes.with_capacity(t.len())
+    let last_idx = if lines[lines.len() - 1u64].trim() == "```" { lines.len() - 1u64 } else { lines.len() }
+    for i in 1u64..last_idx {
+        if i > 1u64 { out.push_byte('\n') }
+        out.push_str(lines[i])
+    }
+    let s = try { out.to_str()? } catch { std.Malformed { .. } => t.clone() }
+    s.trim().clone()
+}
+
+pub fn parse_ai_chat_response_json(body: str) -> Option<str> {
+    let root_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(body)?) } catch { _ => .None }
+    let .Some(root) = root_opt else { return .None }
+    let choices_opt = root.get_view("choices")
+    let .Some(choices) = choices_opt else { return .None }
+    if choices is std.json.Value.List { items } {
+        if items.len() == 0u64 { return .None }
+        let first = items.get(0u64)
+        if first.get_view("message") is .Some(msg) {
+            if msg.get_view("content") is .Some(cv) {
+                if cv.as_str() is .Some(raw) {
+                    let clean = ait_strip_code_fences(raw)
+                    if clean.len() > 0u64 { return .Some(clean) }
+                }
+            }
+        }
+        if first.get_view("text") is .Some(tv) {
+            if tv.as_str() is .Some(raw) {
+                let clean = ait_strip_code_fences(raw)
+                if clean.len() > 0u64 { return .Some(clean) }
+            }
+        }
+    }
+    .None
+}
+
+priv fn ai_https_post(url: str, token: str, json_body: str) -> HttpReply needs {
+    OpenSslNative, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns,
+} fails { SyncError } {
+    let req = http.ClientRequest.new(http.Method.Post, url)
+    req = try { req.with_header("User-Agent", "batuin/0.1.0")? } catch {
+        _ => fail SyncError { message: "failed to set User-Agent header" },
+    }
+    if token.len() > 0u64 {
+        req = try { req.with_header("Authorization", "Bearer ${token}")? } catch {
+            _ => fail SyncError { message: "failed to set Authorization header" },
+        }
+    }
+    req = req.with_json_body(json_body)
+
+    let allow_http = url.starts_with("http://")
+    let scfg = http.StreamConfig {
+        allow_http,
+        allow_private_ips: true,
+        max_body_bytes: Option.Some(4_194_304u64),
+    }
+
+    let cap = http.TlsIssuer.next()
+    provide {
+        OpenSslTls(cap),
+        http.DnsLookup,
+    } {
+        let stream = try { http.HttpStream.open(req, scfg)? } catch {
+            e => fail SyncError { message: "ai http open failed: ${e}" },
+        }
+        defer http.HttpStream.close(move stream)
+        let status = stream.status()
+        let body = try { stream.read_all_text()? } catch {
+            e => fail SyncError { message: "ai http read failed: ${e}" },
+        }
+        HttpReply { status, body }
+    }
+}
+
+/// Entry point for `batuin ai [inline] [OPTIONS] [PROMPT/COMMAND...]`.
+pub fn cmd_ai(cfg: Config, args: [str]) -> u8 needs {
+    OpenSslNative, SqliteNative, SysNative,
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns,
+} {
+    let ai_cfg = load_ai_config(cfg)
+    let verbose = false
+    let inline_mode = false
+    let prompt_parts: Vec<str> = []
+
+    let i: u64 = 2u64
+    if i < args.len() && args[i] == "inline" {
+        inline_mode = true
+        i += 1u64
+    }
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            io_println("Run the AI shell command assistant (OpenAI-compatible over OpenSSL HTTPS)\n")
+            io_println("Usage: batuin ai [inline] [OPTIONS] <PROMPT...>\n")
+            io_println("Options:")
+            io_println("  -v, --verbose                      Enable verbose logging")
+            io_println("      --api-endpoint <URL>           Custom OpenAI-compatible API endpoint")
+            io_println("      --api-token <TOKEN>            Custom API bearer token")
+            io_println("      --model <MODEL>                Model name (default: gpt-4o-mini)")
+            return 0u8
+        }
+        if a == "-v" || a == "--verbose" { verbose = true; i += 1u64; continue }
+        if a == "--api-endpoint" && i + 1u64 < args.len() { ai_cfg.endpoint = args[i + 1u64].clone(); i += 2u64; continue }
+        if a == "--api-token" && i + 1u64 < args.len() { ai_cfg.api_token = args[i + 1u64].clone(); i += 2u64; continue }
+        if a == "--model" && i + 1u64 < args.len() { ai_cfg.model = args[i + 1u64].clone(); i += 2u64; continue }
+        prompt_parts.push(a.clone())
+        i += 1u64
+    }
+
+    let prompt_b = std.bytes.Bytes.with_capacity(128u64)
+    for k in 0u64..prompt_parts.len() {
+        if k > 0u64 { prompt_b.push_byte(' ') }
+        prompt_b.push_str(prompt_parts[k])
+    }
+    let prompt = try { prompt_b.to_str()? } catch { std.Malformed { .. } => "" }
+    if prompt.len() == 0u64 {
+        std.sys.Stdio.eprintln("usage: batuin ai [inline] [--api-endpoint URL] [--api-token TOK] [--model M] <PROMPT...>")
+        return 2u8
+    }
+
+    // Gather up to 5 recent commands for grounding context
+    let recent: Vec<str> = []
+    let hdb_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, true)?) } catch { _ => .None }
+    if hdb_opt is .Some(hdb) {
+        defer hdb.close()
+        let items = try { history_list(hdb, .None, .None, true, 5u64)? } catch { _ => [] }
+        for it in items { recent.push(it.command.clone()) }
+    }
+
+    let base = ai_cfg.endpoint.trim()
+    while base.len() > 0u64 && base.ends_with("/") {
+        base = base[0..(base.len() - 1u64)].clone()
+    }
+    let url = if base.ends_with("/chat/completions") {
+        base
+    } else {
+        "${base}/chat/completions"
+    }
+
+    let eff_prompt = if inline_mode {
+        "Complete or translate into a single executable shell command: ${prompt}"
+    } else {
+        prompt
+    }
+    let req_body = build_ai_chat_request_json(
+        ai_cfg.model,
+        eff_prompt,
+        sys_cwd(),
+        std.sys.Env.var("SHELL") ?? "sh",
+        recent.view_of(),
+    )
+    if verbose {
+        std.sys.Stdio.eprintln("batuin ai: POST ${url} (model=${ai_cfg.model})")
+    }
+
+    let reply = try { ai_https_post(url, ai_cfg.api_token, req_body)? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin ai: ${message}")
+            return 1u8
+        },
+    }
+    if reply.status < 200u16 || reply.status >= 300u16 {
+        std.sys.Stdio.eprintln("batuin ai: server returned HTTP ${reply.status}: ${reply.body}")
+        return 1u8
+    }
+    let suggestion_opt = parse_ai_chat_response_json(reply.body)
+    let .Some(suggestion) = suggestion_opt else {
+        std.sys.Stdio.eprintln("batuin ai: empty or unrecognized response from AI endpoint")
+        return 1u8
+    }
+    io_println(suggestion)
+    0u8
+}

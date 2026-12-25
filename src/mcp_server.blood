@@ -1,0 +1,663 @@
+/// Full JSON-RPC 2.0 stdio MCP server (`batuin mcp` & `batuin mcp install [AGENT]`)
+/// exposing Atuin 18.24.5-compatible shell history, command output, agent thread, and stats tools.
+/// Pure MIT clean-room implementation.
+namespace batuin
+
+pub const MCP_PROTOCOL_VERSION: str = "2024-11-05"
+
+priv fn mcp_json_id_str(root: std.json.Value) -> Option<str> {
+    let id_opt = root.get_view("id")
+    let .Some(v) = id_opt else { return .None }
+    if v.as_i64() is .Some(n) {
+        let b = std.bytes.Bytes.with_capacity(24u64)
+        b.push_i64(n)
+        let s = try { b.to_str()? } catch { std.Malformed { .. } => "0" }
+        return .Some(s)
+    }
+    if v.as_str() is .Some(s) {
+        let b = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+        std.json.push_str(mut b, s)
+        let out = try { b.to_str()? } catch { std.Malformed { .. } => "\"\"" }
+        return .Some(out)
+    }
+    .Some("null")
+}
+
+priv fn mcp_ok_response(id_json: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":${result_json}}"
+}
+
+priv fn mcp_err_response(id_json: str, code: i64, message: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(128u64 + message.len())
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    out.push_str(id_json)
+    out.push_str(",\"error\":{\"code\":")
+    out.push_i64(code)
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, message)
+    out.push_str("}}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"internal error\"}}" }
+}
+
+priv fn mcp_tool_result_json(text: str, is_error: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len() + 64u64)
+    out.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    std.json.push_str(mut out, text)
+    out.push_str("}],\"isError\":")
+    out.push_str(if is_error { "true" } else { "false" })
+    out.push_byte('}')
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"content\":[],\"isError\":true}" }
+}
+
+priv fn mcp_initialize_result(client_proto: Option<str>) -> str {
+    let proto = match client_proto {
+        .Some(p) => if p.len() > 0u64 { p } else { MCP_PROTOCOL_VERSION },
+        .None => MCP_PROTOCOL_VERSION,
+    }
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("{\"protocolVersion\":")
+    std.json.push_str(mut out, proto)
+    out.push_str(",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"batuin\",\"version\":")
+    std.json.push_str(mut out, BATUIN_VERSION)
+    out.push_str("},\"instructions\":")
+    std.json.push_str(
+        mut out,
+        "Batuin records shell history across sessions and machines with timestamps, working directories, exit codes, durations, agent authorship, captured command output, and coding-agent threads. Use atuin_history to search past commands, atuin_output / atuin_output_search to inspect terminal output, atuin_stats for command usage statistics, and atuin_threads_list / atuin_threads_search / atuin_threads_read to inspect captured AI agent sessions."
+    )
+    out.push_byte('}')
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn mcp_tools_list_result() -> str {
+    let out = std.bytes.Bytes.with_capacity(4096u64)
+    out.push_str("{\"tools\":[")
+    // 1. atuin_history
+    out.push_str("{\"name\":\"atuin_history\",\"description\":\"Search the user's shell history (command, timestamp, cwd, exit code, duration, history ID, agent author/intent). An empty query returns the most recent commands.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search query (empty string returns most recent commands)\"},\"filter_modes\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"global\",\"host\",\"session\",\"directory\",\"workspace\"]}},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":50,\"default\":10},\"only_failed\":{\"type\":\"boolean\",\"default\":false},\"authors\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"query\"]},\"annotations\":{\"title\":\"Search shell history\",\"readOnlyHint\":true}},")
+    // 2. atuin_output
+    out.push_str("{\"name\":\"atuin_output\",\"description\":\"Read captured terminal output for a history ID from atuin_history. Supports optional [start, end] line ranges including negative indices like [[-80, -1]].\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"history_id\":{\"type\":\"string\"},\"ranges\":{\"type\":\"array\",\"items\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"},\"minItems\":2,\"maxItems\":2}}},\"required\":[\"history_id\"]},\"annotations\":{\"title\":\"Read past command output\",\"readOnlyHint\":true}},")
+    // 3. atuin_output_search
+    out.push_str("{\"name\":\"atuin_output_search\",\"description\":\"Full-text search across captured command outputs. Terms are AND-ed case-insensitively and return numbered matching lines with context.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"terms\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"minLength\":1},\"minItems\":1},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":20,\"default\":5},\"context\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":20,\"default\":1}},\"required\":[\"terms\"]},\"annotations\":{\"title\":\"Search past command output\",\"readOnlyHint\":true}},")
+    // 4. atuin_threads_search
+    out.push_str("{\"name\":\"atuin_threads_search\",\"description\":\"Full-text search across captured AI coding-agent session transcripts and titles.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"terms\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"minLength\":1},\"minItems\":1},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":20,\"default\":5},\"harness\":{\"type\":[\"string\",\"null\"]},\"cwd\":{\"type\":[\"string\",\"null\"]},\"include_subagents\":{\"type\":\"boolean\",\"default\":false},\"roles\":{\"type\":[\"array\",\"null\"],\"items\":{\"type\":\"string\"}}},\"required\":[\"terms\"]},\"annotations\":{\"title\":\"Search agent threads\",\"readOnlyHint\":true}},")
+    // 5. atuin_threads_list
+    out.push_str("{\"name\":\"atuin_threads_list\",\"description\":\"List captured AI coding-agent sessions newest first, optionally filtered by cwd, harness, or since.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"cwd\":{\"type\":[\"string\",\"null\"]},\"harness\":{\"type\":[\"string\",\"null\"]},\"since\":{\"type\":[\"string\",\"null\"]},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":50,\"default\":10},\"include_subagents\":{\"type\":\"boolean\",\"default\":false}}},\"annotations\":{\"title\":\"List agent threads\",\"readOnlyHint\":true}},")
+    // 6. atuin_threads_read
+    out.push_str("{\"name\":\"atuin_threads_read\",\"description\":\"Read a captured agent thread's messages with paging (negative start counts from end), role filter, and keyword query.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session_id\":{\"type\":\"string\",\"minLength\":1},\"start\":{\"type\":\"integer\",\"default\":0},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":200,\"default\":40},\"offset\":{\"type\":\"integer\",\"minimum\":0,\"default\":0},\"query\":{\"type\":[\"string\",\"null\"]},\"roles\":{\"type\":[\"array\",\"null\"],\"items\":{\"type\":\"string\"}}},\"required\":[\"session_id\"]},\"annotations\":{\"title\":\"Read an agent thread\",\"readOnlyHint\":true}},")
+    // 7. atuin_stats
+    out.push_str("{\"name\":\"atuin_stats\",\"description\":\"Compute top shell command usage statistics and total/unique counts.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"count\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100,\"default\":10},\"ngram_size\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":5,\"default\":1},\"filter_mode\":{\"type\":\"string\",\"enum\":[\"global\",\"host\",\"session\",\"directory\",\"workspace\"],\"default\":\"global\"}}},\"annotations\":{\"title\":\"Shell history statistics\",\"readOnlyHint\":true}}")
+    out.push_str("]}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"tools\":[]}" }
+}
+
+priv fn mcp_extract_str_list(args_val: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if args_val.get_view(key) is .Some(v) {
+        if v is std.json.Value.List { items } {
+            for i in 0u64..items.len() {
+                if items.get(i).as_str() is .Some(s) {
+                    out.push(s)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn mcp_author_matches(entry: HistoryEntry, authors: [str]) -> bool {
+    if authors.len() == 0u64 { return true }
+    let is_agent = match entry.author_kind {
+        .Some(k) => k == 1i64,
+        .None => false,
+    }
+    let aname = entry.author ?? ""
+    for af in authors {
+        if af == "$$all-agent" {
+            if is_agent { return true }
+        } else if af == "$$all-user" {
+            if !is_agent { return true }
+        } else if aname == af {
+            return true
+        }
+    }
+    false
+}
+
+priv fn mcp_call_history(cfg: Config, args_val: std.json.Value) -> str needs {
+    SqliteNative, SysNative, std.sys.Env, std.sys.Fs,
+} {
+    let query = match args_val.get_view("query") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let limit_i = match args_val.get_view("limit") { .Some(v) => v.as_i64() ?? 10i64, .None => 10i64 }
+    let limit: u64 = if limit_i < 1i64 { 10u64 } else if limit_i > 50i64 { 50u64 } else { limit_i.to_u64() }
+    let only_failed = match args_val.get_view("only_failed") { .Some(v) => v.as_bool() ?? false, .None => false }
+    let authors = mcp_extract_str_list(args_val, "authors")
+    let fmodes = mcp_extract_str_list(args_val, "filter_modes")
+    let fm = if fmodes.len() > 0u64 { parse_filter_mode(fmodes[0]) } else { FilterMode.Global }
+
+    let db_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, true)?) } catch { _ => .None }
+    let .Some(db) = db_opt else {
+        return mcp_tool_result_json("No history database found at ${cfg.db_path}", false)
+    }
+    defer db.close()
+
+    let table_opt: Option<HistoryTable> = try {
+        .Some(history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, false, 0u64)?)
+    } catch { _ => .None }
+    let .Some(table) = table_opt else {
+        return mcp_tool_result_json("Failed to load history table", true)
+    }
+
+    let cur_cwd = sys_cwd()
+    let cur_host = sys_host_user()
+    let cur_sess = std.sys.Env.var("ATUIN_SESSION") ?? ""
+    let ws = if fm == FilterMode.Workspace { find_workspace_root(cur_cwd) ?? "" } else { "" }
+
+    let eng = SearchEngine.new()
+    // Fetch extra rows so only_failed & authors post-filters still fill `limit`
+    let scan_limit = if only_failed || authors.len() > 0u64 { 500u64 } else { limit }
+    let hits = eng.search_table(table, query, SearchMode.Fuzzy, fm, cur_host, cur_sess, cur_cwd, ws, scan_limit)
+
+    let now_ns = sys_wall_time_ns()
+    let tz_off = resolve_tz_offset_secs(cfg.timezone, now_ns / 1_000_000_000i64)
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let emitted: u64 = 0u64
+
+    for h in hits {
+        if emitted >= limit { break }
+        let row = h.row
+        let ex = table.exit_code(row)
+        if only_failed && ex <= 0i64 { continue }
+
+        let id = table.id_str(row)
+        let entry_opt = try { history_load_by_id(db, id)? } catch { _ => .None }
+        if authors.len() > 0u64 {
+            let .Some(ent) = entry_opt else { continue }
+            if !mcp_author_matches(ent, authors.view_of()) { continue }
+        }
+
+        let ts_s = format_timestamp_ns(table.timestamp(row), tz_off)
+        let dur_s = format_duration_ns(table.duration(row))
+        out.push_str("[${id}] ${ts_s} exit=${ex} dur=${dur_s} cwd=${table.cwd_str(row)}")
+        if entry_opt is .Some(ent) {
+            if ent.author is .Some(a) {
+                if a.len() > 0u64 { out.push_str(" author=${a}") }
+            }
+            if ent.intent is .Some(it) {
+                if it.len() > 0u64 { out.push_str(" intent=\"${it}\"") }
+            }
+        }
+        out.push_str("\n  $ ")
+        out.push_str(table.cmd_str(row))
+        out.push_byte('\n')
+        emitted += 1u64
+    }
+
+    if emitted == 0u64 {
+        return mcp_tool_result_json("No matching history entries found.", false)
+    }
+    let text = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    mcp_tool_result_json(text, false)
+}
+
+priv fn mcp_call_output(cfg: Config, args_val: std.json.Value) -> str needs {
+    SqliteNative, std.sys.Env, std.sys.Fs,
+} {
+    let hid = match args_val.get_view("history_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+    if hid.len() == 0u64 {
+        return mcp_tool_result_json("missing required parameter: history_id", true)
+    }
+    let ranges: Vec<(i64, i64)> = []
+    if args_val.get_view("ranges") is .Some(rv) {
+        if rv is std.json.Value.List { items } {
+            for i in 0u64..items.len() {
+                let pair = items.get(i)
+                if pair is std.json.Value.List { items: p } {
+                    if p.len() >= 2u64 {
+                        let s = p.get(0u64).as_i64() ?? 0i64
+                        let e = p.get(1u64).as_i64() ?? -1i64
+                        ranges.push((s, e))
+                    }
+                }
+            }
+        }
+    }
+
+    let odb_path = resolve_output_db_path(cfg)
+    let db_opt: Option<SqliteDb> = try { .Some(open_output_db(odb_path, false)?) } catch { _ => .None }
+    let .Some(db) = db_opt else {
+        return mcp_tool_result_json("No captured output database available.", false)
+    }
+    defer db.close()
+
+    let rec_opt = try { output_get_by_history_id(db, hid)? } catch { _ => .None }
+    let .Some(rec) = rec_opt else {
+        return mcp_tool_result_json("No captured output found for history_id '${hid}'.", false)
+    }
+
+    let body = if ranges.len() > 0u64 {
+        output_slice_ranges(rec.output, ranges.view_of())
+    } else {
+        rec.output
+    }
+    let header = "history_id=${rec.history_id} exit=${rec.exit_code} cwd=${rec.cwd} cmd=${rec.command}\n---\n"
+    mcp_tool_result_json("${header}${body}", false)
+}
+
+priv fn mcp_call_output_search(cfg: Config, args_val: std.json.Value) -> str needs {
+    SqliteNative, SysNative, std.sys.Env, std.sys.Fs,
+} {
+    let terms = mcp_extract_str_list(args_val, "terms")
+    if terms.len() == 0u64 {
+        return mcp_tool_result_json("missing required parameter: terms", true)
+    }
+    let limit_i = match args_val.get_view("limit") { .Some(v) => v.as_i64() ?? 5i64, .None => 5i64 }
+    let limit: u64 = if limit_i < 1i64 { 5u64 } else if limit_i > 20i64 { 20u64 } else { limit_i.to_u64() }
+    let ctx_i = match args_val.get_view("context") { .Some(v) => v.as_i64() ?? 1i64, .None => 1i64 }
+    let ctx: u64 = if ctx_i < 0i64 { 0u64 } else if ctx_i > 20i64 { 20u64 } else { ctx_i.to_u64() }
+
+    let odb_path = resolve_output_db_path(cfg)
+    let db_opt: Option<SqliteDb> = try { .Some(open_output_db(odb_path, false)?) } catch { _ => .None }
+    let .Some(db) = db_opt else {
+        return mcp_tool_result_json("No captured output database available.", false)
+    }
+    defer db.close()
+
+    let matches = try { output_search_terms(db, terms.view_of(), limit, ctx)? } catch { _ => [] }
+    if matches.len() == 0u64 {
+        return mcp_tool_result_json("No captured command outputs matched.", false)
+    }
+    let now_ns = sys_wall_time_ns()
+    let tz_off = resolve_tz_offset_secs(cfg.timezone, now_ns / 1_000_000_000i64)
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    for m in matches {
+        let ts_s = format_timestamp_ns(m.entry.timestamp, tz_off)
+        out.push_str("[${m.entry.history_id}] ${ts_s} exit=${m.entry.exit_code} cwd=${m.entry.cwd} $ ${m.entry.command}\n")
+        for sn in m.snippets {
+            let mark = if sn.is_match { ">" } else { " " }
+            out.push_str("  ${mark} ${sn.line_no}: ${sn.text}\n")
+        }
+    }
+    let text = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    mcp_tool_result_json(text, false)
+}
+
+priv fn mcp_call_threads_list(cfg: Config, args_val: std.json.Value) -> str needs {
+    SqliteNative, SysNative, std.sys.Env, std.sys.Fs,
+} {
+    let cwd_opt: Option<str> = match args_val.get_view("cwd") {
+        .Some(v) => match v.as_str() {
+            .Some(c) => if c == "." { .Some(sys_cwd()) } else if c.len() > 0u64 { .Some(c) } else { .None },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let harness_opt: Option<str> = match args_val.get_view("harness") { .Some(v) => v.as_str(), .None => .None }
+    let inc_sub = match args_val.get_view("include_subagents") { .Some(v) => v.as_bool() ?? false, .None => false }
+    let limit_i = match args_val.get_view("limit") { .Some(v) => v.as_i64() ?? 10i64, .None => 10i64 }
+    let limit: u64 = if limit_i < 1i64 { 10u64 } else if limit_i > 50i64 { 50u64 } else { limit_i.to_u64() }
+
+    let now_ns = sys_wall_time_ns()
+    let tz_off = resolve_tz_offset_secs(cfg.timezone, now_ns / 1_000_000_000i64)
+    let since_opt: Option<i64> = match args_val.get_view("since") {
+        .Some(v) => match v.as_str() {
+            .Some(s) => parse_time_filter_ns(s, now_ns, tz_off),
+            .None => .None,
+        },
+        .None => .None,
+    }
+
+    let tdb_path = resolve_threads_db_path(cfg)
+    let db_opt: Option<SqliteDb> = try { .Some(open_threads_db(tdb_path, false)?) } catch { _ => .None }
+    let .Some(db) = db_opt else {
+        return mcp_tool_result_json("No captured threads database available.", false)
+    }
+    defer db.close()
+
+    let items = try { threads_list_query(db, harness_opt, cwd_opt, since_opt, inc_sub, limit)? } catch { _ => [] }
+    if items.len() == 0u64 {
+        return mcp_tool_result_json("No captured threads found.", false)
+    }
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    for t in items {
+        let ts_s = format_timestamp_ns(t.updated_at, tz_off)
+        out.push_str("${t.id}  harness=${t.harness}  session=${t.session_id}  updated=${ts_s}  msgs=${t.message_count}  cwd=${t.cwd}  title=${t.title}\n")
+    }
+    let text = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    mcp_tool_result_json(text, false)
+}
+
+priv fn mcp_call_threads_search(cfg: Config, args_val: std.json.Value) -> str needs {
+    SqliteNative, SysNative, std.sys.Env, std.sys.Fs,
+} {
+    let terms = mcp_extract_str_list(args_val, "terms")
+    if terms.len() == 0u64 {
+        return mcp_tool_result_json("missing required parameter: terms", true)
+    }
+    let limit_i = match args_val.get_view("limit") { .Some(v) => v.as_i64() ?? 5i64, .None => 5i64 }
+    let limit: u64 = if limit_i < 1i64 { 5u64 } else if limit_i > 20i64 { 20u64 } else { limit_i.to_u64() }
+    let harness_opt: Option<str> = match args_val.get_view("harness") { .Some(v) => v.as_str(), .None => .None }
+    let cwd_opt: Option<str> = match args_val.get_view("cwd") {
+        .Some(v) => match v.as_str() {
+            .Some(c) => if c == "." { .Some(sys_cwd()) } else if c.len() > 0u64 { .Some(c) } else { .None },
+            .None => .None,
+        },
+        .None => .None,
+    }
+    let inc_sub = match args_val.get_view("include_subagents") { .Some(v) => v.as_bool() ?? false, .None => false }
+    let roles = mcp_extract_str_list(args_val, "roles")
+
+    let tdb_path = resolve_threads_db_path(cfg)
+    let db_opt: Option<SqliteDb> = try { .Some(open_threads_db(tdb_path, false)?) } catch { _ => .None }
+    let .Some(db) = db_opt else {
+        return mcp_tool_result_json("No captured threads database available.", false)
+    }
+    defer db.close()
+
+    let hits = try { threads_search_query(db, terms.view_of(), harness_opt, cwd_opt, inc_sub, roles.view_of(), limit)? } catch { _ => [] }
+    if hits.len() == 0u64 {
+        return mcp_tool_result_json("No matching threads found.", false)
+    }
+    let now_ns = sys_wall_time_ns()
+    let tz_off = resolve_tz_offset_secs(cfg.timezone, now_ns / 1_000_000_000i64)
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    for h in hits {
+        let ts_s = format_timestamp_ns(h.thread.updated_at, tz_off)
+        out.push_str("${h.thread.id}  harness=${h.thread.harness}  updated=${ts_s}  cwd=${h.thread.cwd}  title=${h.thread.title}\n")
+        out.push_str("  match msg#${h.best_seq}: ${h.snippet}\n")
+    }
+    let text = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    mcp_tool_result_json(text, false)
+}
+
+priv fn mcp_call_threads_read(cfg: Config, args_val: std.json.Value) -> str needs {
+    SqliteNative, std.sys.Env, std.sys.Fs,
+} {
+    let sid = match args_val.get_view("session_id") { .Some(v) => v.as_str() ?? "", .None => "" }
+    if sid.len() == 0u64 {
+        return mcp_tool_result_json("missing required parameter: session_id", true)
+    }
+    let start = match args_val.get_view("start") { .Some(v) => v.as_i64() ?? 0i64, .None => 0i64 }
+    let limit_i = match args_val.get_view("limit") { .Some(v) => v.as_i64() ?? 40i64, .None => 40i64 }
+    let limit: u64 = if limit_i < 1i64 { 40u64 } else if limit_i > 200i64 { 200u64 } else { limit_i.to_u64() }
+    let offset_i = match args_val.get_view("offset") { .Some(v) => v.as_i64() ?? 0i64, .None => 0i64 }
+    let offset: u64 = if offset_i > 0i64 { offset_i.to_u64() } else { 0u64 }
+    let query_opt: Option<str> = match args_val.get_view("query") { .Some(v) => v.as_str(), .None => .None }
+    let roles = mcp_extract_str_list(args_val, "roles")
+
+    let tdb_path = resolve_threads_db_path(cfg)
+    let db_opt: Option<SqliteDb> = try { .Some(open_threads_db(tdb_path, false)?) } catch { _ => .None }
+    let .Some(db) = db_opt else {
+        return mcp_tool_result_json("No captured threads database available.", false)
+    }
+    defer db.close()
+
+    let thr_opt = try { threads_find_by_id_or_latest(db, sid)? } catch { _ => .None }
+    let .Some(thr) = thr_opt else {
+        return mcp_tool_result_json("Thread '${sid}' not found.", true)
+    }
+
+    let msgs = try { threads_read_messages(db, thr.id, start, limit, query_opt, roles.view_of())? } catch { _ => [] }
+    let out = std.bytes.Bytes.with_capacity(1024u64)
+    out.push_str("Thread ${thr.id} (${thr.harness} / ${thr.session_id}) title=${thr.title} cwd=${thr.cwd}\n---\n")
+    for m in msgs {
+        let tools_s = if m.tool_names.len() > 0u64 { " [tools: ${m.tool_names}]" } else { "" }
+        out.push_str("[#${m.seq} ${m.role}]${tools_s}\n")
+        let body = m.text_content.clone()
+        if limit == 1u64 && offset > 0u64 && offset < body.len() {
+            let end = std.num.min(body.len(), offset + 20000u64)
+            body = body[offset..end].clone()
+        } else if limit > 1u64 && body.len() > 1000u64 {
+            body = "${body[0..1000]}... (abridged)"
+        }
+        out.push_str(body)
+        out.push_byte('\n')
+    }
+    let text = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    mcp_tool_result_json(text, false)
+}
+
+priv struct McpStatPair {
+    cmd: str,
+    count: u64,
+}
+
+priv fn mcp_cmd_head(cmd: str) -> str {
+    let t = cmd.trim()
+    if t.len() == 0u64 { return "" }
+    let parts = t.split(" ")
+    for p in parts {
+        let tr = p.trim()
+        if tr.len() == 0u64 { continue }
+        if tr == "sudo" || tr == "env" || tr.contains("=") { continue }
+        return tr.clone()
+    }
+    parts[0].clone()
+}
+
+priv fn mcp_call_stats(cfg: Config, args_val: std.json.Value) -> str needs {
+    SqliteNative, SysNative, std.sys.Env, std.sys.Fs,
+} {
+    let count_i = match args_val.get_view("count") { .Some(v) => v.as_i64() ?? 10i64, .None => 10i64 }
+    let top_n: u64 = if count_i < 1i64 { 10u64 } else if count_i > 100i64 { 100u64 } else { count_i.to_u64() }
+    let fm_s = match args_val.get_view("filter_mode") { .Some(v) => v.as_str() ?? "global", .None => "global" }
+    let fm = parse_filter_mode(fm_s)
+
+    let db_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, true)?) } catch { _ => .None }
+    let .Some(db) = db_opt else {
+        return mcp_tool_result_json("No history database found.", false)
+    }
+    defer db.close()
+
+    let cwd_opt: Option<str> = if fm == FilterMode.Directory { .Some(sys_cwd()) } else { .None }
+    let ws_opt: Option<str> = if fm == FilterMode.Workspace { find_workspace_root(sys_cwd()) } else { .None }
+    let sess_opt: Option<str> = if fm == FilterMode.Session { std.sys.Env.var("ATUIN_SESSION") } else { .None }
+    let host_opt: Option<str> = if fm == FilterMode.Host { .Some(sys_host_user()) } else { .None }
+
+    let table_opt: Option<HistoryTable> = try {
+        .Some(history_load_compact(db, cwd_opt, ws_opt, sess_opt, host_opt, .None, .None, .None, false, 0u64)?)
+    } catch { _ => .None }
+    let .Some(table) = table_opt else {
+        return mcp_tool_result_json("Failed to load history for stats.", true)
+    }
+
+    let counts = Map.new<str, u64>()
+    let uniq = Set.new<str>()
+    for i in 0u64..table.rows {
+        let full = table.cmd_str(i)
+        let _ = uniq.insert(full.clone())
+        let h = mcp_cmd_head(full)
+        if h.len() == 0u64 { continue }
+        let cur = counts.lookup(h) ?? 0u64
+        counts.insert(move h, cur + 1u64)
+    }
+    let items: Vec<McpStatPair> = []
+    counts.for_each({ k, v => items.push(McpStatPair { cmd: k.clone(), count: v }) })
+    items.sort_by({ a, b =>
+        if a.count > b.count { std.Ordering.Less }
+        else if a.count < b.count { std.Ordering.Greater }
+        else if a.cmd < b.cmd { std.Ordering.Less }
+        else if a.cmd > b.cmd { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    let show = std.num.min(top_n, items.len())
+    for i in 0u64..show {
+        out.push_u64(items[i].count)
+        out.push_byte('\t')
+        out.push_str(items[i].cmd)
+        out.push_byte('\n')
+    }
+    out.push_str("Total commands: ")
+    out.push_u64(table.rows)
+    out.push_str("\nUnique commands: ")
+    out.push_u64(uniq.len())
+    out.push_byte('\n')
+    let text = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    mcp_tool_result_json(text, false)
+}
+
+priv fn mcp_dispatch_tool_call(cfg: Config, tool_name: str, args_val: std.json.Value) -> Option<str> needs {
+    SqliteNative, SysNative, std.sys.Env, std.sys.Fs,
+} {
+    if tool_name == "atuin_history" { return .Some(mcp_call_history(cfg, args_val)) }
+    if tool_name == "atuin_output" { return .Some(mcp_call_output(cfg, args_val)) }
+    if tool_name == "atuin_output_search" { return .Some(mcp_call_output_search(cfg, args_val)) }
+    if tool_name == "atuin_threads_list" { return .Some(mcp_call_threads_list(cfg, args_val)) }
+    if tool_name == "atuin_threads_search" { return .Some(mcp_call_threads_search(cfg, args_val)) }
+    if tool_name == "atuin_threads_read" { return .Some(mcp_call_threads_read(cfg, args_val)) }
+    if tool_name == "atuin_stats" { return .Some(mcp_call_stats(cfg, args_val)) }
+    .None
+}
+
+/// Processes one JSON-RPC 2.0 request/notification line for the MCP server.
+/// Returns `.None` for notifications (no `id` field), or `.Some(response_json_line)`.
+pub fn mcp_handle_jsonrpc_line(cfg: Config, line: str) -> Option<str> needs {
+    SqliteNative, SysNative, std.sys.Env, std.sys.Fs,
+} {
+    let trimmed = line.trim()
+    if trimmed.len() == 0u64 { return .None }
+
+    let root_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(trimmed)?) } catch { _ => .None }
+    let .Some(root) = root_opt else {
+        return .Some(mcp_err_response("null", -32700i64, "Parse error: invalid JSON"))
+    }
+
+    let id_opt = mcp_json_id_str(root)
+    let method = match root.get_view("method") { .Some(v) => v.as_str() ?? "", .None => "" }
+
+    // JSON-RPC 2.0 notifications carry no `id` and MUST NOT receive a response
+    let .Some(id_json) = id_opt else {
+        return .None
+    }
+
+    if method == "initialize" {
+        let client_proto: Option<str> = match root.get_view("params") {
+            .Some(pv) => match pv.get_view("protocolVersion") { .Some(v) => v.as_str(), .None => .None },
+            .None => .None,
+        }
+        return .Some(mcp_ok_response(id_json, mcp_initialize_result(client_proto)))
+    }
+
+    if method == "ping" {
+        return .Some(mcp_ok_response(id_json, "{}"))
+    }
+
+    if method == "tools/list" {
+        return .Some(mcp_ok_response(id_json, mcp_tools_list_result()))
+    }
+
+    if method == "tools/call" {
+        let params_opt = root.get_view("params")
+        let .Some(params) = params_opt else {
+            return .Some(mcp_err_response(id_json, -32602i64, "Invalid params: missing params object"))
+        }
+        let tool_name = match params.get_view("name") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if tool_name.len() == 0u64 {
+            return .Some(mcp_err_response(id_json, -32602i64, "Invalid params: missing tool name"))
+        }
+
+        let res_opt: Option<str> = match params.get_view("arguments") {
+            .Some(av) => mcp_dispatch_tool_call(cfg, tool_name, av),
+            .None => {
+                let empty_obj = try { std.json.Value.parse("{}")? } catch { _ => std.json.Value.Null }
+                mcp_dispatch_tool_call(cfg, tool_name, empty_obj)
+            },
+        }
+        if res_opt is .Some(res) {
+            return .Some(mcp_ok_response(id_json, res))
+        }
+        return .Some(mcp_err_response(id_json, -32602i64, "Unknown tool '${tool_name}'"))
+    }
+
+    .Some(mcp_err_response(id_json, -32601i64, "Method not found: '${method}'"))
+}
+
+pub fn generate_mcp_server_entry_json(exe_path: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(192u64)
+    out.push_str("{\"type\":\"stdio\",\"command\":")
+    std.json.push_str(mut out, exe_path)
+    out.push_str(",\"args\":[\"mcp\"],\"env\":{}}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+/// Safely merges `mcpServers.atuin` into an existing agent MCP config file without
+/// clobbering sibling top-level keys or other registered MCP servers.
+pub fn merge_mcp_install_json(existing_json: str, exe_path: str) -> Option<str> {
+    let entry_json = generate_mcp_server_entry_json(exe_path)
+    json_merge_nested_object_key(existing_json, "mcpServers", "atuin", entry_json)
+}
+
+pub fn generate_mcp_install_json(exe_path: str) -> str {
+    merge_mcp_install_json("", exe_path) ?? "{}"
+}
+
+priv fn mcp_install_agent(agent_raw: str) -> u8 needs { DaemonNative, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let agent = normalize_harness_name(agent_raw)
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let exe = daemon_self_exe_path()
+
+    let target = if agent == "claude-code" {
+        "${home}/.claude.json"
+    } else if agent == "codex" {
+        "${home}/.codex/mcp.json"
+    } else if agent == "opencode" {
+        "${home}/.config/opencode/mcp.json"
+    } else if agent == "grok" {
+        "${home}/.grok/mcp.json"
+    } else if agent == "pi" {
+        "${home}/.pi/agent/mcp.json"
+    } else if agent == "omp" {
+        "${home}/.omp/agent/mcp.json"
+    } else {
+        ""
+    }
+    if target.len() == 0u64 {
+        std.sys.Stdio.eprintln("batuin mcp install: unsupported agent '${agent}' (expected claude-code|codex|grok|opencode|pi|omp)")
+        return 2u8
+    }
+    ensure_parent_dir(target)
+    let existing = try { std.sys.Fs.read_text(target)? } catch { _ => "" }
+    let merged_opt = merge_mcp_install_json(existing, exe)
+    let .Some(content) = merged_opt else {
+        std.sys.Stdio.eprintln("batuin mcp install: refusing to overwrite invalid JSON in ${target}")
+        return 1u8
+    }
+    try { std.sys.write_text(target, content)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("batuin mcp install: failed to write ${target}")
+            return 1u8
+        },
+    }
+    io_println("Added stdio MCP server atuin (command: ${exe} mcp) -> ${target}")
+    0u8
+}
+
+/// Entry point for `batuin mcp [install [AGENT]]`.
+pub fn cmd_mcp(cfg: Config, args: [str]) -> u8 needs {
+    DaemonNative, SqliteNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio,
+} {
+    if args.len() >= 3u64 {
+        let sub = args[2]
+        if sub == "-h" || sub == "--help" {
+            io_println("Start an MCP server exposing history, output, threads, and stats to AI tools (JSON-RPC 2.0 stdio)\n")
+            io_println("Usage: batuin mcp [install [AGENT]]")
+            return 0u8
+        }
+        if sub == "install" {
+            if args.len() >= 4u64 {
+                return mcp_install_agent(args[3])
+            }
+            return mcp_install_agent("claude-code")
+        }
+    }
+
+    DaemonNative.install_signals()
+    while DaemonNative.should_stop() == 0i32 {
+        let line_opt = daemon_read_stdin_line(1_048_576u64)
+        let .Some(line) = line_opt else { break }
+        if mcp_handle_jsonrpc_line(cfg, line) is .Some(resp) {
+            io_println(resp)
+        }
+    }
+    0u8
+}

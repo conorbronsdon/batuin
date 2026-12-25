@@ -1,0 +1,897 @@
+/// Background daemon, Unix domain socket NDJSON IPC, PID lifecycle management,
+/// and live `batuin history tail` streaming.
+/// Pure MIT clean-room implementation. Requires `DaemonNative` in `provide`.
+namespace batuin
+
+pub extern service DaemonNative {
+    fn getpid() -> i64 = "batuin_daemon_getpid"
+    fn getuid() -> i64 = "batuin_daemon_getuid"
+    fn pid_alive(pid: i64) -> i32 = "batuin_daemon_pid_alive"
+    fn kill_sig(pid: i64, sig: i32) -> i32 = "batuin_daemon_kill_sig"
+    fn sleep_ms(ms: i64) = "batuin_daemon_sleep_ms"
+    fn install_signals() = "batuin_daemon_install_signals"
+    fn should_stop() -> i32 = "batuin_daemon_should_stop"
+    fn reset_stop() = "batuin_daemon_reset_stop"
+    fn self_exe(mut dst: [u8], mut out_len: u64) -> i32 = "batuin_daemon_self_exe"
+    fn spawn_bg(argv_nul: [u8], log_path: [u8]) -> i64 = "batuin_daemon_spawn_bg"
+    fn exec_replace(cwd: [u8], argv_nul: [u8]) -> i32 = "batuin_daemon_exec_replace"
+    fn pidfile_write(path: [u8], pid: i64) -> i32 = "batuin_daemon_pidfile_write"
+    fn pidfile_read(path: [u8]) -> i64 = "batuin_daemon_pidfile_read"
+    fn unlink(path: [u8]) -> i32 = "batuin_daemon_unlink"
+    fn stdin_read_line(mut dst: [u8], mut out_len: u64) -> i32 = "batuin_daemon_stdin_read_line"
+    fn stdin_read_all(mut dst: [u8], mut out_len: u64) -> i32 = "batuin_daemon_stdin_read_all"
+    fn unix_listen(path: [u8], backlog: i32) -> i32 = "batuin_daemon_unix_listen"
+    fn unix_accept(listen_fd: i32, timeout_ms: i32) -> i32 = "batuin_daemon_unix_accept"
+    fn unix_connect(path: [u8], timeout_ms: i32) -> i32 = "batuin_daemon_unix_connect"
+    fn fd_write_all(fd: i32, buf: [u8], timeout_ms: i32) -> i32 = "batuin_daemon_fd_write_all"
+    fn fd_read_line(fd: i32, mut dst: [u8], timeout_ms: i32, mut out_len: u64) -> i32 = "batuin_daemon_fd_read_line"
+    fn fd_close(fd: i32) -> i32 = "batuin_daemon_fd_close"
+    fn pty_run(argv_nul: [u8], capture_path: [u8], debug_markers: i32, mut out_exit_code: i32) -> i32 = "batuin_daemon_pty_run"
+    fn run_capture(cmd: [u8], mut out_buf: [u8], mut out_len: u64, mut out_exit_code: i32) -> i32 = "batuin_daemon_run_capture"
+}
+
+pub struct DaemonConfig {
+    pub enabled: bool,
+    pub autostart: bool,
+    pub sync_frequency: i64,
+    pub socket_path: str,
+    pub pidfile_path: str,
+    pub log_path: str,
+}
+
+pub struct DaemonState {
+    pub started_ns: i64,
+    pub requests: u64,
+    pub last_seen_ts: i64,
+    pub last_sync_ns: i64,
+    pub tail_fds: Vec<i32>,
+    pub stop_requested: bool,
+}
+
+pub fn DaemonState.new(now_ns: i64, last_seen_ts: i64) -> DaemonState {
+    DaemonState {
+        started_ns: now_ns,
+        requests: 0u64,
+        last_seen_ts,
+        last_sync_ns: now_ns,
+        tail_fds: [],
+        stop_requested: false,
+    }
+}
+
+priv fn daemon_expand_tilde(path: str, home: str) -> str {
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") {
+        let rest = path[1..path.len()]
+        return "${home}${rest}"
+    }
+    path.clone()
+}
+
+pub fn daemon_self_exe_path() -> str needs { DaemonNative } {
+    let buf: [u8; 4096] = [0u8; 4096]
+    let n: u64 = 0u64
+    let rc = DaemonNative.self_exe(mut buf[0..4096], mut n)
+    if rc != 0i32 || n == 0u64 { return "batuin" }
+    try { std.text.from_utf8_slice(buf[0..n])? } catch { std.Malformed { .. } => "batuin" }
+}
+
+pub fn daemon_pack_argv_nul(argv: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    for i in 0u64..argv.len() {
+        out.push_str(argv[i])
+        out.push_byte(0u8)
+    }
+    out.into_vec()
+}
+
+pub fn daemon_read_stdin_line(max_bytes: u64) -> Option<str> needs { DaemonNative } {
+    let cap = if max_bytes > 0u64 { max_bytes } else { 1_048_576u64 }
+    let buf: Vec<u8> = Vec.with_capacity(cap)
+    for _i in 0u64..cap { buf.push(0u8) }
+    let n: u64 = 0u64
+    let rc = DaemonNative.stdin_read_line(mut buf.items.slice_mut(0u64, cap), mut n)
+    if rc <= 0i32 { return .None }
+    buf.truncate(n)
+    let s = try { std.text.from_utf8(buf)? } catch { std.Malformed { .. } => "" }
+    .Some(s)
+}
+
+pub fn daemon_read_stdin_all(max_bytes: u64) -> str needs { DaemonNative } {
+    let cap = if max_bytes > 0u64 { max_bytes } else { 2_097_152u64 }
+    let buf: Vec<u8> = Vec.with_capacity(cap)
+    for _i in 0u64..cap { buf.push(0u8) }
+    let n: u64 = 0u64
+    let rc = DaemonNative.stdin_read_all(mut buf.items.slice_mut(0u64, cap), mut n)
+    if rc != 0i32 || n == 0u64 { return "" }
+    buf.truncate(n)
+    try { std.text.from_utf8(buf)? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn load_daemon_config(cfg: Config) -> DaemonConfig needs { DaemonNative, std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let tmpdir = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let uid = DaemonNative.getuid()
+    let dcfg = DaemonConfig {
+        enabled: false,
+        autostart: false,
+        sync_frequency: 300i64,
+        socket_path: "${tmpdir}/batuin-${uid}/batuin.sock",
+        pidfile_path: "${cfg.data_dir}/batuin-daemon.pid",
+        log_path: "${cfg.data_dir}/batuin-daemon.log",
+    }
+
+    let config_file = "${cfg.config_dir}/config.toml"
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(config_file)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if raw_opt is .Some(text) {
+        let parsed: Option<toml.Value> = try {
+            .Some(toml.parse(text)?)
+        } catch {
+            toml.Error { .. } => .None,
+        }
+        if parsed is .Some(doc) {
+            if doc.get_table("daemon") is .Some(dt) {
+                if dt.get_bool("enabled") is .Some(b) { dcfg.enabled = b }
+                if dt.get_bool("autostart") is .Some(b) { dcfg.autostart = b }
+                if dt.get_int("sync_frequency") is .Some(v) { if v > 0i64 { dcfg.sync_frequency = v } }
+                if dt.get_str("socket_path") is .Some(v) {
+                    if v.len() > 0u64 { dcfg.socket_path = daemon_expand_tilde(v, home) }
+                }
+                if dt.get_str("pidfile_path") is .Some(v) {
+                    if v.len() > 0u64 { dcfg.pidfile_path = daemon_expand_tilde(v, home) }
+                }
+                if dt.get_str("log_path") is .Some(v) {
+                    if v.len() > 0u64 { dcfg.log_path = daemon_expand_tilde(v, home) }
+                }
+            }
+        }
+    }
+
+    if std.sys.Env.var("ATUIN_DAEMON_SOCKET") is .Some(v) {
+        if v.len() > 0u64 { dcfg.socket_path = daemon_expand_tilde(v, home) }
+    }
+    if std.sys.Env.var("BATUIN_DAEMON_SOCKET") is .Some(v) {
+        if v.len() > 0u64 { dcfg.socket_path = daemon_expand_tilde(v, home) }
+    }
+    if std.sys.Env.var("ATUIN_DAEMON_PIDFILE") is .Some(v) {
+        if v.len() > 0u64 { dcfg.pidfile_path = daemon_expand_tilde(v, home) }
+    }
+    if std.sys.Env.var("BATUIN_DAEMON_PIDFILE") is .Some(v) {
+        if v.len() > 0u64 { dcfg.pidfile_path = daemon_expand_tilde(v, home) }
+    }
+    dcfg
+}
+
+priv fn daemon_fd_write_line(fd: i32, line: str, timeout_ms: i32) -> bool needs { DaemonNative } {
+    let out = std.bytes.Bytes.with_capacity(line.len() + 1u64)
+    out.push_str(line)
+    out.push_byte('\n')
+    DaemonNative.fd_write_all(fd, out.view_of(), timeout_ms) == 0i32
+}
+
+priv fn daemon_fd_read_str_line(fd: i32, timeout_ms: i32) -> (i32, str) needs { DaemonNative } {
+    let cap: u64 = 262_144u64
+    let buf: Vec<u8> = Vec.with_capacity(cap)
+    for _i in 0u64..cap { buf.push(0u8) }
+    let n: u64 = 0u64
+    let rc = DaemonNative.fd_read_line(fd, mut buf.items.slice_mut(0u64, cap), timeout_ms, mut n)
+    if rc != 1i32 { return (rc, "") }
+    buf.truncate(n)
+    let s = try { std.text.from_utf8(buf)? } catch { std.Malformed { .. } => "" }
+    (1i32, s)
+}
+
+priv fn daemon_encode_history_event_json(phase: str, e: HistoryEntry) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64 + e.command.len())
+    out.push_str("{\"event\":\"history\",\"phase\":")
+    std.json.push_str(mut out, phase)
+    out.push_str(",\"id\":")
+    std.json.push_str(mut out, e.id)
+    out.push_str(",\"timestamp\":")
+    out.push_i64(e.timestamp)
+    out.push_str(",\"duration\":")
+    out.push_i64(e.duration)
+    out.push_str(",\"exit\":")
+    out.push_i64(e.exit)
+    out.push_str(",\"command\":")
+    std.json.push_str(mut out, e.command)
+    out.push_str(",\"cwd\":")
+    std.json.push_str(mut out, e.cwd)
+    out.push_str(",\"session\":")
+    std.json.push_str(mut out, e.session)
+    out.push_str(",\"hostname\":")
+    std.json.push_str(mut out, e.hostname)
+    if e.author is .Some(a) {
+        out.push_str(",\"author\":")
+        std.json.push_str(mut out, a)
+    }
+    if e.intent is .Some(it) {
+        out.push_str(",\"intent\":")
+        std.json.push_str(mut out, it)
+    }
+    out.push_byte('}')
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+pub fn daemon_broadcast_history_event(mut st: DaemonState, phase: str, e: HistoryEntry) needs { DaemonNative } {
+    if e.timestamp > st.last_seen_ts {
+        st.last_seen_ts = e.timestamp
+    }
+    if st.tail_fds.len() == 0u64 { return }
+    let line = daemon_encode_history_event_json(phase, e)
+    let alive: Vec<i32> = []
+    for fd in st.tail_fds {
+        if daemon_fd_write_line(fd, line, 500i32) {
+            alive.push(fd)
+        } else {
+            let _ = DaemonNative.fd_close(fd)
+        }
+    }
+    st.tail_fds = alive
+}
+
+priv fn daemon_poll_new_db_rows(cfg: Config, mut st: DaemonState) needs { DaemonNative, SqliteNative, std.sys.Fs } {
+    if st.tail_fds.len() == 0u64 { return }
+    let db_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, true)?) } catch { _ => .None }
+    let .Some(db) = db_opt else { return }
+    defer db.close()
+
+    let stmt_opt: Option<SqliteStmt> = try {
+        .Some(db.prepare(
+            "SELECT id, timestamp, duration, exit, command, cwd, session, hostname, deleted_at, author, intent, shell, author_kind
+             FROM history WHERE deleted_at IS NULL AND timestamp > ?1 ORDER BY timestamp ASC LIMIT 64"
+        )?)
+    } catch { _ => .None }
+    let .Some(stmt) = stmt_opt else { return }
+    defer stmt.finalize()
+    let bind_ok = try { stmt.bind_i64(1i32, st.last_seen_ts)?; true } catch { _ => false }
+    if !bind_ok { return }
+
+    let new_entries: Vec<HistoryEntry> = []
+    while true {
+        let has_row = try { stmt.step()? } catch { _ => false }
+        if !has_row { break }
+        new_entries.push(HistoryEntry {
+            id: stmt.col_text(0i32),
+            timestamp: stmt.col_i64(1i32),
+            duration: stmt.col_i64(2i32),
+            exit: stmt.col_i64(3i32),
+            command: stmt.col_text(4i32),
+            cwd: stmt.col_text(5i32),
+            session: stmt.col_text(6i32),
+            hostname: stmt.col_text(7i32),
+            deleted_at: stmt.col_opt_i64(8i32),
+            author: stmt.col_opt_text(9i32),
+            intent: stmt.col_opt_text(10i32),
+            shell: stmt.col_opt_text(11i32),
+            author_kind: stmt.col_opt_i64(12i32),
+        })
+    }
+    for e in new_entries {
+        let phase = if e.duration >= 0i64 { "end" } else { "start" }
+        daemon_broadcast_history_event(mut st, phase, e)
+    }
+}
+
+priv fn daemon_json_err(msg: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(msg.len() + 32u64)
+    out.push_str("{\"ok\":false,\"error\":")
+    std.json.push_str(mut out, msg)
+    out.push_byte('}')
+    try { out.to_str()? } catch { std.Malformed { .. } => "{\"ok\":false}" }
+}
+
+/// Processes one NDJSON IPC request line. Returns `(reply_json, keep_fd_for_tail)`.
+pub fn daemon_handle_ipc_line(
+    cfg: Config,
+    dcfg: DaemonConfig,
+    mut st: DaemonState,
+    client_fd: i32,
+    line: str,
+) -> (str, bool) needs {
+    DaemonNative, SqliteNative, SodiumNative, SysNative, OpenSslNative,
+    std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns,
+} {
+    st.requests += 1u64
+    let root_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(line)?) } catch { _ => .None }
+    let .Some(root) = root_opt else {
+        return (daemon_json_err("invalid JSON request"), false)
+    }
+    let op = match root.get_view("op") { .Some(v) => v.as_str() ?? "", .None => "" }
+
+    if op == "status" {
+        let now_ns = sys_wall_time_ns()
+        let uptime_s = if now_ns > st.started_ns { (now_ns - st.started_ns) / 1_000_000_000i64 } else { 0i64 }
+        let hcount: i64 = 0i64
+        let hdb_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, true)?) } catch { _ => .None }
+        if hdb_opt is .Some(hdb) {
+            defer hdb.close()
+            hcount = try { history_count(hdb)? } catch { _ => 0i64 }
+        }
+        let out = std.bytes.Bytes.with_capacity(256u64)
+        out.push_str("{\"ok\":true,\"pid\":")
+        out.push_i64(DaemonNative.getpid())
+        out.push_str(",\"uptime_s\":")
+        out.push_i64(uptime_s)
+        out.push_str(",\"history_count\":")
+        out.push_i64(hcount)
+        out.push_str(",\"requests\":")
+        out.push_u64(st.requests)
+        out.push_str(",\"tail_subscribers\":")
+        out.push_u64(st.tail_fds.len())
+        out.push_str(",\"socket\":")
+        std.json.push_str(mut out, dcfg.socket_path)
+        out.push_str(",\"version\":\"0.1.0\"}")
+        let s = try { out.to_str()? } catch { std.Malformed { .. } => "{\"ok\":true}" }
+        return (s, false)
+    }
+
+    if op == "stop" {
+        st.stop_requested = true
+        return ("{\"ok\":true,\"stopping\":true}", false)
+    }
+
+    if op == "tail" {
+        if client_fd >= 0i32 {
+            st.tail_fds.push(client_fd)
+        }
+        return ("{\"ok\":true,\"subscribed\":true}", true)
+    }
+
+    if op == "history_start" {
+        let cmd = match root.get_view("command") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if cmd.len() == 0u64 { return (daemon_json_err("missing command"), false) }
+        let id = match root.get_view("id") {
+            .Some(v) => {
+                let s = v.as_str() ?? ""
+                if s.len() > 0u64 { s } else { uuid_v7_compact() }
+            },
+            .None => uuid_v7_compact(),
+        }
+        let ts_ns = match root.get_view("timestamp") { .Some(v) => v.as_i64() ?? sys_wall_time_ns(), .None => sys_wall_time_ns() }
+        let cwd = match root.get_view("cwd") { .Some(v) => v.as_str() ?? sys_cwd(), .None => sys_cwd() }
+        let session = match root.get_view("session") { .Some(v) => v.as_str() ?? uuid_v7_compact(), .None => uuid_v7_compact() }
+        let hostname = match root.get_view("hostname") { .Some(v) => v.as_str() ?? sys_host_user(), .None => sys_host_user() }
+        let author: Option<str> = match root.get_view("author") { .Some(v) => v.as_str(), .None => .Some(sys_username()) }
+        let intent: Option<str> = match root.get_view("intent") { .Some(v) => v.as_str(), .None => .None }
+        let shell: Option<str> = match root.get_view("shell") { .Some(v) => v.as_str(), .None => .None }
+        let author_kind: Option<i64> = match root.get_view("author_kind") { .Some(v) => v.as_i64(), .None => .None }
+
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, false)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { return (daemon_json_err("failed to open history.db"), false) }
+        defer db.close()
+
+        let entry = HistoryEntry {
+            id: id.clone(),
+            timestamp: ts_ns,
+            duration: -1i64,
+            exit: -1i64,
+            command: cmd,
+            cwd,
+            session,
+            hostname,
+            deleted_at: .None,
+            author,
+            intent,
+            shell,
+            author_kind,
+        }
+        let saved = try { history_save(db, entry)?; true } catch { _ => false }
+        if !saved { return (daemon_json_err("failed to save history entry"), false) }
+
+        if entry.timestamp > st.last_seen_ts { st.last_seen_ts = entry.timestamp }
+        daemon_broadcast_history_event(mut st, "start", entry)
+
+        let out = std.bytes.Bytes.with_capacity(64u64)
+        out.push_str("{\"ok\":true,\"id\":")
+        std.json.push_str(mut out, id)
+        out.push_byte('}')
+        let s = try { out.to_str()? } catch { std.Malformed { .. } => "{\"ok\":true}" }
+        return (s, false)
+    }
+
+    if op == "history_end" {
+        let id = match root.get_view("id") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if id.len() == 0u64 { return (daemon_json_err("missing id"), false) }
+        let exit_code = match root.get_view("exit") { .Some(v) => v.as_i64() ?? 0i64, .None => 0i64 }
+        let dur_ns = match root.get_view("duration") { .Some(v) => v.as_i64() ?? -1i64, .None => -1i64 }
+
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, false)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { return (daemon_json_err("failed to open history.db"), false) }
+        defer db.close()
+
+        let now_ns = sys_wall_time_ns()
+        let updated_opt: Option<HistoryEntry> = try { history_update_end(db, id, exit_code, dur_ns, now_ns)? } catch { _ => .None }
+        let .Some(updated) = updated_opt else { return (daemon_json_err("history id not found"), false) }
+
+        if cfg.sync_records {
+            let _ = try { store_append_history_create(cfg, updated)? } catch { _ => () }
+        }
+        daemon_broadcast_history_event(mut st, "end", updated)
+
+        let out = std.bytes.Bytes.with_capacity(96u64)
+        out.push_str("{\"ok\":true,\"id\":")
+        std.json.push_str(mut out, updated.id)
+        out.push_str(",\"exit\":")
+        out.push_i64(updated.exit)
+        out.push_str(",\"duration\":")
+        out.push_i64(updated.duration)
+        out.push_byte('}')
+        let s = try { out.to_str()? } catch { std.Malformed { .. } => "{\"ok\":true}" }
+        return (s, false)
+    }
+
+    if op == "search" {
+        let query = match root.get_view("query") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let mode_s = match root.get_view("mode") { .Some(v) => v.as_str() ?? "fuzzy", .None => "fuzzy" }
+        let fm_s = match root.get_view("filter_mode") { .Some(v) => v.as_str() ?? "global", .None => "global" }
+        let limit_i = match root.get_view("limit") { .Some(v) => v.as_i64() ?? 20i64, .None => 20i64 }
+        let limit: u64 = if limit_i > 0i64 { limit_i.to_u64() } else { 20u64 }
+        let cwd_f = match root.get_view("cwd") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let sess_f = match root.get_view("session") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let host_f = match root.get_view("host") { .Some(v) => v.as_str() ?? "", .None => "" }
+
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, true)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { return ("{\"ok\":true,\"hits\":[]}", false) }
+        defer db.close()
+
+        let table_opt: Option<HistoryTable> = try {
+            .Some(history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, true, 0u64)?)
+        } catch { _ => .None }
+        let .Some(table) = table_opt else { return ("{\"ok\":true,\"hits\":[]}", false) }
+
+        let eng = SearchEngine.new()
+        let fm = parse_filter_mode(fm_s)
+        let ws = if fm == FilterMode.Workspace && cwd_f.len() > 0u64 { find_workspace_root(cwd_f) ?? "" } else { "" }
+        let hits = eng.search_table(table, query, parse_search_mode(mode_s), fm, host_f, sess_f, cwd_f, ws, limit)
+
+        let out = std.bytes.Bytes.with_capacity(512u64)
+        out.push_str("{\"ok\":true,\"hits\":[")
+        for i in 0u64..hits.len() {
+            if i > 0u64 { out.push_byte(',') }
+            let row = hits[i].row
+            out.push_str("{\"id\":")
+            std.json.push_str(mut out, table.id_str(row))
+            out.push_str(",\"command\":")
+            std.json.push_str(mut out, table.cmd_str(row))
+            out.push_str(",\"timestamp\":")
+            out.push_i64(table.timestamp(row))
+            out.push_str(",\"duration\":")
+            out.push_i64(table.duration(row))
+            out.push_str(",\"exit\":")
+            out.push_i64(table.exit_code(row))
+            out.push_str(",\"cwd\":")
+            std.json.push_str(mut out, table.cwd_str(row))
+            out.push_str(",\"session\":")
+            std.json.push_str(mut out, table.session_str(row))
+            out.push_str(",\"hostname\":")
+            std.json.push_str(mut out, table.host_str(row))
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+        let s = try { out.to_str()? } catch { std.Malformed { .. } => "{\"ok\":true,\"hits\":[]}" }
+        return (s, false)
+    }
+
+    if op == "sync" {
+        let force = match root.get_view("force") { .Some(v) => v.as_bool() ?? false, .None => false }
+        if read_session_token(cfg).is_none() {
+            return ("{\"ok\":true,\"synced\":false,\"reason\":\"not_logged_in\"}", false)
+        }
+        let rc = run_sync(cfg, force)
+        st.last_sync_ns = sys_wall_time_ns()
+        if rc == 0u8 {
+            return ("{\"ok\":true,\"synced\":true}", false)
+        }
+        return (daemon_json_err("sync failed"), false)
+    }
+
+    (daemon_json_err("unknown op '${op}'"), false)
+}
+
+/// Accepts and serves at most one IPC connection (with timeout), plus polls DB for tail subscribers.
+pub fn daemon_step_once(
+    cfg: Config,
+    dcfg: DaemonConfig,
+    listen_fd: i32,
+    mut st: DaemonState,
+    accept_timeout_ms: i32,
+) -> bool needs {
+    DaemonNative, SqliteNative, SodiumNative, SysNative, OpenSslNative,
+    std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns,
+} {
+    let cfd = DaemonNative.unix_accept(listen_fd, accept_timeout_ms)
+    if cfd >= 0i32 {
+        let (rc, line) = daemon_fd_read_str_line(cfd, 2000i32)
+        if rc == 1i32 && line.len() > 0u64 {
+            let (reply, keep_open) = daemon_handle_ipc_line(cfg, dcfg, mut st, cfd, line)
+            let ok = daemon_fd_write_line(cfd, reply, 2000i32)
+            if !keep_open || !ok {
+                let _ = DaemonNative.fd_close(cfd)
+            }
+        } else {
+            let _ = DaemonNative.fd_close(cfd)
+        }
+        return true
+    }
+    daemon_poll_new_db_rows(cfg, mut st)
+    false
+}
+
+/// Sends a single NDJSON request over the daemon Unix socket and reads one reply line.
+pub fn daemon_ipc_request(socket_path: str, req_json: str, timeout_ms: i32) -> Option<str> needs { DaemonNative } {
+    let sp: [u8] = socket_path
+    let fd = DaemonNative.unix_connect(sp, timeout_ms)
+    if fd < 0i32 { return .None }
+    defer { let _ = DaemonNative.fd_close(fd) }
+    if !daemon_fd_write_line(fd, req_json, timeout_ms) { return .None }
+    let (rc, line) = daemon_fd_read_str_line(fd, timeout_ms)
+    if rc == 1i32 { .Some(line) } else { .None }
+}
+
+priv fn daemon_is_running(dcfg: DaemonConfig) -> (bool, i64, Option<str>) needs { DaemonNative } {
+    let status_opt = daemon_ipc_request(dcfg.socket_path, "{\"op\":\"status\"}", 1000i32)
+    if status_opt is .Some(s) {
+        let pid: i64 = try {
+            let v = std.json.Value.parse(s)?
+            match v.get_view("pid") { .Some(pv) => pv.as_i64() ?? -1i64, .None => -1i64 }
+        } catch { _ => -1i64 }
+        return (true, pid, .Some(s))
+    }
+    let pf: [u8] = dcfg.pidfile_path
+    let pid = DaemonNative.pidfile_read(pf)
+    if pid > 0i64 && DaemonNative.pid_alive(pid) != 0i32 {
+        return (true, pid, .None)
+    }
+    (false, -1i64, .None)
+}
+
+priv fn daemon_stop_impl(dcfg: DaemonConfig, quiet: bool) -> u8 needs { DaemonNative, std.sys.Stdio } {
+    let (running, pid, _) = daemon_is_running(dcfg)
+    if !running {
+        let sp: [u8] = dcfg.socket_path
+        let pf: [u8] = dcfg.pidfile_path
+        let _ = DaemonNative.unlink(sp)
+        let _ = DaemonNative.unlink(pf)
+        if !quiet { io_println("Daemon is not running") }
+        return 0u8
+    }
+
+    let _ = daemon_ipc_request(dcfg.socket_path, "{\"op\":\"stop\"}", 1000i32)
+    let waited: i64 = 0i64
+    while waited < 3000i64 {
+        DaemonNative.sleep_ms(100i64)
+        waited += 100i64
+        let (still, _, _) = daemon_is_running(dcfg)
+        if !still { break }
+    }
+
+    let (still2, pid2, _) = daemon_is_running(dcfg)
+    if still2 && pid2 > 0i64 {
+        let _ = DaemonNative.kill_sig(pid2, 15i32)
+        DaemonNative.sleep_ms(300i64)
+        if DaemonNative.pid_alive(pid2) != 0i32 {
+            let _ = DaemonNative.kill_sig(pid2, 9i32)
+        }
+    } else if still2 && pid > 0i64 {
+        let _ = DaemonNative.kill_sig(pid, 15i32)
+    }
+
+    let sp: [u8] = dcfg.socket_path
+    let pf: [u8] = dcfg.pidfile_path
+    let _ = DaemonNative.unlink(sp)
+    let _ = DaemonNative.unlink(pf)
+    if !quiet { io_println("Daemon stopped") }
+    0u8
+}
+
+priv fn daemon_run_foreground(cfg: Config, dcfg: DaemonConfig, show_logs: bool, force: bool) -> u8 needs {
+    DaemonNative, SqliteNative, SodiumNative, SysNative, OpenSslNative,
+    std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns,
+} {
+    let (running, old_pid, _) = daemon_is_running(dcfg)
+    if running {
+        if !force {
+            std.sys.Stdio.eprintln("batuin daemon: already running (pid ${old_pid}) on ${dcfg.socket_path}; pass --force to replace")
+            return 1u8
+        }
+        let _ = daemon_stop_impl(dcfg, true)
+    }
+
+    DaemonNative.install_signals()
+    let sp: [u8] = dcfg.socket_path
+    let lfd = DaemonNative.unix_listen(sp, 32i32)
+    if lfd < 0i32 {
+        std.sys.Stdio.eprintln("batuin daemon: failed to bind unix socket '${dcfg.socket_path}' (rc=${lfd})")
+        return 1u8
+    }
+
+    let pf: [u8] = dcfg.pidfile_path
+    let my_pid = DaemonNative.getpid()
+    let _ = DaemonNative.pidfile_write(pf, my_pid)
+
+    let last_ts: i64 = 0i64
+    let db_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, false)?) } catch { _ => .None }
+    if db_opt is .Some(db) {
+        if (try { history_last(db)? } catch { _ => .None }) is .Some(e) {
+            last_ts = e.timestamp
+        }
+        db.close()
+    }
+
+    let now_ns = sys_wall_time_ns()
+    let st = DaemonState.new(now_ns, last_ts)
+    if show_logs {
+        std.sys.Stdio.eprintln("batuin daemon listening on ${dcfg.socket_path} (pid=${my_pid})")
+    }
+
+    while !st.stop_requested && DaemonNative.should_stop() == 0i32 {
+        let _ = daemon_step_once(cfg, dcfg, lfd, mut st, 150i32)
+        if cfg.auto_sync && dcfg.sync_frequency > 0i64 {
+            let cur_ns = sys_wall_time_ns()
+            if (cur_ns - st.last_sync_ns) >= (dcfg.sync_frequency * 1_000_000_000i64) {
+                st.last_sync_ns = cur_ns
+                if read_session_token(cfg).is_some() {
+                    let _ = run_sync(cfg, false)
+                }
+            }
+        }
+    }
+
+    for fd in st.tail_fds {
+        let _ = DaemonNative.fd_close(fd)
+    }
+    let _ = DaemonNative.fd_close(lfd)
+    let _ = DaemonNative.unlink(sp)
+    let _ = DaemonNative.unlink(pf)
+    if show_logs {
+        std.sys.Stdio.eprintln("batuin daemon stopped cleanly")
+    }
+    0u8
+}
+
+priv fn daemon_spawn_background(dcfg: DaemonConfig, force: bool) -> u8 needs { DaemonNative, std.sys.Stdio } {
+    let exe = daemon_self_exe_path()
+    let argv: Vec<str> = [exe, "daemon", "start"]
+    if force { argv.push("--force") }
+    let packed = daemon_pack_argv_nul(argv.view_of())
+    let log_b: [u8] = dcfg.log_path
+    let cpid = DaemonNative.spawn_bg(packed.view_of(), log_b)
+    if cpid <= 0i64 {
+        std.sys.Stdio.eprintln("batuin daemon: failed to spawn background daemon (rc=${cpid})")
+        return 1u8
+    }
+    let waited: i64 = 0i64
+    while waited < 3000i64 {
+        DaemonNative.sleep_ms(100i64)
+        waited += 100i64
+        let (ok, _, _) = daemon_is_running(dcfg)
+        if ok {
+            io_println("Daemon started in background (pid ${cpid}, socket ${dcfg.socket_path})")
+            return 0u8
+        }
+    }
+    io_println("Daemon spawned (pid ${cpid}); socket ${dcfg.socket_path} initializing")
+    0u8
+}
+
+/// Entry point for `batuin daemon [--show-logs] <start|status|stop|restart>`.
+pub fn cmd_daemon(cfg: Config, args: [str]) -> u8 needs {
+    DaemonNative, SqliteNative, SodiumNative, SysNative, OpenSslNative,
+    std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns,
+} {
+    let show_logs = false
+    let force = false
+    let background = false
+    let sub = ""
+    let i: u64 = 2u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--show-logs" { show_logs = true }
+        else if a == "--force" || a == "-f" { force = true }
+        else if a == "--background" || a == "-d" { background = true }
+        else if a == "-h" || a == "--help" {
+            io_println("Usage: batuin daemon [--show-logs] <start|status|stop|restart>\n")
+            io_println("Commands:")
+            io_println("  start [--show-logs] [--force] [--background]  Start the daemon server")
+            io_println("  status                                        Show daemon status")
+            io_println("  stop                                          Stop the daemon gracefully")
+            io_println("  restart                                       Restart daemon in background")
+            return 0u8
+        }
+        else if !a.starts_with("-") && sub.len() == 0u64 { sub = a.clone() }
+        i += 1u64
+    }
+
+    let dcfg = load_daemon_config(cfg)
+    if sub.len() == 0u64 || sub == "start" {
+        if background {
+            return daemon_spawn_background(dcfg, force)
+        }
+        return daemon_run_foreground(cfg, dcfg, show_logs, force)
+    }
+    if sub == "status" {
+        let (running, pid, json_opt) = daemon_is_running(dcfg)
+        if !running {
+            io_println("Daemon status: stopped")
+            io_println("Socket: ${dcfg.socket_path}")
+            return 1u8
+        }
+        io_println("Daemon status: running")
+        if pid > 0i64 { io_println("PID: ${pid}") }
+        io_println("Socket: ${dcfg.socket_path}")
+        if json_opt is .Some(js) {
+            let parsed_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(js)?) } catch { _ => .None }
+            if parsed_opt is .Some(v) {
+                if v.get_view("uptime_s") is .Some(uv) {
+                    if uv.as_i64() is .Some(up) { io_println("Uptime: ${up}s") }
+                }
+                if v.get_view("history_count") is .Some(hv) {
+                    if hv.as_i64() is .Some(hc) { io_println("History count: ${hc}") }
+                }
+                if v.get_view("tail_subscribers") is .Some(tv) {
+                    if tv.as_i64() is .Some(tc) { io_println("Tail subscribers: ${tc}") }
+                }
+            }
+        }
+        return 0u8
+    }
+    if sub == "stop" {
+        return daemon_stop_impl(dcfg, false)
+    }
+    if sub == "restart" {
+        let _ = daemon_stop_impl(dcfg, true)
+        return daemon_spawn_background(dcfg, true)
+    }
+
+    std.sys.Stdio.eprintln("batuin daemon: unknown subcommand '${sub}' (expected start|status|stop|restart)")
+    2u8
+}
+
+priv fn format_tail_event_line(raw_json: str, style: str, tz_off: i64) -> str {
+    if style == "json" || style == "ndjson" { return raw_json.clone() }
+    let parsed_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(raw_json)?) } catch { _ => .None }
+    let .Some(v) = parsed_opt else { return raw_json.clone() }
+    let phase = match v.get_view("phase") { .Some(x) => x.as_str() ?? "event", .None => "event" }
+    let ts = match v.get_view("timestamp") { .Some(x) => x.as_i64() ?? 0i64, .None => 0i64 }
+    let exit_c = match v.get_view("exit") { .Some(x) => x.as_i64() ?? -1i64, .None => -1i64 }
+    let dur = match v.get_view("duration") { .Some(x) => x.as_i64() ?? -1i64, .None => -1i64 }
+    let cmd = match v.get_view("command") { .Some(x) => x.as_str() ?? "", .None => "" }
+    let cwd = match v.get_view("cwd") { .Some(x) => x.as_str() ?? "", .None => "" }
+    let ts_s = format_timestamp_ns(ts, tz_off)
+    let dur_s = format_duration_ns(dur)
+    "${ts_s}\t[${phase}]\texit=${exit_c}\t${dur_s}\t${cwd}\t${cmd}"
+}
+
+/// Entry point for `batuin history tail [--limit N] [--style plain|json|ndjson] [--socket PATH]`.
+pub fn cmd_history_tail(cfg: Config, args: [str]) -> u8 needs {
+    DaemonNative, SqliteNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio,
+} {
+    let limit: u64 = 0u64
+    let style = "plain"
+    let sock_override = ""
+    let poll_ms: i64 = 250i64
+    let start_idx: u64 = if args.len() >= 3u64 && args[1] == "history" && args[2] == "tail" { 3u64 } else { 2u64 }
+    let i = start_idx
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            io_println("Stream history events from the daemon (or local DB fallback) as they are received\n")
+            io_println("Usage: batuin history tail [--limit N] [--style plain|json|ndjson] [--socket PATH]")
+            return 0u8
+        }
+        if (a == "--limit" || a == "-l") && i + 1u64 < args.len() {
+            limit = try { std.num.parse_u64(args[i + 1u64])? } catch { _ => 0u64 }
+            i += 2u64
+            continue
+        }
+        if a == "--style" && i + 1u64 < args.len() {
+            style = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a == "--json" { style = "ndjson"; i += 1u64; continue }
+        if a == "--socket" && i + 1u64 < args.len() {
+            sock_override = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a == "--poll-ms" && i + 1u64 < args.len() {
+            poll_ms = try { std.num.parse_i64(args[i + 1u64])? } catch { _ => 250i64 }
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+
+    DaemonNative.install_signals()
+    let dcfg = load_daemon_config(cfg)
+    let sock = if sock_override.len() > 0u64 { sock_override } else { dcfg.socket_path.clone() }
+    let now_ns = sys_wall_time_ns()
+    let tz_off = resolve_tz_offset_secs(cfg.timezone, now_ns / 1_000_000_000i64)
+
+    // Prefer streaming from daemon Unix socket when available
+    let sp: [u8] = sock
+    let fd = DaemonNative.unix_connect(sp, 1000i32)
+    if fd >= 0i32 {
+        defer { let _ = DaemonNative.fd_close(fd) }
+        if daemon_fd_write_line(fd, "{\"op\":\"tail\"}", 1000i32) {
+            let (ack_rc, _) = daemon_fd_read_str_line(fd, 1000i32)
+            if ack_rc == 1i32 {
+                let seen: u64 = 0u64
+                while DaemonNative.should_stop() == 0i32 {
+                    let (rc, line) = daemon_fd_read_str_line(fd, 500i32)
+                    if rc == 1i32 && line.len() > 0u64 {
+                        io_println(format_tail_event_line(line, style, tz_off))
+                        seen += 1u64
+                        if limit > 0u64 && seen >= limit { break }
+                    } else if rc == 0i32 || rc == -1i32 {
+                        break
+                    }
+                }
+                return 0u8
+            }
+        }
+    }
+
+    // Standalone SQLite polling fallback when daemon is not running
+    let db = try { open_history_db(cfg.db_path, true)? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin history tail: ${message}")
+            return 1u8
+        },
+    }
+    defer db.close()
+
+    let last_ts: i64 = match (try { history_last(db)? } catch { _ => .None }) {
+        .Some(e) => e.timestamp,
+        .None => 0i64,
+    }
+    let emitted: u64 = 0u64
+    while DaemonNative.should_stop() == 0i32 {
+        let stmt_opt: Option<SqliteStmt> = try {
+            .Some(db.prepare(
+                "SELECT id, timestamp, duration, exit, command, cwd, session, hostname, deleted_at, author, intent, shell, author_kind
+                 FROM history WHERE deleted_at IS NULL AND timestamp > ?1 ORDER BY timestamp ASC LIMIT 64"
+            )?)
+        } catch { _ => .None }
+        if stmt_opt is .Some(stmt) {
+            defer stmt.finalize()
+            let ok = try { stmt.bind_i64(1i32, last_ts)?; true } catch { _ => false }
+            if ok {
+                while true {
+                    let has = try { stmt.step()? } catch { _ => false }
+                    if !has { break }
+                    let e = HistoryEntry {
+                        id: stmt.col_text(0i32),
+                        timestamp: stmt.col_i64(1i32),
+                        duration: stmt.col_i64(2i32),
+                        exit: stmt.col_i64(3i32),
+                        command: stmt.col_text(4i32),
+                        cwd: stmt.col_text(5i32),
+                        session: stmt.col_text(6i32),
+                        hostname: stmt.col_text(7i32),
+                        deleted_at: stmt.col_opt_i64(8i32),
+                        author: stmt.col_opt_text(9i32),
+                        intent: stmt.col_opt_text(10i32),
+                        shell: stmt.col_opt_text(11i32),
+                        author_kind: stmt.col_opt_i64(12i32),
+                    }
+                    if e.timestamp > last_ts { last_ts = e.timestamp }
+                    let phase = if e.duration >= 0i64 { "end" } else { "start" }
+                    let raw = daemon_encode_history_event_json(phase, e)
+                    io_println(format_tail_event_line(raw, style, tz_off))
+                    emitted += 1u64
+                    if limit > 0u64 && emitted >= limit { return 0u8 }
+                }
+            }
+        }
+        DaemonNative.sleep_ms(if poll_ms > 0i64 { poll_ms } else { 250i64 })
+    }
+    0u8
+}
