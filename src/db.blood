@@ -408,6 +408,53 @@ pub fn history_count(db: SqliteDb) -> i64 needs { SqliteNative } fails { SqliteE
     if stmt.step()? { stmt.col_i64(0i32) } else { 0i64 }
 }
 
+pub fn history_count_all(db: SqliteDb) -> u64 needs { SqliteNative } fails { SqliteError } {
+    let stmt = db.prepare("SELECT COUNT(*) FROM history WHERE deleted_at IS NULL")?
+    defer stmt.finalize()
+    if stmt.step()? {
+        let c = stmt.col_i64(0i32)
+        if c > 0i64 { c.to_u64() } else { 0u64 }
+    } else {
+        0u64
+    }
+}
+
+pub fn history_runs_for_command(db: SqliteDb, command: str, limit: u64) -> Vec<HistoryEntry> needs { SqliteNative } fails { SqliteError } {
+    let sql = std.bytes.Bytes.with_capacity(256u64)
+    sql.push_str("SELECT id, timestamp, duration, exit, command, cwd, session, hostname, deleted_at, author, intent, shell, author_kind FROM history WHERE deleted_at IS NULL AND command = ?1 ORDER BY timestamp DESC")
+    if limit > 0u64 {
+        sql.push_str(" LIMIT ")
+        sql.push_u64(limit)
+    }
+    let sql_str = try { sql.to_str()? } catch { std.Malformed { .. } => "" }
+    let stmt = db.prepare(sql_str)?
+    defer stmt.finalize()
+    stmt.bind_text(1i32, command)?
+    let out: Vec<HistoryEntry> = []
+    while stmt.step()? {
+        out.push(read_history_row(stmt))
+    }
+    out
+}
+
+pub fn history_runs_for_session(db: SqliteDb, session: str, limit: u64) -> Vec<HistoryEntry> needs { SqliteNative } fails { SqliteError } {
+    let sql = std.bytes.Bytes.with_capacity(256u64)
+    sql.push_str("SELECT id, timestamp, duration, exit, command, cwd, session, hostname, deleted_at, author, intent, shell, author_kind FROM history WHERE deleted_at IS NULL AND session = ?1 ORDER BY timestamp DESC")
+    if limit > 0u64 {
+        sql.push_str(" LIMIT ")
+        sql.push_u64(limit)
+    }
+    let sql_str = try { sql.to_str()? } catch { std.Malformed { .. } => "" }
+    let stmt = db.prepare(sql_str)?
+    defer stmt.finalize()
+    stmt.bind_text(1i32, session)?
+    let out: Vec<HistoryEntry> = []
+    while stmt.step()? {
+        out.push(read_history_row(stmt))
+    }
+    out
+}
+
 pub fn history_list(
     db: SqliteDb,
     cwd_opt: Option<str>,

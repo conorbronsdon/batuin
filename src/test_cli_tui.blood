@@ -160,9 +160,12 @@ test "cli_tui: TUI vim modes, Alt+1..9, Ctrl+O inspector, Ctrl+Y copy, invert & 
         st.configure(KeymapMode.VimInsert, true, "full", db_path)
 
         let app = tui.TestApp.new<TuiMsg>(100u16, 22u16)
+        app.rt.set_theme(tui.Theme {})
         let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
         assert app.contains("Batuin v0.1.0")
-        assert app.contains("VIM-I")
+        // Atuin 18.24.5 does NOT render a custom [VIM-I]/[VIM-N] badge in the header
+        assert !app.contains("VIM-I")
+        assert !app.contains("VIM-N")
         assert app.contains("Search")
         assert app.contains("GLOBAL")
         assert app.contains("blood test --show-output")
@@ -588,6 +591,7 @@ test "cli_tui: TUI scroll_top tracking (normal & inverted), Alt+1..9 on scrolled
                 base_ts + 30_000_000_000i64, 0i64, true, "return-original",
             )
             st.configure(KeymapMode.VimNormal, inv, "compact", db_path)
+            st.scroll_context_lines = 0u64
             // Resize terminal to 9 rows -> compact: header(1) + tabs(1) + prompt(1) + preview(1) = 4 chrome => visible_rows = 5
             let _ = handle_tui_event(mut st, terminal.Event.Resize { cols: 80u32, rows: 9u32, width: 0u32, height: 0u32, inband: false })
             assert st.visible_rows == 5u64
@@ -773,5 +777,385 @@ test "cli_tui: setup (isolated TempDir), semver comparison, and GitHub release J
         assert cfg_txt.contains("https://sync.example.com")
         let db_exists = try { std.sys.Fs.exists("${root}/data/history.db")? } catch { _ => false }
         assert db_exists
+    }
+}
+
+// ---------- 8. Track 1: 9-Item 100% Visual & Interactive TUI Parity with Atuin 18.24.5 ----------
+
+test "cli_tui: Track 1 (1,6,7) visible hardware cursor, Ctrl+S search badge, VimNormal reverse without [VIM-N]/pipe" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-t1a")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = "${std.r#test.TempDir.path(td)}/history.db"
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db(db_path, false)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { assert false; return }
+        defer db.close()
+
+        let base_ts: i64 = 1_750_000_000_000_000_000i64
+        let cmds: [str; 3] = ["git status", "echo hello", "cargo test"]
+        for i in 0u64..3u64 {
+            let e = HistoryEntry {
+                id: "t1a_${i}", timestamp: base_ts + (i.to_i64() * 1_000_000_000i64),
+                duration: 12_000_000i64, exit: 0i64, command: cmds[i].clone(),
+                cwd: "/proj", session: "s1", hostname: "box:u",
+                deleted_at: .None, author: .Some("u"), intent: .None, shell: .Some("zsh"), author_kind: .None,
+            }
+            let _ = try { history_save(db, e)? } catch { _ => assert false }
+        }
+        let table = try { history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, true, 0u64)? } catch { _ => HistoryTable.empty() }
+        let st = BatuinTuiState.new(
+            move table, "", FilterMode.Global, SearchMode.Fuzzy,
+            "box:u", "s1", "/proj", "", false,
+            base_ts + 10_000_000_000i64, 0i64, true, "return-original",
+        )
+        st.configure(KeymapMode.Emacs, false, "full", db_path)
+
+        let app = tui.TestApp.new<TuiMsg>(80u16, 20u16)
+        app.rt.set_theme(tui.Theme {})
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        // 1. Visible hardware cursor at col 21 + 0 on prompt row (row 18 in 20-row full box)
+        assert app.rt.grid.cursor_visible
+        assert app.rt.grid.cursor_col == 21u64
+        assert app.rt.grid.cursor_row == 18u64
+        assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
+        // Transparent background on prompt cells
+        let p_sty = terminal.cell_style(app.rt.grid, 21u64, 18u64)
+        assert p_sty.bg == terminal.Color.Default
+
+        // Typing "ec" moves cursor to col 21 + 2 = 23
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 101u32, mods: 0u8, kind: terminal.KEY_PRESS })
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 99u32, mods: 0u8, kind: terminal.KEY_PRESS })
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert app.rt.grid.cursor_visible
+        assert app.rt.grid.cursor_col == 23u64
+        assert app.rt.grid.cursor_row == 18u64
+
+        // Clear query and open Inspect -> cursor must become hidden!
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 117u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 111u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert st.show_inspector
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert !app.rt.grid.cursor_visible
+        assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
+
+        // Close Inspect -> cursor becomes visible again at col 21!
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS })
+        assert !st.show_inspector
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert app.rt.grid.cursor_visible
+        assert app.rt.grid.cursor_col == 21u64
+
+        // 6. Ctrl+S cycles search mode and displays exact `[ SRCH: ... ]` badges; Ctrl+R returns to filter badge
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 115u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert st.search_mode == SearchMode.Prefix
+        assert st.show_search_mode_badge
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert app.contains("[ SRCH:  PREFIX  ]")
+
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 115u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert app.contains("[ SRCH: FULLTEXT ]")
+
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 115u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert app.contains("[ SRCH:   SKIM   ]")
+
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 115u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert app.contains("[ SRCH:  DAEMON  ]")
+
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 115u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert app.contains("[ SRCH:   FUZZY  ]")
+
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 114u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert !st.show_search_mode_badge
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert app.contains("[      HOST      ]")
+
+        // 7. Vim Normal mode: no [VIM-N], no custom │ in prompt, full-width reverse=true on selected row
+        st.keymap_mode = KeymapMode.VimNormal
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert !app.contains("[VIM-N]")
+        assert !app.row(18u64).contains("│ ")
+        // Selected row is row 16 (just above divider row 17 and prompt row 18)
+        let sel_row_y: u64 = 16u64
+        for col in 2u64..78u64 {
+            let cs = terminal.cell_style(app.rt.grid, col, sel_row_y)
+            assert (cs.attr.bits & ui.tokens.ATTR_REVERSE) != 0u16
+        }
+        // Check semantic foreground preserved on marker/duration/rel/cmd
+        let dur_sty = terminal.cell_style(app.rt.grid, 8u64, sel_row_y)
+        assert dur_sty.fg == terminal.Color.Palette { idx: 2u8 }
+        let rel_sty = terminal.cell_style(app.rt.grid, 18u64, sel_row_y)
+        assert rel_sty.fg == terminal.Color.Palette { idx: 4u8 }
+        let cmd_sty = terminal.cell_style(app.rt.grid, 21u64, sel_row_y)
+        assert cmd_sty.fg == terminal.Color.Palette { idx: 1u8 }
+    }
+}
+
+test "cli_tui: Track 1 (2,5,8) past-only 1..9 shortcuts, palette(3) match highlight, ^J carets & full-width truncation" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-t1b")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = "${std.r#test.TempDir.path(td)}/history.db"
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db(db_path, false)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { assert false; return }
+        defer db.close()
+
+        let base_ts: i64 = 1_750_000_000_000_000_000i64
+        let long_cmd = "cargo test --workspace --all-targets --release -- --nocapture --test-threads=4 && echo done_ok_end"
+        let multi_cmd = "printf 'line1\\nline2'\necho second_line"
+        let cmds: [str; 5] = [
+            "echo oldest_zero",
+            multi_cmd,
+            long_cmd,
+            "echo third_item",
+            "echo newest_item",
+        ]
+        for i in 0u64..5u64 {
+            let e = HistoryEntry {
+                id: "t1b_${i}", timestamp: base_ts + (i.to_i64() * 1_000_000_000i64),
+                duration: 5_000_000i64, exit: 0i64, command: cmds[i].clone(),
+                cwd: "/proj", session: "s1", hostname: "box:u",
+                deleted_at: .None, author: .Some("u"), intent: .None, shell: .Some("zsh"), author_kind: .None,
+            }
+            let _ = try { history_save(db, e)? } catch { _ => assert false }
+        }
+        let table = try { history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, true, 0u64)? } catch { _ => HistoryTable.empty() }
+        let st = BatuinTuiState.new(
+            move table, "", FilterMode.Global, SearchMode.Fuzzy,
+            "box:u", "s1", "/proj", "", false,
+            base_ts + 20_000_000_000i64, 0i64, false, "return-original",
+        )
+        st.configure(KeymapMode.Emacs, false, "full", db_path)
+
+        let app = tui.TestApp.new<TuiMsg>(80u16, 20u16)
+        app.rt.set_theme(tui.Theme {})
+
+        // Move up twice so selected = 2 (long_cmd); hits 0 & 1 are NEWER, hits 3 & 4 are OLDER
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: terminal.KEY_UP, mods: 0u8, kind: terminal.KEY_PRESS })
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: terminal.KEY_UP, mods: 0u8, kind: terminal.KEY_PRESS })
+        assert st.selected == 2u64
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
+
+        // 2. Older rows above `>` (rows 13, 12 -> hits 3, 4) show ` 1 ` and ` 2 `;
+        //    newer rows below `>` (rows 15, 16 -> hits 1, 0) MUST show `   ` (NO numbers!)
+        assert app.row(12u64).contains("│ 2 ")
+        assert app.row(13u64).contains("│ 1 ")
+        assert app.row(14u64).contains("│ > ")
+        assert app.row(15u64).contains("│   ") && !app.row(15u64).contains("│ 1 ")
+        assert app.row(16u64).contains("│   ") && !app.row(16u64).contains("│ 2 ")
+
+        // 8a. Full-width truncation: row 14 (long_cmd) fills right up to right border `│` (col 77 is non-space, col 78 is `│`)
+        let row14_txt = app.row(14u64)
+        assert row14_txt.contains("…")
+        assert terminal.cell_text(app.rt.grid, 78u64, 14u64) == "│"
+        assert terminal.cell_text(app.rt.grid, 77u64, 14u64) != " "
+
+        // 8b. Multiline `\n` renders as literal `^J` in palette(3) (yellow) on row 13 (multi_cmd)
+        let row13_txt = app.row(13u64)
+        assert row13_txt.contains("^Jecho")
+        let caret_col_opt: Option<u64> = .None
+        for c in 21u64..77u64 {
+            if terminal.cell_text(app.rt.grid, c, 13u64) == "^" && terminal.cell_text(app.rt.grid, c + 1u64, 13u64) == "J" {
+                caret_col_opt = .Some(c)
+                break
+            }
+        }
+        assert caret_col_opt.is_some()
+        if caret_col_opt is .Some(cc) {
+            let cs_caret = terminal.cell_style(app.rt.grid, cc, 13u64)
+            assert cs_caret.fg == terminal.Color.Palette { idx: 3u8 }
+            let cs_j = terminal.cell_style(app.rt.grid, cc + 1u64, 13u64)
+            assert cs_j.fg == terminal.Color.Palette { idx: 3u8 }
+        }
+
+        // show_numeric_shortcuts = false hides 1..9 while preserving ` > `
+        st.show_numeric_shortcuts = false
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert app.row(14u64).contains("│ > ")
+        assert !app.row(13u64).contains("│ 1 ")
+        st.show_numeric_shortcuts = true
+
+        // 5. Search match highlight: palette(3), underline=false, bold=true ONLY on selected row
+        st.query = "echo"
+        st.cursor = 4u64
+        st.requery()
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        // Selected hit (row 16) starts with "echo" at col 21 -> palette(3), bold=true, underline=false
+        let sel_m = terminal.cell_style(app.rt.grid, 21u64, 16u64)
+        assert sel_m.fg == terminal.Color.Palette { idx: 3u8 }
+        assert (sel_m.attr.bits & ui.tokens.ATTR_BOLD) != 0u16
+        assert (sel_m.attr.bits & ui.tokens.ATTR_UNDERLINE) == 0u16
+        // Unselected hit (row 15) starts with "echo" at col 21 -> palette(3), bold=false, underline=false
+        let unsel_m = terminal.cell_style(app.rt.grid, 21u64, 15u64)
+        assert unsel_m.fg == terminal.Color.Palette { idx: 3u8 }
+        assert (unsel_m.attr.bits & ui.tokens.ATTR_BOLD) == 0u16
+        assert (unsel_m.attr.bits & ui.tokens.ATTR_UNDERLINE) == 0u16
+
+        // ctrl_n_shortcuts = true allows Ctrl+1 quick-select
+        st.ctrl_n_shortcuts = true
+        let expected_c1 = st.table.cmd_str(st.hits[1u64].row)
+        let act_c1 = handle_tui_event(mut st, terminal.Event.Key { code: 49u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert act_c1 == tui.Action.Quit
+        match st.outcome {
+            TuiOutcome.Execute { cmd } => assert cmd == expected_c1,
+            _ => assert false,
+        }
+    }
+}
+
+test "cli_tui: Track 1 (3,4,9) Inspect r/s/t + multi-run + output.db + history_count_all + echo ranking" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-t1c")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let db_path = "${root}/history.db"
+        let odb_path = "${root}/output.db"
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db(db_path, false)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { assert false; return }
+        defer db.close()
+
+        let base_ts: i64 = 1_750_000_000_000_000_000i64
+        // 5 raw DB rows (with 2 duplicate runs of `git status` -> 4 deduplicated rows!)
+        let entries: [HistoryEntry; 5] = [
+            HistoryEntry { id: "r1", timestamp: base_ts, duration: 10_000_000i64, exit: 0i64, command: "git status", cwd: "/repo/a", session: "sess1", hostname: "box:alice", deleted_at: .None, author: .Some("alice"), intent: .None, shell: .Some("zsh"), author_kind: .None },
+            HistoryEntry { id: "r2", timestamp: base_ts + 1_000_000_000i64, duration: 30_000_000i64, exit: 1i64, command: "git status", cwd: "/repo/b", session: "sess1", hostname: "box:alice", deleted_at: .None, author: .Some("alice"), intent: .None, shell: .Some("zsh"), author_kind: .None },
+            HistoryEntry { id: "r3", timestamp: base_ts + 2_000_000_000i64, duration: 20_000_000i64, exit: 0i64, command: "printf 'line1\\nline2'\necho second_line", cwd: "/repo/a", session: "sess1", hostname: "box:alice", deleted_at: .None, author: .Some("alice"), intent: .None, shell: .Some("zsh"), author_kind: .None },
+            HistoryEntry { id: "r4", timestamp: base_ts + 3_000_000_000i64, duration: 40_000_000i64, exit: 0i64, command: "cargo test --workspace --all-targets --release --locked --offline --color=always -- --nocapture --test-threads=4 && echo finished_long_build", cwd: "/repo/a", session: "sess2", hostname: "box:alice", deleted_at: .None, author: .Some("alice"), intent: .None, shell: .Some("zsh"), author_kind: .None },
+            HistoryEntry { id: "r5", timestamp: base_ts + 4_000_000_000i64, duration: 5_000_000i64, exit: 0i64, command: "ls -la", cwd: "/repo/a", session: "sess1", hostname: "box:alice", deleted_at: .None, author: .Some("alice"), intent: .None, shell: .Some("zsh"), author_kind: .None },
+        ]
+        for e in entries {
+            let _ = try { history_save(db, e)? } catch { _ => assert false }
+        }
+
+        // Seed captured output in output.db for run r2
+        let odb_opt: Option<SqliteDb> = try { .Some(open_output_db(odb_path, false)?) } catch { _ => .None }
+        if odb_opt is .Some(odb) {
+            let cap = CapturedOutput {
+                id: "cap_r2", history_id: "r2", command: "git status", cwd: "/repo/b",
+                exit_code: 1i64, timestamp: base_ts + 1_000_000_000i64,
+                output: "fatal: not a git repository\nline two output", byte_len: 43i64,
+            }
+            let _ = try { output_save(odb, cap)? } catch { _ => assert false }
+            odb.close()
+        }
+
+        // 4. history_count_all returns raw DB count (5), whereas deduplicated table has 4 rows
+        let raw_cnt = try { history_count_all(db)? } catch { _ => 0u64 }
+        assert raw_cnt == 5u64
+        let runs_gs = try { history_runs_for_command(db, "git status", 200u64)? } catch { _ => [] }
+        assert runs_gs.len() == 2u64
+        assert runs_gs[0].id == "r2" && runs_gs[1].id == "r1"
+        let sess1_runs = try { history_runs_for_session(db, "sess1", 200u64)? } catch { _ => [] }
+        assert sess1_runs.len() == 4u64
+
+        let table = try { history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, true, 0u64)? } catch { _ => HistoryTable.empty() }
+        assert table.rows == 4u64
+
+        // 9. Search ranking quality: "echo" ranks concise multiline command above 140-char cargo command
+        let eng = SearchEngine.new()
+        let echo_hits = eng.search_table(table, "echo", SearchMode.Fuzzy, FilterMode.Global, "", "", "", "", 10u64)
+        assert echo_hits.len() == 2u64
+        assert table.cmd_str(echo_hits[0].row).starts_with("printf")
+
+        let st = BatuinTuiState.new(
+            move table, "", FilterMode.Global, SearchMode.Fuzzy,
+            "box:alice", "sess1", "/repo/a", "", false,
+            base_ts + 10_000_000_000i64, 0i64, true, "return-original",
+        )
+        st.configure(KeymapMode.Emacs, false, "full", db_path)
+        st.total_history_count = raw_cnt
+        st.output_db_path = odb_path
+
+        let app = tui.TestApp.new<TuiMsg>(100u16, 22u16)
+        app.rt.set_theme(tui.Theme {})
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        // Header shows raw DB count 5, NOT dedup count 4!
+        assert app.contains("history count: 5")
+
+        // Select `git status` (hit index 3: newest is r5=ls, r4=cargo, r3=printf, r2=git status)
+        for _k in 0u64..3u64 {
+            let _ = handle_tui_event(mut st, terminal.Event.Key { code: terminal.KEY_UP, mods: 0u8, kind: terminal.KEY_PRESS })
+        }
+        assert st.table.cmd_str(st.hits[st.selected].row) == "git status"
+
+        // 3. Open Inspect (Ctrl+O) and load multi-run DB data
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 111u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert st.show_inspector
+        tui_load_inspector_data(mut st)
+        assert st.inspect_runs.len() == 2u64
+        assert st.inspect_session.len() == 4u64
+
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert app.contains("[r] Runs")
+        assert app.contains("/repo/b")
+        assert app.contains("/repo/a")
+        assert app.contains("Selected run")
+        assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
+
+        // Pressing Down in Runs moves inspect_selected to second run (r1, /repo/a) without changing Search selected/query
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0u8, kind: terminal.KEY_PRESS })
+        assert st.inspect_selected == 1u64
+        assert st.query == ""
+        // Move back up to r2 and press Enter -> open output.db captured output
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: terminal.KEY_UP, mods: 0u8, kind: terminal.KEY_PRESS })
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS })
+        assert st.inspect_wants_output
+        tui_load_inspector_output(mut st)
+        assert st.inspect_output_view.is_some()
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert app.contains("fatal: not a git repository")
+        assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
+
+        // Esc closes output overlay back to Inspect (NOT Search!)
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS })
+        assert st.inspect_output_view.is_none()
+        assert st.show_inspector
+
+        // Press 's' -> Session sub-tab (must NOT type 's' into query!)
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 115u32, mods: 0u8, kind: terminal.KEY_PRESS })
+        assert st.inspect_tab == InspectTab.Session
+        assert st.query == ""
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert app.contains("╭ Session ")
+        assert app.contains("ls -la")
+        assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
+
+        // Press 't' -> Stats sub-tab (Total runs 2, Success rate 50.0%, Avg runtime 20ms)
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 116u32, mods: 0u8, kind: terminal.KEY_PRESS })
+        assert st.inspect_tab == InspectTab.Stats
+        assert st.query == ""
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert app.contains("Total runs  2")
+        assert app.contains("Success rate¹  50.0%")
+        assert app.contains("Avg runtime  20ms")
+        assert app.contains("¹ Known exits only")
+        assert app.contains("<r>: runs, <s>: session, <esc>: search")
+        assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
+
+        // Press 'r' -> Runs sub-tab, then Ctrl+D deletes selected run (r2) from inspect_runs
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 114u32, mods: 0u8, kind: terminal.KEY_PRESS })
+        assert st.inspect_tab == InspectTab.Runs
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 100u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert st.inspect_runs.len() == 1u64
+        assert st.deleted_ids.len() == 1u64 && st.deleted_ids[0] == "r2"
+        assert st.total_history_count == 4u64
+
+        // Tab in Inspect exits TUI with TuiOutcome.Edit for the selected run
+        let act_tab = handle_tui_event(mut st, terminal.Event.Key { code: terminal.KEY_TAB, mods: 0u8, kind: terminal.KEY_PRESS })
+        assert act_tab == tui.Action.Quit
+        match st.outcome {
+            TuiOutcome.Edit { cmd } => assert cmd == "git status",
+            _ => assert false,
+        }
     }
 }

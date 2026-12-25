@@ -311,6 +311,38 @@ pub fn compute_match_positions(
     uniq
 }
 
+@inline
+priv fn is_cmd_word_sep(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+        || b == ';' || b == '&' || b == '|' || b == '/'
+        || b == '(' || b == ')' || b == '"' || b == '\'' || b == '='
+}
+
+/// Adjusts a fuzzy score with a gentle compactness & word-boundary preference so concise
+/// commands containing the query as an exact word rank above long commands where the term
+/// appears late, while preserving recency ties when commands have equivalent match quality.
+priv fn rank_fuzzy_score(raw_score: i64, cmd: [u8], needle: [u8], sensitive: bool, single_term: bool) -> i64 {
+    let len_pen = (cmd.len() / 4u64).to_i64()
+    let capped_len_pen = if len_pen > 64i64 { 64i64 } else { len_pen }
+    let word_bonus: i64 = 0i64
+    let pos_pen: i64 = 0i64
+    if single_term && needle.len() > 0u64 {
+        if bytes_contains_smart(cmd, needle, sensitive) is .Some(pos) {
+            let end_pos = pos + needle.len()
+            let left_ok = pos == 0u64 || is_cmd_word_sep(cmd[pos - 1u64])
+            let right_ok = end_pos >= cmd.len() || is_cmd_word_sep(cmd[end_pos])
+            if left_ok && right_ok {
+                word_bonus = if pos == 0u64 { 24i64 } else { 16i64 }
+            } else if left_ok {
+                word_bonus = 8i64
+            }
+            let pp = (pos / 16u64).to_i64()
+            pos_pen = if pp > 16i64 { 16i64 } else { pp }
+        }
+    }
+    raw_score * 2i64 + word_bonus - capped_len_pen - pos_pen
+}
+
 priv fn hit_better(a: SearchHit, b: SearchHit) -> bool {
     if a.score != b.score { return a.score > b.score }
     a.row < b.row
@@ -470,14 +502,19 @@ pub fn SearchEngine.search_table(
         }
 
         let .Some(raw_score) = score_opt else { continue }
+        let final_score = if fuzzy_mode {
+            rank_fuzzy_score(raw_score, cmd, single_needle, sensitive, single_fuzzy_fast)
+        } else {
+            raw_score
+        }
 
         if !use_topk {
-            hits.push(SearchHit { row: i, score: raw_score })
+            hits.push(SearchHit { row: i, score: final_score })
             if (mode == SearchMode.Prefix || mode == SearchMode.Fulltext) && limit > 0u64 && hits.len() >= limit {
                 break
             }
         } else {
-            let h = SearchHit { row: i, score: raw_score }
+            let h = SearchHit { row: i, score: final_score }
             if hits.len() < limit {
                 hits.push(h)
                 sift_up_worst(mut hits, hits.len() - 1u64)
