@@ -353,6 +353,46 @@ int32_t batuin_daemon_unlink(const uint8_t *path, size_t path_len) {
     return -e;
 }
 
+int32_t batuin_daemon_file_mtime_size(
+    const uint8_t *path,
+    size_t path_len,
+    int64_t *out_mtime_ns,
+    int64_t *out_size
+) {
+    if (out_mtime_ns) *out_mtime_ns = 0;
+    if (out_size) *out_size = 0;
+    if (!path || path_len == 0) return -EINVAL;
+    char *cpath = dup_cstr(path, path_len);
+    if (!cpath) return -ENOMEM;
+
+    struct stat st;
+    int rc = stat(cpath, &st);
+    int e = errno;
+    free(cpath);
+    if (rc != 0) {
+        return -e;
+    }
+
+    int64_t mtime_ns = 0;
+#if defined(__APPLE__)
+    mtime_ns = (int64_t)st.st_mtimespec.tv_sec * 1000000000LL + (int64_t)st.st_mtimespec.tv_nsec;
+#else
+    mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + (int64_t)st.st_mtim.tv_nsec;
+#endif
+    if (out_mtime_ns) *out_mtime_ns = mtime_ns;
+    if (out_size) *out_size = (int64_t)st.st_size;
+    return 0;
+}
+
+int32_t batuin_file_mtime_size(
+    const uint8_t *path,
+    size_t path_len,
+    int64_t *out_mtime_ns,
+    int64_t *out_size
+) {
+    return batuin_daemon_file_mtime_size(path, path_len, out_mtime_ns, out_size);
+}
+
 /* ---------- Stdin Helpers (for MCP stdio, threads push, agent hooks) ---------- */
 
 int32_t batuin_daemon_stdin_read_line(uint8_t *dst, size_t cap, uint64_t *out_len) {
@@ -911,6 +951,300 @@ int32_t batuin_daemon_pty_run(
             *out_exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : (128 + WTERMSIG(st));
         }
     }
+    return 0;
+}
+
+typedef struct BatuinPtySession {
+    int master_fd;
+    pid_t child;
+    int stdin_is_tty;
+    int have_termios;
+    struct termios saved_termios;
+    int have_ws;
+    struct sigaction old_winch;
+    int stdin_open;
+    int debug_markers;
+    int exited;
+    int exit_code;
+} BatuinPtySession;
+
+static void pty_write_stdout_maybe_debug(const uint8_t *buf, size_t n, int debug_markers) {
+    if (n == 0) return;
+    if (debug_markers) {
+        const char *needle = "\x1b]18188735;";
+        size_t nlen = strlen(needle);
+        size_t pos = 0;
+        while (pos < n) {
+            if (pos + nlen <= n && memcmp(buf + pos, needle, nlen) == 0) {
+                const char *tag = "[OSC:18188735]";
+                write_best_effort(STDOUT_FILENO, (const uint8_t *)tag, strlen(tag));
+            }
+            write_best_effort(STDOUT_FILENO, buf + pos, 1);
+            pos++;
+        }
+    } else {
+        write_best_effort(STDOUT_FILENO, buf, n);
+    }
+}
+
+void *batuin_daemon_pty_start(
+    const uint8_t *argv_nul,
+    size_t argv_len,
+    int32_t debug_markers,
+    int32_t *out_rc
+) {
+    if (out_rc) *out_rc = 0;
+    char *backing = NULL;
+    char **argv = split_nul_argv(argv_nul, argv_len, &backing);
+    if (!argv) {
+        if (out_rc) *out_rc = -EINVAL;
+        return NULL;
+    }
+
+    int master_fd = posix_openpt(O_RDWR | O_NOCTTY);
+    if (master_fd < 0) {
+        if (out_rc) *out_rc = -errno;
+        free(argv);
+        free(backing);
+        return NULL;
+    }
+    if (grantpt(master_fd) != 0 || unlockpt(master_fd) != 0) {
+        if (out_rc) *out_rc = -errno;
+        close(master_fd);
+        free(argv);
+        free(backing);
+        return NULL;
+    }
+    const char *slave_name = ptsname(master_fd);
+    if (!slave_name) {
+        if (out_rc) *out_rc = -errno;
+        close(master_fd);
+        free(argv);
+        free(backing);
+        return NULL;
+    }
+    char slave_copy[256];
+    strncpy(slave_copy, slave_name, sizeof(slave_copy) - 1);
+    slave_copy[sizeof(slave_copy) - 1] = '\0';
+
+    BatuinPtySession *sess = (BatuinPtySession *)calloc(1, sizeof(BatuinPtySession));
+    if (!sess) {
+        if (out_rc) *out_rc = -ENOMEM;
+        close(master_fd);
+        free(argv);
+        free(backing);
+        return NULL;
+    }
+    sess->master_fd = master_fd;
+    sess->child = -1;
+    sess->stdin_is_tty = isatty(STDIN_FILENO);
+    sess->stdin_open = 1;
+    sess->debug_markers = debug_markers != 0 ? 1 : 0;
+    sess->exit_code = 1;
+
+    struct winsize ws;
+    if (sess->stdin_is_tty) {
+        if (tcgetattr(STDIN_FILENO, &sess->saved_termios) == 0) {
+            sess->have_termios = 1;
+        }
+        if (ioctl(STDIN_FILENO, TIOCGWINSZ, &ws) == 0) {
+            sess->have_ws = 1;
+            (void)ioctl(master_fd, TIOCSWINSZ, &ws);
+        }
+    }
+
+    pid_t child = fork();
+    if (child < 0) {
+        if (out_rc) *out_rc = -errno;
+        close(master_fd);
+        free(sess);
+        free(argv);
+        free(backing);
+        return NULL;
+    }
+
+    if (child == 0) {
+        close(master_fd);
+        (void)setsid();
+        int slave_fd = open(slave_copy, O_RDWR);
+        if (slave_fd < 0) _exit(126);
+#ifdef TIOCSCTTY
+        (void)ioctl(slave_fd, TIOCSCTTY, 0);
+#endif
+        if (sess->have_ws) {
+            (void)ioctl(slave_fd, TIOCSWINSZ, &ws);
+        }
+        (void)dup2(slave_fd, STDIN_FILENO);
+        (void)dup2(slave_fd, STDOUT_FILENO);
+        (void)dup2(slave_fd, STDERR_FILENO);
+        if (slave_fd > STDERR_FILENO) close(slave_fd);
+
+        (void)setenv("ATUIN_PTY_PROXY", "1", 1);
+        (void)setenv("BATUIN_PTY_PROXY", "1", 1);
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+
+    free(argv);
+    free(backing);
+    sess->child = child;
+
+    if (sess->have_termios) {
+        struct termios raw = sess->saved_termios;
+        set_termios_raw(&raw);
+        (void)tcsetattr(STDIN_FILENO, TCSANOW, &raw);
+    }
+
+    struct sigaction sa_winch;
+    memset(&sa_winch, 0, sizeof(sa_winch));
+    sa_winch.sa_handler = pty_sig_winch;
+    sigemptyset(&sa_winch.sa_mask);
+    g_pty_winch_flag = 0;
+    (void)sigaction(SIGWINCH, &sa_winch, &sess->old_winch);
+
+    return (void *)sess;
+}
+
+/*
+ * Advances the streaming PTY proxy by one poll step.
+ * Forwards stdin -> child PTY and child PTY -> stdout in real time, copying read
+ * bytes into `out_buf` so the Blood caller can parse OSC 18188735 markers and
+ * index completed commands into output.db while the shell is still running.
+ *
+ * Returns:
+ *   1 = chunk read from PTY into out_buf (*out_len > 0)
+ *   0 = timeout / stdin forwarded only (shell still running)
+ *   2 = child exited / PTY EOF
+ *  -1 = invalid handle or error
+ */
+int32_t batuin_daemon_pty_step(
+    void *handle,
+    uint8_t *out_buf,
+    size_t out_cap,
+    int32_t timeout_ms,
+    uint64_t *out_len
+) {
+    if (out_len) *out_len = 0;
+    if (!handle) return -1;
+    BatuinPtySession *sess = (BatuinPtySession *)handle;
+    if (sess->exited) return 2;
+
+    if (g_pty_winch_flag) {
+        g_pty_winch_flag = 0;
+        struct winsize ws;
+        if (sess->stdin_is_tty && ioctl(STDIN_FILENO, TIOCGWINSZ, &ws) == 0) {
+            (void)ioctl(sess->master_fd, TIOCSWINSZ, &ws);
+        }
+    }
+
+    struct pollfd fds[2];
+    nfds_t nfds = 0;
+    fds[nfds].fd = sess->master_fd;
+    fds[nfds].events = POLLIN;
+    fds[nfds].revents = 0;
+    nfds++;
+
+    int stdin_idx = -1;
+    if (sess->stdin_open) {
+        stdin_idx = (int)nfds;
+        fds[nfds].fd = STDIN_FILENO;
+        fds[nfds].events = POLLIN;
+        fds[nfds].revents = 0;
+        nfds++;
+    }
+
+    int eff_timeout = timeout_ms > 0 ? timeout_ms : 50;
+    int prc = poll(fds, nfds, eff_timeout);
+    if (prc < 0) {
+        if (errno == EINTR) return 0;
+        sess->exited = 1;
+        return 2;
+    }
+
+    if (prc == 0) {
+        if (sess->child > 0) {
+            int st = 0;
+            if (waitpid(sess->child, &st, WNOHANG) == sess->child) {
+                sess->exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : (128 + WTERMSIG(st));
+                sess->child = -1;
+                /* Drain any immediately readable trailing bytes before reporting exit */
+                struct pollfd mp;
+                mp.fd = sess->master_fd;
+                mp.events = POLLIN;
+                mp.revents = 0;
+                if (poll(&mp, 1, 0) > 0 && (mp.revents & POLLIN)) {
+                    size_t req = out_cap > 0 && out_cap < 4096 ? out_cap : 4096;
+                    uint8_t local_buf[4096];
+                    uint8_t *dst = (out_buf && out_cap > 0) ? out_buf : local_buf;
+                    ssize_t n = read(sess->master_fd, dst, req);
+                    if (n > 0) {
+                        pty_write_stdout_maybe_debug(dst, (size_t)n, sess->debug_markers);
+                        if (out_len) *out_len = (uint64_t)n;
+                        return 1;
+                    }
+                }
+                sess->exited = 1;
+                return 2;
+            }
+        }
+        return 0;
+    }
+
+    if (stdin_idx >= 0 && (fds[stdin_idx].revents & POLLIN)) {
+        uint8_t inbuf[4096];
+        ssize_t n = read(STDIN_FILENO, inbuf, sizeof(inbuf));
+        if (n <= 0) {
+            sess->stdin_open = 0;
+        } else {
+            write_best_effort(sess->master_fd, inbuf, (size_t)n);
+        }
+    }
+    if (stdin_idx >= 0 && (fds[stdin_idx].revents & (POLLHUP | POLLERR | POLLNVAL))) {
+        sess->stdin_open = 0;
+    }
+
+    if (fds[0].revents & (POLLIN | POLLHUP)) {
+        size_t req = out_cap > 0 && out_cap < 4096 ? out_cap : 4096;
+        uint8_t local_buf[4096];
+        uint8_t *dst = (out_buf && out_cap > 0) ? out_buf : local_buf;
+        ssize_t n = read(sess->master_fd, dst, req);
+        if (n <= 0) {
+            sess->exited = 1;
+            return 2;
+        }
+        pty_write_stdout_maybe_debug(dst, (size_t)n, sess->debug_markers);
+        if (out_len) *out_len = (uint64_t)n;
+        return 1;
+    }
+    if (fds[0].revents & (POLLERR | POLLNVAL)) {
+        sess->exited = 1;
+        return 2;
+    }
+    return 0;
+}
+
+int32_t batuin_daemon_pty_finish(void *handle, int32_t *out_exit_code) {
+    if (!handle) {
+        if (out_exit_code) *out_exit_code = 1;
+        return -EINVAL;
+    }
+    BatuinPtySession *sess = (BatuinPtySession *)handle;
+    (void)sigaction(SIGWINCH, &sess->old_winch, NULL);
+    if (sess->have_termios) {
+        (void)tcsetattr(STDIN_FILENO, TCSANOW, &sess->saved_termios);
+    }
+    if (sess->master_fd >= 0) {
+        close(sess->master_fd);
+        sess->master_fd = -1;
+    }
+    if (sess->child > 0) {
+        int st = 0;
+        while (waitpid(sess->child, &st, 0) < 0 && errno == EINTR) {}
+        sess->exit_code = WIFEXITED(st) ? WEXITSTATUS(st) : (128 + WTERMSIG(st));
+        sess->child = -1;
+    }
+    if (out_exit_code) *out_exit_code = sess->exit_code;
+    free(sess);
     return 0;
 }
 

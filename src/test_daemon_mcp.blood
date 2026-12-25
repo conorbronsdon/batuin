@@ -500,3 +500,413 @@ test "mcp: JSON-RPC 2.0 initialize, notifications, tools/list, and tools/call ac
         assert bad_json.contains("-32700")
     }
 }
+
+// ---------- 5. Track C: PTY Streaming Indexing, `command` Column & `hex` Alias ----------
+
+test "track_c_pty: OscStreamParser chunk-split C/D streaming flush, history.db command lookup, FTS5, and cmd_hex" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative, DaemonNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-pty-c")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let cfg = td_make_isolated_config(base)
+
+        // Seed history.db so streaming indexer resolves `command` and `cwd` by history_id
+        let hdb_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, false)?) } catch { _ => .None }
+        let .Some(hdb) = hdb_opt else { assert false; return }
+        let ts0: i64 = 1_736_000_000_000_000_000i64
+        let _ = try {
+            history_save(hdb, HistoryEntry {
+                id: "hid_stream_1", timestamp: ts0, duration: 5_000_000i64, exit: 0i64,
+                command: "kubectl get pods -n prod", cwd: "/srv/k8s", session: "s_pty", hostname: "dev:u",
+                deleted_at: .None, author: .None, intent: .None, shell: .Some("zsh"), author_kind: .None,
+            })?
+        } catch { _ => assert false }
+        hdb.close()
+
+        let odb_opt: Option<SqliteDb> = try { .Some(open_output_db("${cfg.data_dir}/output.db", false)?) } catch { _ => .None }
+        let .Some(odb) = odb_opt else { assert false; return }
+        defer odb.close()
+
+        // Feed OSC 18188735;C;<id> ... D;<id>;<exit> split across arbitrary chunks!
+        let parser = OscStreamParser.new()
+        let c1: [u8] = b"prompt$ \x1b]18188"
+        let s1 = parser.feed(c1)
+        assert s1.len() == 0u64
+
+        let c2: [u8] = b"735;C;hid_stream_1\x07NAME   READY\napi-0  1/1 Running\n\x1b]18188735;D;hid_"
+        let s2 = parser.feed(c2)
+        assert s2.len() == 0u64
+
+        let c3: [u8] = b"stream_1;0\x07next prompt$ \x1b]18188735;C;hid_inline_2;cargo clippy\x1b\\warning: unused var\x1b]18188735;D;hid_inline_2;1\x1b\\"
+        let s3 = parser.feed(c3)
+        assert s3.len() == 2u64
+        assert s3[0].history_id == "hid_stream_1"
+        assert s3[0].exit_code == 0i64
+        assert s3[0].output.contains("api-0  1/1 Running")
+        assert s3[1].history_id == "hid_inline_2"
+        assert s3[1].command == "cargo clippy"
+        assert s3[1].exit_code == 1i64
+
+        // Real-time flush into output.db while shell is still alive
+        assert output_index_osc_segment(cfg, odb, s3[0])
+        assert output_index_osc_segment(cfg, odb, s3[1])
+
+        // Verify `command` & `cwd` populated from history.db for hid_stream_1
+        let saved1_opt = try { output_get_by_history_id(odb, "hid_stream_1")? } catch { _ => .None }
+        let .Some(saved1) = saved1_opt else { assert false; return }
+        assert saved1.command == "kubectl get pods -n prod"
+        assert saved1.cwd == "/srv/k8s"
+        assert saved1.output.contains("api-0")
+
+        // FTS5 search matches by `command` column as well as `output`
+        let q_cmd: [str; 2] = ["kubectl", "Running"]
+        let fts_hits = try { output_search_terms(odb, q_cmd[0..2], 5u64, 1u64)? } catch { _ => [] }
+        assert fts_hits.len() == 1u64
+        assert fts_hits[0].entry.history_id == "hid_stream_1"
+
+        // Verify `cmd_hex` alias works cleanly
+        let hex_args: [str; 3] = ["batuin", "hex", "--help"]
+        assert cmd_hex(cfg, hex_args[0..3]) == 0u8
+        let hex_init: [str; 4] = ["batuin", "hex", "init", "zsh"]
+        assert cmd_hex(cfg, hex_init[0..4]) == 0u8
+
+        // Real step-able PTY session test (pty_start / pty_step / pty_finish) with OSC markers
+        let argv: [str; 3] = ["/bin/sh", "-c", "printf '\\033]18188735;C;hid_stream_1\\007PTY_LIVE_OK\\n\\033]18188735;D;hid_stream_1;0\\007'"]
+        let packed = daemon_pack_argv_nul(argv[0..3])
+        let start_rc: i32 = 0i32
+        let h_opt = DaemonNative.pty_start(packed.view_of(), 0i32, mut start_rc)
+        if h_opt is .Some(handle) {
+            let live_parser = OscStreamParser.new()
+            let chunk_buf: [u8; 4096] = [0u8; 4096]
+            let live_segs: Vec<OscCapturedCommand> = []
+            let steps: u64 = 0u64
+            while steps < 200u64 {
+                steps += 1u64
+                let got: u64 = 0u64
+                let st_rc = DaemonNative.pty_step(handle, mut chunk_buf[0..4096], 50i32, mut got)
+                if got > 0u64 {
+                    let segs = live_parser.feed(chunk_buf[0..got])
+                    for sg in segs { live_segs.push(sg.clone()) }
+                }
+                if st_rc <= 0i32 { break }
+            }
+            let exit_c: i32 = -1i32
+            let _ = DaemonNative.pty_finish(handle, mut exit_c)
+            assert exit_c == 0i32
+            assert live_segs.len() >= 1u64
+            assert live_segs[0].history_id == "hid_stream_1"
+            assert live_segs[0].output.contains("PTY_LIVE_OK")
+        }
+    }
+}
+
+// ---------- 6. Track C: Threads Import Scanner, FTS5, Soft-Delete Tombstone, Zero-Arg Hook & Resume ----------
+
+test "track_c_threads: real import scanner, FTS5 search, soft-delete + ai-thread tombstone, zero-arg hook, and resume flags + picker" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, OpenSslNative, SysNative, DaemonNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-thr-c")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let cfg = td_make_isolated_config(base)
+        let fake_home = "${base}/fake_home"
+
+        // 1. Create synthetic Claude Code & Codex transcripts in TempDir (NEVER real ~/.claude or ~/.codex!)
+        let cc_file = "${fake_home}/.claude/projects/repo-batuin/cc_sess_001.jsonl"
+        ensure_parent_dir(cc_file)
+        let cc_jsonl = "{\"type\":\"summary\",\"summary\":\"Audit Track C implementation\",\"sessionId\":\"cc_sess_001\"}\n{\"type\":\"user\",\"uuid\":\"u1\",\"sessionId\":\"cc_sess_001\",\"cwd\":\"/repo/batuin\",\"gitBranch\":\"feat/track-c\",\"timestamp\":\"2026-10-18T09:00:00Z\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Implement SQLite FTS5 indexing for threads\"}]}}\n{\"type\":\"assistant\",\"uuid\":\"a1\",\"parentUuid\":\"u1\",\"sessionId\":\"cc_sess_001\",\"cwd\":\"/repo/batuin\",\"gitBranch\":\"feat/track-c\",\"timestamp\":\"2026-10-18T09:00:10Z\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-sonnet-4\",\"content\":[{\"type\":\"text\",\"text\":\"Added threads_fts virtual table.\"},{\"type\":\"tool_use\",\"name\":\"Edit\"}]}}\n"
+        let _ = try { std.sys.write_text(cc_file, cc_jsonl)? } catch { _ => assert false }
+
+        let cx_file = "${fake_home}/.codex/sessions/2026/10/18/rollout-cx-002.jsonl"
+        ensure_parent_dir(cx_file)
+        let cx_jsonl = "{\"type\":\"session_meta\",\"timestamp\":\"2026-10-18T10:00:00Z\",\"payload\":{\"id\":\"cx_sess_002\",\"cwd\":\"/repo/other\",\"model\":\"gpt-5-codex\",\"git\":{\"branch\":\"main\"}}}\n{\"type\":\"response_item\",\"timestamp\":\"2026-10-18T10:00:05Z\",\"payload\":{\"type\":\"message\",\"id\":\"cxm1\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Refactor daemon file watcher stat check\"}]}}\n{\"type\":\"response_item\",\"timestamp\":\"2026-10-18T10:00:12Z\",\"payload\":{\"type\":\"function_call\",\"call_id\":\"cxt1\",\"name\":\"shell\",\"arguments\":\"{\\\"cmd\\\":\\\"blood check\\\"}\"}}\n"
+        let _ = try { std.sys.write_text(cx_file, cx_jsonl)? } catch { _ => assert false }
+
+        let tdb_opt: Option<SqliteDb> = try { .Some(open_threads_db("${cfg.data_dir}/threads.db", false)?) } catch { _ => .None }
+        let .Some(tdb) = tdb_opt else { assert false; return }
+        defer tdb.close()
+
+        // First import scans both claude-code & codex (and cleanly ignores missing harness dirs)
+        let rep1 = try { threads_import_from_home(tdb, fake_home, .None, "boxA:u")? } catch { _ => { assert false; return } }
+        assert rep1.files_scanned == 2u64
+        assert rep1.threads_touched == 2u64
+        assert rep1.messages_imported == 4u64
+
+        // Re-import must be idempotent (0 new messages)
+        let rep2 = try { threads_import_from_home(tdb, fake_home, .None, "boxA:u")? } catch { _ => { assert false; return } }
+        assert rep2.messages_imported == 0u64
+
+        // Verify FTS5 threads_search_query finds imported content
+        let q1: [str; 2] = ["FTS5", "threads_fts"]
+        let fts_hits = try { threads_search_query(tdb, q1[0..2], .None, .None, false, [], 5u64)? } catch { _ => [] }
+        assert fts_hits.len() == 1u64
+        assert fts_hits[0].thread.session_id == "cc_sess_001"
+        assert fts_hits[0].thread.branch == "feat/track-c"
+
+        // 2. Test `resume` flags: `--in codex`, `--fork`, `--branch`, `--switch`, `--as-is`
+        let export_home = "${base}/export_home"
+        let q_cc: [str; 1] = ["cc_sess_001"]
+        // `--in codex` exports a real Codex JSONL file + new session ID
+        let res_in_opt = try {
+            resolve_resume_action(
+                cfg, tdb, q_cc[0..1], .Some("codex"), false, true, false, .None,
+                "global", "boxA:u", "/repo/batuin", .Some("/repo/batuin"), .Some("feat/track-c"),
+                export_home, .None,
+            )?
+        } catch { _ => .None }
+        let .Some(res_in) = res_in_opt else { assert false; return }
+        assert res_in.thread.harness == "codex"
+        assert res_in.thread.session_id != "cc_sess_001"
+        assert res_in.command.contains("codex resume ${res_in.thread.session_id}")
+        let .Some(exp_path) = res_in.exported_path else { assert false; return }
+        let exp_txt = try { std.sys.Fs.read_text(exp_path)? } catch { _ => "" }
+        assert exp_txt.contains("session_meta")
+        assert exp_txt.contains("threads_fts")
+
+        // `--fork` creates a new session ID in the same harness without mutating original
+        let res_fork_opt = try {
+            resolve_resume_action(
+                cfg, tdb, q_cc[0..1], .None, true, true, false, .None,
+                "global", "boxA:u", "/repo/batuin", .Some("/repo/batuin"), .Some("feat/track-c"),
+                export_home, .None,
+            )?
+        } catch { _ => .None }
+        let .Some(res_fork) = res_fork_opt else { assert false; return }
+        assert res_fork.thread.harness == "claude-code"
+        assert res_fork.thread.session_id != "cc_sess_001"
+        assert res_fork.thread.parent_kind == .Some("fork")
+        let orig_still = try { threads_find_by_id_or_latest(tdb, "cc_sess_001")? } catch { _ => .None }
+        assert orig_still.is_some()
+
+        // `--branch main --switch` backs up local copy and switches to target branch
+        let res_sw_opt = try {
+            resolve_resume_action(
+                cfg, tdb, [], .None, false, true, true, .Some("main"),
+                "global", "boxA:u", "/repo/batuin", .Some("/repo/batuin"), .Some("feat/track-c"),
+                export_home, .None,
+            )?
+        } catch { _ => .None }
+        let .Some(res_sw) = res_sw_opt else { assert false; return }
+        assert res_sw.thread.branch == "main"
+        let .Some(bpath) = res_sw.backup_path else { assert false; return }
+        let btxt = try { std.sys.Fs.read_text(bpath)? } catch { _ => "" }
+        assert btxt.len() > 0u64
+
+        // `--branch @boxA` resolves by host prefix
+        let all_t = try { threads_list_query(tdb, .None, .None, .None, false, 50u64)? } catch { _ => [] }
+        let by_host = threads_resolve_branch(all_t.view_of(), "@boxA", "other:u", .None)
+        assert by_host.is_some()
+
+        // Interactive `ResumePickerState` headless navigation, filtering & selection
+        let pstate = ResumePickerState.new(
+            all_t, "", "global", "boxA:u", "/repo/batuin", .Some("/repo/batuin"), .Some("feat/track-c"), sys_wall_time_ns(),
+        )
+        assert pstate.filtered.len() >= 2u64
+        let _ = handle_resume_picker_event(mut pstate, terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0u8, kind: terminal.KEY_PRESS })
+        assert pstate.selected == 1u64
+        let _ = handle_resume_picker_event(mut pstate, terminal.Event.Key { code: 114u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert pstate.filter_mode == "host"
+        let act_enter = handle_resume_picker_event(mut pstate, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS })
+        assert act_enter == tui.Action.Quit
+        assert pstate.chosen.is_some()
+
+        // 3. Soft-delete (`v18.29.0`) removes from list & FTS5 and appends `"ai-thread"` tombstone to records.db
+        let del_opt = try { threads_delete_with_tombstone(cfg, "cx_sess_002")? } catch { _ => .None }
+        assert del_opt.is_some()
+        let gone_lookup = try { threads_find_by_id_or_latest(tdb, "cx_sess_002")? } catch { _ => .None }
+        assert gone_lookup.is_none()
+        let q_gone: [str; 1] = ["watcher"]
+        let gone_search = try { threads_search_query(tdb, q_gone[0..1], .None, .None, false, [], 5u64)? } catch { _ => [] }
+        assert gone_search.len() == 0u64
+
+        // Confirm encrypted `"ai-thread"` tombstone record exists in records.db
+        let rdb_opt: Option<SqliteDb> = try { .Some(open_records_db(cfg.record_store_path, true)?) } catch { _ => .None }
+        let .Some(rdb) = rdb_opt else { assert false; return }
+        defer rdb.close()
+        let rstmt = try { rdb.prepare("SELECT count(*) FROM store WHERE tag = 'ai-thread'")? } catch { _ => { assert false; return } }
+        defer rstmt.finalize()
+        let tomb_cnt: i64 = if (try { rstmt.step()? } catch { _ => false }) { rstmt.col_i64(0i32) } else { 0i64 }
+        assert tomb_cnt == 1i64
+
+        // 4. Zero-arg `hook` stdin payload handling (agent omitted -> defaults to claude-code)
+        let zero_hook_json = "{\"tool_name\":\"Bash\",\"tool_use_id\":\"tu_zero_1\",\"session_id\":\"cc_zero\",\"cwd\":\"/repo/batuin\",\"tool_input\":{\"command\":\"blood check --all-errors\",\"description\":\"Zero-arg hook test\"},\"tool_response\":{\"exit_code\":0,\"stdout\":\"ok: check\"}}"
+        let z_hid = handle_hook_stdin_payload(cfg, .None, zero_hook_json)
+        assert z_hid == .Some("hook_tu_zero_1")
+        let hdb_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, true)?) } catch { _ => .None }
+        let .Some(hdb) = hdb_opt else { assert false; return }
+        defer hdb.close()
+        let z_ent_opt = try { history_load_by_id(hdb, "hook_tu_zero_1")? } catch { _ => .None }
+        let .Some(z_ent) = z_ent_opt else { assert false; return }
+        assert z_ent.author == .Some("claude-code")
+        assert z_ent.author_kind == .Some(1i64)
+        assert z_ent.intent == .Some("Zero-arg hook test")
+    }
+}
+
+// ---------- 7. Track C: Daemon In-Memory Fuzzy Index, File Watcher & Socket Client Helpers ----------
+
+test "track_c_daemon: in-memory fuzzy index, external DB stat() reload, and CLI socket helpers" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, OpenSslNative, SysNative, DaemonNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-didx")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let cfg = td_make_isolated_config(base)
+        let sock_path = "${base}/didx.sock"
+        let dcfg = DaemonConfig {
+            enabled: true, autostart: false, sync_frequency: 300i64,
+            socket_path: sock_path.clone(), pidfile_path: "${base}/didx.pid", log_path: "${base}/didx.log",
+        }
+
+        // Seed initial history.db
+        let hdb_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, false)?) } catch { _ => .None }
+        let .Some(hdb) = hdb_opt else { assert false; return }
+        let ts0: i64 = 1_736_100_000_000_000_000i64
+        let _ = try {
+            history_save(hdb, HistoryEntry {
+                id: "hid_init_1", timestamp: ts0, duration: 1_000_000i64, exit: 0i64,
+                command: "git log --oneline", cwd: "/repo/a", session: "s1", hostname: "box:u",
+                deleted_at: .None, author: .None, intent: .None, shell: .Some("zsh"), author_kind: .None,
+            })?
+        } catch { _ => assert false }
+        hdb.close()
+
+        let spb: [u8] = sock_path
+        let lfd = DaemonNative.unix_listen(spb, 16i32)
+        assert lfd >= 0i32
+        defer {
+            let _ = DaemonNative.fd_close(lfd)
+            let _ = DaemonNative.unlink(spb)
+        }
+
+        let st = DaemonState.new(sys_wall_time_ns(), ts0)
+        assert daemon_refresh_index(cfg, mut st)
+        assert st.index_reloads == 1u64
+        assert st.index_table.rows == 1u64
+
+        // Idle watch with no DB change must NOT reload
+        assert !daemon_watch_and_refresh_index(cfg, mut st)
+        assert st.index_reloads == 1u64
+
+        // External SQLite writer inserts a brand-new row directly into history.db
+        let ext_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, false)?) } catch { _ => .None }
+        let .Some(ext_db) = ext_opt else { assert false; return }
+        let _ = try {
+            history_save(ext_db, HistoryEntry {
+                id: "hid_ext_2", timestamp: ts0 + 5_000_000_000i64, duration: 2_000_000i64, exit: 0i64,
+                command: "terraform apply -auto-approve", cwd: "/infra/prod", session: "s2", hostname: "box:u",
+                deleted_at: .None, author: .None, intent: .None, shell: .Some("zsh"), author_kind: .None,
+            })?
+        } catch { _ => assert false }
+        ext_db.close()
+
+        // Search IPC triggers stat() watcher -> automatically reloads in-memory index and returns new row!
+        let c1 = DaemonNative.unix_connect(spb, 1000i32)
+        assert c1 >= 0i32
+        let sreq: [u8] = b"{\"op\":\"search\",\"query\":\"tfapply\",\"search_mode\":\"fuzzy\",\"filter_mode\":\"global\",\"limit\":5}\n"
+        assert DaemonNative.fd_write_all(c1, sreq, 1000i32) == 0i32
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 100i32)
+        let sresp = td_read_fd_line_str(c1, 1000i32) ?? ""
+        let _ = DaemonNative.fd_close(c1)
+        assert st.index_reloads == 2u64
+        assert st.index_table.rows == 2u64
+        assert sresp.contains("terraform apply -auto-approve")
+
+        // Verify direct `daemon_handle_ipc_line` + `daemon_try_*_socket` offline fallback returns None cleanly
+        assert daemon_try_search_socket("${base}/nonexistent.sock", "git", "fuzzy", "global", "", "", "", 5u64).is_none()
+        assert !daemon_try_history_end_socket("${base}/nonexistent.sock", "nope", 0i64, 1i64)
+        let (rep_start, _) = daemon_handle_ipc_line(
+            cfg, dcfg, mut st, -1i32,
+            "{\"op\":\"history_start\",\"id\":\"hid_via_ipc\",\"command\":\"docker compose up -d\",\"cwd\":\"/app\",\"session\":\"s3\",\"hostname\":\"box:u\",\"timestamp\":1736100010000000000}",
+        )
+        assert rep_start.contains("\"ok\":true")
+        assert st.index_table.rows == 3u64
+    }
+}
+
+// ---------- 8. Track C: MCP `ngram_size` & Multi-`filter_modes` ----------
+
+test "track_c_mcp: atuin_history ngram_size scoring & multi-filter_modes dedup + atuin_stats ngram_size" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative, DaemonNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-mcp-c")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let cfg = td_make_isolated_config(base)
+
+        let hdb_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, false)?) } catch { _ => .None }
+        let .Some(hdb) = hdb_opt else { assert false; return }
+        let ts0: i64 = 1_736_200_000_000_000_000i64
+        let _ = try {
+            history_save(hdb, HistoryEntry {
+                id: "m_dir", timestamp: ts0, duration: 10i64, exit: 0i64,
+                command: "git status", cwd: "/proj/alpha", session: "s1", hostname: "hostA:u",
+                deleted_at: .None, author: .None, intent: .None, shell: .Some("zsh"), author_kind: .None,
+            })?
+            history_save(hdb, HistoryEntry {
+                id: "m_host", timestamp: ts0 + 1_000_000_000i64, duration: 10i64, exit: 0i64,
+                command: "git commit -m fix", cwd: "/proj/beta", session: "s2", hostname: "hostA:u",
+                deleted_at: .None, author: .None, intent: .None, shell: .Some("zsh"), author_kind: .None,
+            })?
+            history_save(hdb, HistoryEntry {
+                id: "m_other_host", timestamp: ts0 + 2_000_000_000i64, duration: 10i64, exit: 0i64,
+                command: "git push origin main", cwd: "/proj/gamma", session: "s3", hostname: "hostB:u",
+                deleted_at: .None, author: .None, intent: .None, shell: .Some("zsh"), author_kind: .None,
+            })?
+            history_save(hdb, HistoryEntry {
+                id: "m_ng_near", timestamp: ts0 + 3_000_000_000i64, duration: 10i64, exit: 0i64,
+                command: "docker buildx build .", cwd: "/proj/alpha", session: "s1", hostname: "hostA:u",
+                deleted_at: .None, author: .None, intent: .None, shell: .Some("zsh"), author_kind: .None,
+            })?
+            history_save(hdb, HistoryEntry {
+                id: "m_ng_weak", timestamp: ts0 + 4_000_000_000i64, duration: 10i64, exit: 0i64,
+                command: "echo do_ck_er", cwd: "/proj/alpha", session: "s1", hostname: "hostA:u",
+                deleted_at: .None, author: .None, intent: .None, shell: .Some("zsh"), author_kind: .None,
+            })?
+        } catch { _ => assert false }
+        hdb.close()
+
+        // 1. Multi-entry `filter_modes`: ["directory", "host"] returns union of /proj/alpha + hostA:u deduplicated,
+        //    while excluding hostB:u (`m_other_host`).
+        let fm_resp = mcp_handle_jsonrpc_line(
+            cfg,
+            "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"tools/call\",\"params\":{\"name\":\"atuin_history\",\"arguments\":{\"query\":\"git\",\"filter_modes\":[\"directory\",\"host\"],\"cwd\":\"/proj/alpha\",\"host\":\"hostA:u\",\"limit\":10}}}"
+        ) ?? ""
+        assert fm_resp.contains("m_dir")
+        assert fm_resp.contains("m_host")
+        assert !fm_resp.contains("m_other_host")
+
+        // 2. Explicit `ngram_size`: 2-gram matches both "docker" and "do_ck_er" (shared "do","ck","er"),
+        //    whereas 4-gram ("dock","ocke","cker") matches ONLY "docker buildx build ."!
+        assert mcp_char_ngram_score("docker", "echo do_ck_er", 2u64) > 0i64
+        assert mcp_char_ngram_score("docker", "echo do_ck_er", 4u64) == 0i64
+        assert mcp_char_ngram_score("docker", "docker buildx build .", 4u64) > 0i64
+
+        let ng2_resp = mcp_handle_jsonrpc_line(
+            cfg,
+            "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"atuin_history\",\"arguments\":{\"query\":\"docker\",\"ngram_size\":2,\"limit\":10}}}"
+        ) ?? ""
+        assert ng2_resp.contains("m_ng_near")
+        assert ng2_resp.contains("m_ng_weak")
+
+        let ng4_resp = mcp_handle_jsonrpc_line(
+            cfg,
+            "{\"jsonrpc\":\"2.0\",\"id\":12,\"method\":\"tools/call\",\"params\":{\"name\":\"atuin_history\",\"arguments\":{\"query\":\"docker\",\"ngram_size\":4,\"limit\":10}}}"
+        ) ?? ""
+        assert ng4_resp.contains("m_ng_near")
+        assert !ng4_resp.contains("m_ng_weak")
+
+        // 3. `atuin_stats` with `ngram_size: 2` produces 2-command sequence n-grams ("a -> b")
+        let st_ng2 = mcp_handle_jsonrpc_line(
+            cfg,
+            "{\"jsonrpc\":\"2.0\",\"id\":13,\"method\":\"tools/call\",\"params\":{\"name\":\"atuin_stats\",\"arguments\":{\"count\":5,\"ngram_size\":2,\"filter_modes\":[\"host\"],\"host\":\"hostA:u\"}}}"
+        ) ?? ""
+        assert st_ng2.contains("->")
+        assert st_ng2.contains("Total commands: 4")
+    }
+}
