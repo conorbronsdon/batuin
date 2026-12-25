@@ -1,0 +1,509 @@
+/// Round 2 Track A tests:
+/// - P0 #1: `?` shell hook exit-status guard across shells + interactive `ai inline` TUI (`TestApp`)
+/// - P1 #7: 9-harness `batuin resume --in <HARNESS>` native CLI argv + structured tool-use/tool-result materialization
+/// All filesystem/DB operations are strictly isolated in `std.r#test.TempDir` (never touches real `~`).
+namespace batuin
+
+priv fn r2_make_isolated_config(base: str) -> Config {
+    let cfg = Config.default()
+    cfg.db_path = "${base}/history.db"
+    cfg.key_path = "${base}/key"
+    cfg.session_path = "${base}/session"
+    cfg.record_store_path = "${base}/records.db"
+    cfg.data_dir = base.clone()
+    cfg.config_dir = "${base}/config"
+    cfg.auto_sync = false
+    cfg.daemon_enabled = false
+    cfg
+}
+
+priv fn r2_type_str(mut st: AiInlineState, text: str) {
+    let b: [u8] = text
+    for i in 0u64..b.len() {
+        let _ = handle_ai_inline_event(mut st, terminal.Event.Key {
+            code: b[i].to_u32(),
+            mods: 0u8,
+            kind: terminal.KEY_PRESS,
+        })
+    }
+}
+
+priv fn r2_assert_valid_json_or_jsonl(content: str, is_single_json: bool) {
+    let tr = content.trim()
+    assert tr.len() > 0u64
+    if is_single_json {
+        let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(tr)?) } catch { _ => .None }
+        assert parsed.is_some()
+        return
+    }
+    let line_count: u64 = 0u64
+    for line in tr.split("\n") {
+        let lt = line.trim()
+        if lt.len() == 0u64 { continue }
+        let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(lt)?) } catch { _ => .None }
+        assert parsed.is_some()
+        line_count += 1u64
+    }
+    assert line_count >= 2u64
+}
+
+// ---------- 1. P0 #1: Shell Init `?` Hook Exit-Status Guard (Static + Live Shell Execution) ----------
+
+test "r2_track_a: shell init ? hook guards exit status across all 6 shells and never pollutes buffer" {
+    let opts = InitOptions {
+        disable_ctrl_r: false,
+        disable_up_arrow: false,
+        disable_ai: false,
+        bind_ai_resume: false,
+        bin_name: "batuin",
+    }
+
+    // Zsh: captures __batuin_status=$? and returns early on non-zero before touching LBUFFER/RBUFFER
+    let z = generate_init_zsh_opts(opts)
+    assert z.contains("self-batuin-ai-question-mark()")
+    assert z.contains("ATUIN_SHELL=zsh batuin ai inline 3>&1 1>&2 2>&3 3>&-")
+    assert z.contains("__batuin_status=$$?")
+    assert z.contains("if (( __batuin_status != 0 )); then")
+    assert z.contains("LBUFFER=$${output#__atuin_accept__:}")
+    // Must NOT eagerly clear BUFFER before calling ai inline
+    assert !z.contains("if [[ -z \"$$BUFFER\" || \"$$BUFFER\" == \"?\" ]]; then\n        BUFFER=\"\"")
+
+    // Bash: captures rc=$? and only writes READLINE_LINE when rc == 0 and output is non-empty
+    let b = generate_init_bash_opts(opts)
+    assert b.contains("_batuin_ai_question_mark()")
+    assert b.contains("ATUIN_SHELL=bash batuin ai inline 3>&1 1>&2 2>&3 3>&-")
+    assert b.contains("rc=$$?")
+    assert b.contains("if (( rc == 0 )) && [[ -n \"$$out\" ]]; then")
+    assert b.contains("READLINE_LINE=\"$${out#__atuin_accept__:}\"")
+
+    // Fish: captures $status and only runs commandline -r when rc == 0 and output is non-empty
+    let f = generate_init_fish_opts(opts)
+    assert f.contains("function _batuin_ai_question_mark")
+    assert f.contains("ATUIN_SHELL=fish batuin ai inline 3>&1 1>&2 2>&3 3>&-")
+    assert f.contains("set -l rc $$status")
+    assert f.contains("if test $$rc -eq 0; and test -n \"$$output\"")
+    assert f.contains("commandline -r -- (string replace -- '__atuin_accept__:' '' \"$$output\")")
+
+    // Nushell, Xonsh, PowerShell: all guard exit status on `?` AI hook too
+    let nu = generate_init_nu(opts)
+    assert nu.contains("batuin_ai_question_mark")
+    assert nu.contains("$$env.LAST_EXIT_CODE == 0")
+
+    let xonsh = generate_init_xonsh(opts)
+    assert xonsh.contains("def _batuin_ai_inline(event):")
+    assert xonsh.contains("if res.returncode != 0:")
+
+    let ps = generate_init_powershell(opts)
+    assert ps.contains("function Invoke-BatuinAiInline")
+    assert ps.contains("if ($$LASTEXITCODE -ne 0 -or [string]::IsNullOrEmpty($$out)) { return }")
+
+    // `--disable-ai` suppresses the `?` hook in all 6 shells
+    let no_ai = InitOptions {
+        disable_ctrl_r: false,
+        disable_up_arrow: false,
+        disable_ai: true,
+        bind_ai_resume: false,
+        bin_name: "batuin",
+    }
+    let shells: [str; 6] = ["zsh", "bash", "fish", "nu", "xonsh", "powershell"]
+    for sh in shells {
+        let sc = generate_init_shell(sh, no_ai) ?? ""
+        assert !sc.contains("ai inline")
+    }
+}
+
+test "r2_track_a: live bash execution of generated ? hook rejects non-zero stderr and accepts clean exit-0 output" {
+    provide { std.sys.Host } {
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-sh-hook")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td)
+
+        let fake_bin = "${dir}/fakebatuin"
+        let fake_script = "#!/bin/sh\ncase \"$$FAKE_MODE\" in\n  error)\n    echo 'usage: fakebatuin ai [inline] <PROMPT...>' >&2\n    exit 2\n    ;;\n  cancel)\n    exit 0\n    ;;\n  insert)\n    echo 'find . -size +50M' >&2\n    exit 0\n    ;;\n  exec)\n    echo '__atuin_accept__:git status -sb' >&2\n    exit 0\n    ;;\nesac\n"
+        let _ = try { std.sys.write_text(fake_bin, fake_script)? } catch { _ => assert false }
+
+        let chmod_cmd = std.sys.command("/bin/chmod")
+        std.sys.arg(mut chmod_cmd, "+x")
+        std.sys.arg(mut chmod_cmd, fake_bin)
+        let _ = try { std.sys.Process.run_status(chmod_cmd)? } catch { _ => assert false }
+
+        let bash_init = generate_init_bash_opts(InitOptions {
+            disable_ctrl_r: false,
+            disable_up_arrow: false,
+            disable_ai: false,
+            bind_ai_resume: false,
+            bin_name: "fakebatuin",
+        })
+        let init_file = "${dir}/init.bash"
+        let _ = try { std.sys.write_text(init_file, bash_init)? } catch { _ => assert false }
+
+        let rb = std.bytes.Bytes.with_capacity(512u64)
+        rb.push_str("export PATH=\"${dir}:$$PATH\"\n")
+        rb.push_str("eval \"$$(grep -v '\\[\\[ \\$$- == \\*i\\* \\]\\]' '${init_file}')\"\n")
+        rb.push_str("READLINE_LINE=''; READLINE_POINT=0; FAKE_MODE=error _batuin_ai_question_mark; printf 'ERR=<%s>\\n' \"$$READLINE_LINE\"\n")
+        rb.push_str("READLINE_LINE=''; READLINE_POINT=0; FAKE_MODE=cancel _batuin_ai_question_mark; printf 'CAN=<%s>\\n' \"$$READLINE_LINE\"\n")
+        rb.push_str("READLINE_LINE=''; READLINE_POINT=0; FAKE_MODE=insert _batuin_ai_question_mark; printf 'INS=<%s>\\n' \"$$READLINE_LINE\"\n")
+        rb.push_str("READLINE_LINE=''; READLINE_POINT=0; FAKE_MODE=exec _batuin_ai_question_mark; printf 'EXE=<%s>\\n' \"$$READLINE_LINE\"\n")
+        let runner = try { rb.to_str()? } catch { _ => "" }
+
+        let bash_cmd = std.sys.command("/bin/bash")
+        std.sys.arg(mut bash_cmd, "-c")
+        std.sys.arg(mut bash_cmd, runner)
+        bash_cmd.stdout = std.sys.Stream.Capture
+        bash_cmd.stderr = std.sys.Stream.Capture
+        let out_opt: Option<std.sys.Output> = try {
+            .Some(std.sys.Process.run_status(bash_cmd)?)
+        } catch { _ => .None }
+        let .Some(out) = out_opt else { assert false; return }
+        assert out.stdout.contains("ERR=<>")
+        assert out.stdout.contains("CAN=<>")
+        assert out.stdout.contains("INS=<find . -size +50M>")
+        assert out.stdout.contains("EXE=<git status -sb>")
+    }
+}
+
+// ---------- 2. P0 #1: Interactive `ai inline` TUI (`TestApp` + Layout Lint) ----------
+
+test "r2_track_a: AiInlineState TUI typing, submit, preview edit, insert/execute, cancel, error & zero layout lint" {
+    // 1. Prompt typing, editing, submit -> Preview -> edit -> Enter (Insert)
+    let st = AiInlineState.new("gpt-4o-mini", "https://api.openai.com/v1", true)
+    assert st.phase == AiInlinePhase.Prompt
+    assert st.outcome == AiInlineOutcome.Pending
+
+    let app = tui.TestApp.new<AiInlineMsg>(80u16, 6u16)
+    app.rt.set_theme(tui.Theme {})
+    let _ = app.draw({ mut v => draw_ai_inline_tui(st, mut v) })
+    assert app.contains("batuin ai")
+    assert app.contains("[ask]")
+    assert app.contains("gpt-4o-mini")
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
+
+    // Empty Enter stays in Prompt and does not submit
+    let a_empty = handle_ai_inline_event(mut st, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS })
+    assert a_empty == tui.Action.Redraw
+    assert !st.needs_submit
+
+    // Type natural-language request + Backspace correction
+    r2_type_str(mut st, "find large log filess")
+    let _ = handle_ai_inline_event(mut st, terminal.Event.Key { code: terminal.KEY_BACKSPACE, mods: 0u8, kind: terminal.KEY_PRESS })
+    assert st.prompt == "find large log files"
+    assert st.prompt_cursor == st.prompt.len()
+
+    // Submit with Enter
+    let a_sub = handle_ai_inline_event(mut st, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS })
+    assert a_sub == tui.Action.Redraw
+    assert st.needs_submit
+    let _ = app.draw({ mut v => draw_ai_inline_tui(st, mut v) })
+    assert app.contains("find large log files")
+    assert app.contains("Asking gpt-4o-mini")
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
+
+    // Apply AI response -> Preview phase
+    st.apply_ai_success("find . -name '*.log' -size +50M")
+    assert !st.needs_submit
+    assert st.phase == AiInlinePhase.Preview
+    assert st.suggestion == "find . -name '*.log' -size +50M"
+    let _ = app.draw({ mut v => draw_ai_inline_tui(st, mut v) })
+    assert app.contains("[preview]")
+    assert app.contains("find . -name '*.log' -size +50M")
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
+
+    // Also check narrow 60x6 viewport has zero layout lint issues
+    let narrow = tui.TestApp.new<AiInlineMsg>(60u16, 6u16)
+    narrow.rt.set_theme(tui.Theme {})
+    let _ = narrow.draw({ mut v => draw_ai_inline_tui(st, mut v) })
+    assert tui.lint_layout(narrow.rt.view.decl, narrow.rt.laid).len() == 0u64
+
+    // Edit command in Preview then accept with Enter -> Insert
+    r2_type_str(mut st, " -print")
+    let a_ins = handle_ai_inline_event(mut st, terminal.Event.Key { code: terminal.KEY_ENTER, mods: 0u8, kind: terminal.KEY_PRESS })
+    assert a_ins == tui.Action.Quit
+    assert st.outcome == AiInlineOutcome.Insert { cmd: "find . -name '*.log' -size +50M -print" }
+    assert format_ai_inline_stderr(st.outcome.clone()) == .Some("find . -name '*.log' -size +50M -print")
+    assert ai_inline_exit_code(st.outcome) == 0u8
+
+    // 2. Preview -> Ctrl+X -> Execute (`__atuin_accept__:<cmd>`)
+    let st_exec = AiInlineState.new("gpt-4o-mini", "https://api.openai.com/v1", true)
+    st_exec.prompt = "git status"
+    st_exec.apply_ai_success("git status -sb")
+    let a_exec = handle_ai_inline_event(mut st_exec, terminal.Event.Key { code: 120u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+    assert a_exec == tui.Action.Quit
+    assert st_exec.outcome == AiInlineOutcome.Execute { cmd: "git status -sb" }
+    assert format_ai_inline_stderr(st_exec.outcome.clone()) == .Some("__atuin_accept__:git status -sb")
+    assert ai_inline_exit_code(st_exec.outcome) == 0u8
+
+    // 3. Cancel via Esc & Ctrl+C -> exit 0 and EMPTY stderr (None)
+    let st_can = AiInlineState.new("gpt-4o-mini", "https://api.openai.com/v1", true)
+    r2_type_str(mut st_can, "something")
+    let a_esc = handle_ai_inline_event(mut st_can, terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS })
+    assert a_esc == tui.Action.Quit
+    assert st_can.outcome == AiInlineOutcome.Cancel
+    assert format_ai_inline_stderr(st_can.outcome.clone()).is_none()
+    assert ai_inline_exit_code(st_can.outcome) == 0u8
+
+    let st_cc = AiInlineState.new("gpt-4o-mini", "https://api.openai.com/v1", true)
+    st_cc.apply_ai_success("rm -rf /nope")
+    let a_cc = handle_ai_inline_event(mut st_cc, terminal.Event.Key { code: 99u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+    assert a_cc == tui.Action.Quit
+    assert st_cc.outcome == AiInlineOutcome.Cancel
+    assert format_ai_inline_stderr(st_cc.outcome.clone()).is_none()
+    assert ai_inline_exit_code(st_cc.outcome) == 0u8
+
+    // 4. Missing API token / error phase -> rendered inside TUI, retryable with `r`, dismisses cleanly with exit 1 & empty stderr
+    let bad_cfg = AiConfig { endpoint: "https://api.openai.com/v1", api_token: "", model: "gpt-4o-mini" }
+    let val_err = ai_validate_config(bad_cfg)
+    assert val_err.is_some()
+
+    let st_err = AiInlineState.new("gpt-4o-mini", "https://api.openai.com/v1", false)
+    st_err.apply_ai_error(val_err ?? "missing token")
+    assert st_err.phase == AiInlinePhase.Error
+    let _ = app.draw({ mut v => draw_ai_inline_tui(st_err, mut v) })
+    assert app.contains("[error]")
+    assert app.contains("missing API token")
+    assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
+
+    // Pressing `r` returns to Prompt
+    let a_retry = handle_ai_inline_event(mut st_err, terminal.Event.Key { code: 114u32, mods: 0u8, kind: terminal.KEY_PRESS })
+    assert a_retry == tui.Action.Redraw
+    assert st_err.phase == AiInlinePhase.Prompt
+
+    // Re-enter Error and dismiss with Esc -> Failed outcome, exit code 1, NOTHING written to stderr
+    st_err.apply_ai_error("HTTP 401 unauthorized")
+    let a_dismiss = handle_ai_inline_event(mut st_err, terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS })
+    assert a_dismiss == tui.Action.Quit
+    assert format_ai_inline_stderr(st_err.outcome.clone()).is_none()
+    assert ai_inline_exit_code(st_err.outcome) == 1u8
+}
+
+// ---------- 3. P1 #7: All 9 Harnesses `resume --in <HARNESS>` Argv + Structured Tool-Use Export ----------
+
+test "r2_track_a: build_resume_argv covers all 9 harnesses including copilot, kiro, and omp" {
+    let harnesses = supported_resume_harnesses()
+    assert harnesses.len() == 9u64
+
+    assert normalize_harness_name("claude") == "claude-code"
+    assert normalize_harness_name("kiro-cli") == "kiro"
+    assert normalize_harness_name("github-copilot") == "copilot"
+    assert normalize_harness_name("oh-my-pi") == "omp"
+
+    let base_thr = ThreadSummary {
+        id: "thr_01",
+        harness: "claude-code",
+        session_id: "sess-9h-42",
+        title: "9-harness parity",
+        cwd: "/work/batuin",
+        branch: "feat/r2",
+        host: "dev:u",
+        model: "claude-sonnet-4",
+        provider: "anthropic",
+        parent_session: .None,
+        parent_kind: .None,
+        created_at: 1_760_000_000_000_000_000i64,
+        updated_at: 1_760_000_060_000_000_000i64,
+        message_count: 4i64,
+    }
+
+    // Normal resume argv for all 9 harnesses
+    let a_cc = build_resume_argv(base_thr.clone(), .Some("claude-code"), false)
+    assert a_cc.len() == 3u64 && a_cc[0] == "claude" && a_cc[1] == "--resume" && a_cc[2] == "sess-9h-42"
+
+    let a_cx = build_resume_argv(base_thr.clone(), .Some("codex"), false)
+    assert a_cx.len() == 3u64 && a_cx[0] == "codex" && a_cx[1] == "resume" && a_cx[2] == "sess-9h-42"
+
+    let a_oc = build_resume_argv(base_thr.clone(), .Some("opencode"), false)
+    assert a_oc.len() == 3u64 && a_oc[0] == "opencode" && a_oc[1] == "--session" && a_oc[2] == "sess-9h-42"
+
+    let a_pi = build_resume_argv(base_thr.clone(), .Some("pi"), false)
+    assert a_pi.len() == 3u64 && a_pi[0] == "pi" && a_pi[1] == "--session" && a_pi[2] == "sess-9h-42"
+
+    let a_amp = build_resume_argv(base_thr.clone(), .Some("amp"), false)
+    assert a_amp.len() == 4u64 && a_amp[0] == "amp" && a_amp[1] == "threads" && a_amp[2] == "continue" && a_amp[3] == "sess-9h-42"
+
+    let a_omp = build_resume_argv(base_thr.clone(), .Some("omp"), false)
+    assert a_omp.len() == 3u64 && a_omp[0] == "omp" && a_omp[1] == "--session" && a_omp[2] == "sess-9h-42"
+
+    let a_cop = build_resume_argv(base_thr.clone(), .Some("copilot"), false)
+    assert a_cop.len() == 3u64 && a_cop[0] == "copilot" && a_cop[1] == "--resume" && a_cop[2] == "sess-9h-42"
+
+    let a_grk = build_resume_argv(base_thr.clone(), .Some("grok"), false)
+    assert a_grk.len() == 3u64 && a_grk[0] == "grok" && a_grk[1] == "--resume" && a_grk[2] == "sess-9h-42"
+
+    let a_kiro = build_resume_argv(base_thr.clone(), .Some("kiro"), false)
+    assert a_kiro.len() == 4u64 && a_kiro[0] == "kiro-cli" && a_kiro[1] == "chat" && a_kiro[2] == "--resume" && a_kiro[3] == "sess-9h-42"
+
+    // Fork variants
+    let f_cc = build_resume_argv(base_thr.clone(), .Some("claude-code"), true)
+    assert f_cc.len() == 4u64 && f_cc[3] == "--fork-session"
+    let f_cx = build_resume_argv(base_thr.clone(), .Some("codex"), true)
+    assert f_cx.len() == 3u64 && f_cx[0] == "codex" && f_cx[1] == "fork"
+    let f_amp = build_resume_argv(base_thr.clone(), .Some("amp"), true)
+    assert f_amp.len() == 4u64 && f_amp[2] == "fork"
+    let f_omp = build_resume_argv(base_thr.clone(), .Some("omp"), true)
+    assert f_omp.len() == 4u64 && f_omp[3] == "--fork"
+    let f_cop = build_resume_argv(base_thr.clone(), .Some("copilot"), true)
+    assert f_cop.len() == 4u64 && f_cop[3] == "--fork"
+    let f_kiro = build_resume_argv(base_thr.clone(), .Some("kiro"), true)
+    assert f_kiro.len() == 5u64 && f_kiro[4] == "--fork"
+
+    // Empty session ID falls back cleanly to --continue / --last / --resume
+    let empty_thr = base_thr.clone()
+    empty_thr.session_id = ""
+    assert build_resume_argv(empty_thr.clone(), .Some("copilot"), false)[1] == "--continue"
+    assert build_resume_argv(empty_thr.clone(), .Some("omp"), false)[1] == "--continue"
+    assert build_resume_argv(empty_thr.clone(), .Some("kiro"), false).len() == 3u64
+}
+
+test "r2_track_a: 9-harness cross-harness resume --in materializes valid structured tool-use & tool-result files in TempDir" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, OpenSslNative, SysNative, DaemonNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-9h-res")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let cfg = r2_make_isolated_config(base)
+        let export_home = "${base}/export_home"
+
+        let tdb_opt: Option<SqliteDb> = try { .Some(open_threads_db("${cfg.data_dir}/threads.db", false)?) } catch { _ => .None }
+        let .Some(tdb) = tdb_opt else { assert false; return }
+        defer tdb.close()
+
+        // Seed two rich source threads (one in claude-code, one in codex) with user, assistant + tool_use, tool_result, and final turn
+        let seed_msgs: [str; 4] = [
+            "{\"v\":1,\"id\":\"m1\",\"role\":\"user\",\"time\":\"2026-10-20T12:00:00Z\",\"cwd\":\"/repo/batuin\",\"branch\":\"feat/r2\",\"title\":\"Fix shell ? hook\",\"content\":[{\"type\":\"text\",\"text\":\"Inspect src/shell_init.blood for the question-mark hook bug\"}]}",
+            "{\"v\":1,\"id\":\"m2\",\"parent\":\"m1\",\"role\":\"assistant\",\"time\":\"2026-10-20T12:00:05Z\",\"cwd\":\"/repo/batuin\",\"branch\":\"feat/r2\",\"model\":\"claude-sonnet-4\",\"content\":[{\"type\":\"text\",\"text\":\"Checking shell_init.blood now.\"},{\"type\":\"tool_use\",\"id\":\"call_r2_1\",\"name\":\"Bash\",\"input\":{\"command\":\"rg -n ai inline src/shell_init.blood\"}}]}",
+            "{\"v\":1,\"id\":\"m3\",\"parent\":\"m2\",\"role\":\"tool\",\"time\":\"2026-10-20T12:00:06Z\",\"cwd\":\"/repo/batuin\",\"branch\":\"feat/r2\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call_r2_1\",\"output\":\"src/shell_init.blood:152:ai inline\",\"is_error\":false}]}",
+            "{\"v\":1,\"id\":\"m4\",\"parent\":\"m3\",\"role\":\"assistant\",\"time\":\"2026-10-20T12:00:10Z\",\"cwd\":\"/repo/batuin\",\"branch\":\"feat/r2\",\"model\":\"claude-sonnet-4\",\"content\":[{\"type\":\"text\",\"text\":\"Guarded exit status across zsh, bash, and fish.\"}]}",
+        ]
+        for mj in seed_msgs {
+            let _ = try { threads_upsert_message(tdb, "claude-code", "src_cc_9h", mj, "dev:u")? } catch { _ => assert false }
+            let _ = try { threads_upsert_message(tdb, "codex", "src_cx_9h", mj, "dev:u")? } catch { _ => assert false }
+        }
+
+        // Materialize across ALL 9 target harnesses
+        let targets: [str; 9] = ["claude-code", "codex", "opencode", "pi", "amp", "omp", "copilot", "grok", "kiro"]
+        for target in targets {
+            let src_sid = if target == "claude-code" { "src_cx_9h" } else { "src_cc_9h" }
+            let q: [str; 1] = [src_sid.clone()]
+            let res_opt = try {
+                resolve_resume_action(
+                    cfg.clone(), tdb, q[0..1], .Some(target.clone()), false, true, false, .None,
+                    "global", "dev:u", "/repo/batuin", .Some("/repo/batuin"), .Some("feat/r2"),
+                    export_home, .None,
+                )?
+            } catch { _ => .None }
+            let .Some(res) = res_opt else { assert false; return }
+            assert res.thread.harness == target
+            assert res.thread.session_id != src_sid
+            let .Some(epath) = res.exported_path else { assert false; return }
+            assert epath.starts_with(export_home)
+
+            let raw = try { std.sys.Fs.read_text(epath)? } catch { _ => "" }
+            assert raw.len() > 0u64
+
+            // Common invariants preserved in every exported native format
+            assert raw.contains("/repo/batuin")
+            assert raw.contains("feat/r2")
+            assert raw.contains("2026-10-20T12:00:0")
+            assert raw.contains("Inspect src/shell_init.blood")
+            assert raw.contains("call_r2_1")
+            assert raw.contains("Bash")
+            assert raw.contains("rg -n ai inline src/shell_init.blood")
+            assert raw.contains("src/shell_init.blood:152:ai inline")
+            assert raw.contains("Guarded exit status across zsh, bash, and fish.")
+
+            // Format-specific structural validation + JSON/JSONL parse check
+            if target == "claude-code" {
+                assert epath.contains("/.claude/projects/")
+                assert res.argv[0] == "claude" && res.argv[1] == "--resume"
+                assert raw.contains("\"type\":\"tool_use\"")
+                assert raw.contains("\"type\":\"tool_result\"")
+                r2_assert_valid_json_or_jsonl(raw, false)
+            } else if target == "codex" {
+                assert epath.contains("/.codex/sessions/")
+                assert res.argv[0] == "codex" && res.argv[1] == "resume"
+                assert raw.contains("\"type\":\"session_meta\"")
+                assert raw.contains("\"type\":\"function_call\"")
+                assert raw.contains("\"type\":\"function_call_output\"")
+                r2_assert_valid_json_or_jsonl(raw, false)
+            } else if target == "opencode" {
+                assert epath.contains("/.local/share/opencode/")
+                assert res.argv[0] == "opencode" && res.argv[1] == "--session"
+                assert raw.contains("\"parts\":[")
+                assert raw.contains("\"callID\":\"call_r2_1\"")
+                assert raw.contains("\"tool\":\"Bash\"")
+                r2_assert_valid_json_or_jsonl(raw, true)
+            } else if target == "pi" {
+                assert epath.contains("/.pi/agent/sessions/")
+                assert res.argv[0] == "pi" && res.argv[1] == "--session"
+                assert raw.contains("\"type\":\"session\"")
+                assert raw.contains("\"type\":\"toolCall\"")
+                assert raw.contains("\"role\":\"toolResult\"")
+                r2_assert_valid_json_or_jsonl(raw, false)
+            } else if target == "amp" {
+                assert epath.contains("/.amp/threads/")
+                assert res.argv[0] == "amp" && res.argv[1] == "threads" && res.argv[2] == "continue"
+                assert raw.contains("\"env\":{\"initial\":{\"trees\"")
+                assert raw.contains("\"type\":\"tool_use\"")
+                assert raw.contains("\"type\":\"tool_result\"")
+                r2_assert_valid_json_or_jsonl(raw, true)
+            } else if target == "omp" {
+                assert epath.contains("/.omp/agent/sessions/")
+                assert res.argv[0] == "omp" && res.argv[1] == "--session"
+                assert raw.contains("\"harness\":\"omp\"")
+                assert raw.contains("\"type\":\"toolCall\"")
+                assert raw.contains("\"role\":\"toolResult\"")
+                r2_assert_valid_json_or_jsonl(raw, false)
+            } else if target == "copilot" {
+                assert epath.contains("/.copilot/session-state/") && epath.ends_with("/events.jsonl")
+                assert res.argv[0] == "copilot" && res.argv[1] == "--resume"
+                assert raw.contains("\"type\":\"session.start\"")
+                assert raw.contains("\"type\":\"user.message\"")
+                assert raw.contains("\"type\":\"assistant.message\"")
+                assert raw.contains("\"toolRequests\":[")
+                assert raw.contains("\"type\":\"tool.execution_complete\"")
+                r2_assert_valid_json_or_jsonl(raw, false)
+            } else if target == "grok" {
+                assert epath.contains("/.grok/sessions/")
+                assert res.argv[0] == "grok" && res.argv[1] == "--resume"
+                assert raw.contains("\"type\":\"session_meta\"")
+                assert raw.contains("\"tool_calls\":[")
+                assert raw.contains("\"tool_call_id\":\"call_r2_1\"")
+                r2_assert_valid_json_or_jsonl(raw, false)
+            } else if target == "kiro" {
+                assert epath.contains("/.kiro/sessions/")
+                assert res.argv[0] == "kiro-cli" && res.argv[1] == "chat" && res.argv[2] == "--resume"
+                assert raw.contains("\"conversation_id\":")
+                assert raw.contains("\"history\":[")
+                assert raw.contains("\"toolUseId\":\"call_r2_1\"")
+                assert raw.contains("\"status\":\"success\"")
+                r2_assert_valid_json_or_jsonl(raw, true)
+            }
+        }
+
+        // Verify `--fork` on copilot, kiro, and omp creates isolated forked sessions without mutating sources
+        let fork_targets: [str; 3] = ["copilot", "kiro", "omp"]
+        for ft in fork_targets {
+            let qf: [str; 1] = ["src_cc_9h"]
+            let res_f_opt = try {
+                resolve_resume_action(
+                    cfg.clone(), tdb, qf[0..1], .Some(ft.clone()), true, true, false, .None,
+                    "global", "dev:u", "/repo/batuin", .Some("/repo/batuin"), .Some("feat/r2"),
+                    export_home, .None,
+                )?
+            } catch { _ => .None }
+            let .Some(res_f) = res_f_opt else { assert false; return }
+            assert res_f.thread.harness == ft
+            assert res_f.thread.parent_kind == .Some("fork")
+            assert res_f.exported_path.is_some()
+        }
+
+        // Round-trip verification: import all 9 materialized harness session trees into a fresh isolated DB
+        let rt_db_opt: Option<SqliteDb> = try { .Some(open_threads_db("${base}/roundtrip_threads.db", false)?) } catch { _ => .None }
+        let .Some(rt_db) = rt_db_opt else { assert false; return }
+        defer rt_db.close()
+        let rep = try { threads_import_from_home(rt_db, export_home, .None, "dev:u")? } catch { _ => { assert false; return } }
+        assert rep.harnesses_seen.len() == 9u64
+        assert rep.messages_imported >= 27u64
+    }
+}
