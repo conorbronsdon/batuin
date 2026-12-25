@@ -1,0 +1,364 @@
+/// Year-in-review shell history recap (`batuin wrapped [YEAR]`).
+/// Pure MIT clean-room implementation.
+namespace batuin
+
+pub struct WrappedCount {
+    pub label: str,
+    pub count: u64,
+}
+
+pub struct WrappedSummary {
+    pub year: i64,
+    pub total_commands: u64,
+    pub unique_commands: u64,
+    pub active_days: u64,
+    pub longest_streak_days: u64,
+    pub error_count: u64,
+    pub completed_count: u64,
+    pub busiest_hour: u64,
+    pub busiest_hour_count: u64,
+    pub busiest_month: u64,
+    pub busiest_month_count: u64,
+    pub busiest_weekday: u64,
+    pub busiest_weekday_count: u64,
+    pub top_commands: Vec<WrappedCount>,
+    pub top_dirs: Vec<WrappedCount>,
+    pub top_h1: Vec<WrappedCount>,
+    pub top_h2: Vec<WrappedCount>,
+}
+
+priv fn month_label(m: u64) -> str {
+    match m {
+        1u64 => "January",
+        2u64 => "February",
+        3u64 => "March",
+        4u64 => "April",
+        5u64 => "May",
+        6u64 => "June",
+        7u64 => "July",
+        8u64 => "August",
+        9u64 => "September",
+        10u64 => "October",
+        11u64 => "November",
+        12u64 => "December",
+        _ => "Unknown",
+    }
+}
+
+priv fn weekday_label(wd: u64) -> str {
+    match wd {
+        0u64 => "Sunday",
+        1u64 => "Monday",
+        2u64 => "Tuesday",
+        3u64 => "Wednesday",
+        4u64 => "Thursday",
+        5u64 => "Friday",
+        6u64 => "Saturday",
+        _ => "Unknown",
+    }
+}
+
+priv fn sort_counts_desc(mut items: Vec<WrappedCount>) {
+    items.sort_by({ a, b =>
+        if a.count > b.count { std.Ordering.Less }
+        else if a.count < b.count { std.Ordering.Greater }
+        else if a.label < b.label { std.Ordering.Less }
+        else if a.label > b.label { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+}
+
+priv fn top_k_from_map(m: Map<str, u64>, k: u64) -> Vec<WrappedCount> {
+    let items: Vec<WrappedCount> = []
+    m.for_each({ key, val => items.push(WrappedCount { label: key.clone(), count: val }) })
+    sort_counts_desc(mut items)
+    let out: Vec<WrappedCount> = []
+    let n = std.num.min(k, items.len())
+    for i in 0u64..n { out.push(items[i].clone()) }
+    out
+}
+
+/// Computes complete Wrapped statistics from a `HistoryTable` already filtered to `year`.
+pub fn compute_wrapped_summary(table: HistoryTable, year: i64, tz_offset_secs: i64) -> WrappedSummary {
+    let cmd_counts = Map.new<str, u64>()
+    let h1_counts = Map.new<str, u64>()
+    let h2_counts = Map.new<str, u64>()
+    let dir_counts = Map.new<str, u64>()
+    let unique_cmds = Set.new<str>()
+    let day_set = Set.new<i64>()
+
+    let hours: [u64; 24] = [0u64; 24]
+    let months: [u64; 13] = [0u64; 13]
+    let weekdays: [u64; 7] = [0u64; 7]
+
+    let error_count: u64 = 0u64
+    let completed_count: u64 = 0u64
+    let total = table.rows
+
+    for i in 0u64..total {
+        let cmd = table.cmd_str(i)
+        let _ = unique_cmds.insert(cmd.clone())
+        let head = command_head(cmd)
+        if head.len() > 0u64 {
+            let cur = cmd_counts.lookup(head) ?? 0u64
+            cmd_counts.insert(head.clone(), cur + 1u64)
+        }
+
+        let cwd = table.cwd_str(i)
+        if cwd.len() > 0u64 && cwd != "unknown" {
+            let dc = dir_counts.lookup(cwd) ?? 0u64
+            dir_counts.insert(move cwd, dc + 1u64)
+        }
+
+        let ex = table.exit_code(i)
+        if ex >= 0i64 {
+            completed_count += 1u64
+            if ex != 0i64 { error_count += 1u64 }
+        }
+
+        let local_s = (table.timestamp(i) / 1_000_000_000i64) + tz_offset_secs
+        let day_num = if local_s >= 0i64 { local_s / 86400i64 } else { (local_s - 86399i64) / 86400i64 }
+        let _ = day_set.insert(day_num)
+
+        let (_y, mo, _da, hr, wd) = epoch_secs_to_civil(local_s)
+        if hr >= 0i64 && hr < 24i64 { hours[hr.to_u64()] += 1u64 }
+        if mo >= 1i64 && mo <= 12i64 { months[mo.to_u64()] += 1u64 }
+        if wd >= 0i64 && wd < 7i64 { weekdays[wd.to_u64()] += 1u64 }
+
+        if head.len() > 0u64 {
+            if mo <= 6i64 {
+                let c1 = h1_counts.lookup(head) ?? 0u64
+                h1_counts.insert(move head, c1 + 1u64)
+            } else {
+                let c2 = h2_counts.lookup(head) ?? 0u64
+                h2_counts.insert(move head, c2 + 1u64)
+            }
+        }
+    }
+
+    // Compute longest consecutive daily streak
+    let days_vec: Vec<i64> = []
+    day_set.for_each({ d => days_vec.push(d) })
+    days_vec.sort_by({ a, b =>
+        if a < b { std.Ordering.Less }
+        else if a > b { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    let longest_streak: u64 = 0u64
+    let cur_streak: u64 = 0u64
+    let prev_day: i64 = -999999i64
+    for d in days_vec {
+        if cur_streak == 0u64 || d == prev_day + 1i64 {
+            cur_streak += 1u64
+        } else {
+            cur_streak = 1u64
+        }
+        if cur_streak > longest_streak { longest_streak = cur_streak }
+        prev_day = d
+    }
+
+    let best_hr: u64 = 0u64
+    let best_hr_c: u64 = 0u64
+    for h in 0u64..24u64 {
+        if hours[h] > best_hr_c { best_hr_c = hours[h]; best_hr = h }
+    }
+
+    let best_mo: u64 = 1u64
+    let best_mo_c: u64 = 0u64
+    for m in 1u64..13u64 {
+        if months[m] > best_mo_c { best_mo_c = months[m]; best_mo = m }
+    }
+
+    let best_wd: u64 = 0u64
+    let best_wd_c: u64 = 0u64
+    for w in 0u64..7u64 {
+        if weekdays[w] > best_wd_c { best_wd_c = weekdays[w]; best_wd = w }
+    }
+
+    WrappedSummary {
+        year,
+        total_commands: total,
+        unique_commands: unique_cmds.len(),
+        active_days: days_vec.len(),
+        longest_streak_days: longest_streak,
+        error_count,
+        completed_count,
+        busiest_hour: best_hr,
+        busiest_hour_count: best_hr_c,
+        busiest_month: best_mo,
+        busiest_month_count: best_mo_c,
+        busiest_weekday: best_wd,
+        busiest_weekday_count: best_wd_c,
+        top_commands: top_k_from_map(cmd_counts, 10u64),
+        top_dirs: top_k_from_map(dir_counts, 5u64),
+        top_h1: top_k_from_map(h1_counts, 3u64),
+        top_h2: top_k_from_map(h2_counts, 3u64),
+    }
+}
+
+priv fn format_pct_1dp(num: u64, den: u64) -> str {
+    if den == 0u64 { return "0.0%" }
+    let tenths = (num * 1000u64) / den
+    let whole = tenths / 10u64
+    let frac = tenths % 10u64
+    "${whole}.${frac}%"
+}
+
+priv fn push_2d_u64(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte(48u8 + ((v / 10u64) % 10u64).to_u8())
+    out.push_byte(48u8 + (v % 10u64).to_u8())
+}
+
+pub fn format_wrapped_report(s: WrappedSummary) -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("+------------------------------------+\n")
+    out.push_str("|        BATUIN WRAPPED ")
+    out.push_i64(s.year)
+    out.push_str("         |\n")
+    out.push_str("|    Your Year in Shell History      |\n")
+    out.push_str("+------------------------------------+\n\n")
+
+    if s.total_commands == 0u64 {
+        out.push_str("No commands recorded for ")
+        out.push_i64(s.year)
+        out.push_str(".\n")
+        return try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    }
+
+    let avg_day = s.total_commands / 365u64
+    out.push_str("In ")
+    out.push_i64(s.year)
+    out.push_str(", you ran ")
+    out.push_u64(s.total_commands)
+    out.push_str(" commands (~")
+    out.push_u64(avg_day)
+    out.push_str("/day) across ")
+    out.push_u64(s.active_days)
+    out.push_str(" active days.\n")
+    out.push_str("Unique commands:  ")
+    out.push_u64(s.unique_commands)
+    out.push_byte('\n')
+    out.push_str("Longest streak:   ")
+    out.push_u64(s.longest_streak_days)
+    out.push_str(" consecutive days\n")
+    out.push_str("Error rate:       ")
+    out.push_str(format_pct_1dp(s.error_count, s.completed_count))
+    out.push_str(" (")
+    out.push_u64(s.error_count)
+    out.push_str(" non-zero exits)\n\n")
+
+    out.push_str("Top Commands:\n")
+    let max_c = if s.top_commands.len() > 0u64 { s.top_commands[0].count } else { 1u64 }
+    for item in s.top_commands {
+        let bar = if max_c > 0u64 { (item.count * 10u64 + max_c - 1u64) / max_c } else { 0u64 }
+        out.push_byte('[')
+        for b in 0u64..10u64 {
+            if b < bar { out.push_byte('#') } else { out.push_byte(' ') }
+        }
+        out.push_str("] ")
+        out.push_u64(item.count)
+        out.push_str("\t")
+        out.push_str(item.label)
+        out.push_byte('\n')
+    }
+
+    out.push_str("\nPeak Activity:\n")
+    out.push_str("  Busiest month:  ")
+    out.push_str(month_label(s.busiest_month))
+    out.push_str(" (")
+    out.push_u64(s.busiest_month_count)
+    out.push_str(" commands)\n")
+    out.push_str("  Busiest day:    ")
+    out.push_str(weekday_label(s.busiest_weekday))
+    out.push_str(" (")
+    out.push_u64(s.busiest_weekday_count)
+    out.push_str(" commands)\n")
+    out.push_str("  Busiest hour:   ")
+    push_2d_u64(mut out, s.busiest_hour)
+    out.push_str(":00 (")
+    out.push_u64(s.busiest_hour_count)
+    out.push_str(" commands)\n")
+
+    if s.top_dirs.len() > 0u64 {
+        out.push_str("\nTop Directories:\n")
+        for d in s.top_dirs {
+            out.push_str("  ")
+            out.push_u64(d.count)
+            out.push_str("\t")
+            out.push_str(d.label)
+            out.push_byte('\n')
+        }
+    }
+
+    if s.top_h1.len() > 0u64 || s.top_h2.len() > 0u64 {
+        out.push_str("\nCommand Evolution:\n")
+        out.push_str("  First half of ")
+        out.push_i64(s.year)
+        out.push_str(":\n")
+        for item in s.top_h1 {
+            out.push_str("    ")
+            out.push_str(item.label)
+            out.push_str(" (")
+            out.push_u64(item.count)
+            out.push_str(" times)\n")
+        }
+        out.push_str("  Second half of ")
+        out.push_i64(s.year)
+        out.push_str(":\n")
+        for item in s.top_h2 {
+            out.push_str("    ")
+            out.push_str(item.label)
+            out.push_str(" (")
+            out.push_u64(item.count)
+            out.push_str(" times)\n")
+        }
+    }
+
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+/// CLI entry point for `batuin wrapped [YEAR]`.
+pub fn cmd_wrapped(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SysNative, std.sys.Fs, std.sys.Stdio } {
+    let now_ns = sys_wall_time_ns()
+    let tz_off = resolve_tz_offset_secs(cfg.timezone, now_ns / 1_000_000_000i64)
+    let (cur_y, cur_m, _d, _h, _w) = epoch_secs_to_civil((now_ns / 1_000_000_000i64) + tz_off)
+    // Default: this year in December, otherwise last year (matches Atuin 18.24.5)
+    let year = if cur_m == 12i64 { cur_y } else { cur_y - 1i64 }
+
+    for i in 2u64..args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            io_println("Usage: batuin wrapped [YEAR]")
+            return 0u8
+        }
+        if !a.starts_with("-") {
+            let parsed_opt: Option<i64> = try { .Some(std.num.parse_i64(a)?) } catch { _ => .None }
+            if parsed_opt is .Some(y) { year = y }
+        }
+    }
+
+    let ns: i64 = 1_000_000_000i64
+    let start_ns = (civil_date_to_epoch_secs(year, 1i64, 1i64) - tz_off) * ns - 1i64
+    let end_ns = (civil_date_to_epoch_secs(year + 1i64, 1i64, 1i64) - tz_off) * ns
+
+    let db = try { open_history_db(cfg.db_path, true)? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin wrapped: ${message}")
+            return 1u8
+        },
+    }
+    defer db.close()
+
+    let table = try {
+        history_load_compact(db, .None, .None, .None, .None, .None, .Some(end_ns), .Some(start_ns), false, 0u64)?
+    } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin wrapped: ${message}")
+            return 1u8
+        },
+    }
+
+    let summary = compute_wrapped_summary(table, year, tz_off)
+    io_print(format_wrapped_report(summary))
+    0u8
+}

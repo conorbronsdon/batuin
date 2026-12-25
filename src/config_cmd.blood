@@ -1,0 +1,710 @@
+/// Configuration, setup, info, completions, contributors, and update commands:
+/// - `batuin config get|set|enable|disable|print`
+/// - `batuin default-config`
+/// - `batuin info`
+/// - `batuin gen-completions --shell <zsh|bash|fish|nu|powershell|elvish> [--out-dir <DIR>]`
+/// - `batuin contributors`
+/// - `batuin setup [OPTIONS]`
+/// - `batuin update [OPTIONS]`
+/// Pure MIT clean-room implementation.
+namespace batuin
+
+// ---------- TOML formatting helpers ----------
+
+priv fn format_toml_value(v: toml.Value) -> str {
+    match v {
+        toml.Value.Str(s) => s.clone(),
+        toml.Value.Int(n) => "${n}",
+        toml.Value.Float(f) => "${f}",
+        toml.Value.Bool(b) => if b { "true" } else { "false" },
+        toml.Value.Array(items) => {
+            let out = std.bytes.Bytes.with_capacity(64u64)
+            out.push_byte('[')
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_str(", ") }
+                out.push_str(format_toml_literal(items[i]))
+            }
+            out.push_byte(']')
+            try { out.to_str()? } catch { std.Malformed { .. } => "[]" }
+        },
+        toml.Value.Table(pairs) => {
+            let out = std.bytes.Bytes.with_capacity(128u64)
+            for i in 0u64..pairs.len() {
+                let ent = pairs[i]
+                out.push_str(ent.key)
+                out.push_str(" = ")
+                out.push_str(format_toml_literal(ent.value))
+                out.push_byte('\n')
+            }
+            try { out.to_str()? } catch { std.Malformed { .. } => "" }
+        },
+        _ => "",
+    }
+}
+
+priv fn escape_toml_string(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 4u64)
+    out.push_byte('"')
+    let b: [u8] = s
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == '"' { out.push_str("\\\"") }
+        else if c == '\\' { out.push_str("\\\\") }
+        else if c == '\n' { out.push_str("\\n") }
+        else if c == '\r' { out.push_str("\\r") }
+        else if c == '\t' { out.push_str("\\t") }
+        else { out.push_byte(c) }
+    }
+    out.push_byte('"')
+    try { out.to_str()? } catch { std.Malformed { .. } => "\"\"" }
+}
+
+priv fn format_toml_literal(v: toml.Value) -> str {
+    match v {
+        toml.Value.Str(s) => escape_toml_string(s),
+        toml.Value.Int(n) => "${n}",
+        toml.Value.Float(f) => "${f}",
+        toml.Value.Bool(b) => if b { "true" } else { "false" },
+        toml.Value.Array(items) => {
+            let out = std.bytes.Bytes.with_capacity(64u64)
+            out.push_byte('[')
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_str(", ") }
+                out.push_str(format_toml_literal(items[i]))
+            }
+            out.push_byte(']')
+            try { out.to_str()? } catch { std.Malformed { .. } => "[]" }
+        },
+        toml.Value.Table(pairs) => {
+            let out = std.bytes.Bytes.with_capacity(64u64)
+            out.push_str("{ ")
+            for i in 0u64..pairs.len() {
+                if i > 0u64 { out.push_str(", ") }
+                let ent = pairs[i]
+                out.push_str(ent.key)
+                out.push_str(" = ")
+                out.push_str(format_toml_literal(ent.value))
+            }
+            out.push_str(" }")
+            try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+        },
+        _ => "\"\"",
+    }
+}
+
+/// Converts a user string + type hint (`auto`, `string`, `boolean`, `integer`, `float`)
+/// into a valid TOML value literal.
+pub fn encode_toml_typed_literal(val: str, ty: str) -> str {
+    if ty == "string" { return escape_toml_string(val) }
+    if ty == "boolean" {
+        let lower = val.trim()
+        if lower == "true" || lower == "1" || lower == "yes" { return "true" }
+        return "false"
+    }
+    if ty == "integer" {
+        let n_opt: Option<i64> = try { .Some(std.num.parse_i64(val.trim())?) } catch { _ => .None }
+        if n_opt is .Some(n) { return "${n}" }
+        return "0"
+    }
+    if ty == "float" {
+        return val.trim().clone()
+    }
+    // auto detection
+    let t = val.trim()
+    if t == "true" || t == "false" { return t.clone() }
+    let i_opt: Option<i64> = try { .Some(std.num.parse_i64(t)?) } catch { _ => .None }
+    if i_opt is .Some(_) { return t.clone() }
+    // Check float literal (digits + one dot + digits)
+    if t.contains(".") && t.len() >= 3u64 {
+        let tb: [u8] = t
+        let ok = true
+        let dots: u64 = 0u64
+        for idx in 0u64..tb.len() {
+            let c = tb[idx]
+            if c == '.' { dots += 1u64 }
+            else if c == '-' && idx == 0u64 { continue }
+            else if c < '0' || c > '9' { ok = false; break }
+        }
+        if ok && dots == 1u64 { return t.clone() }
+    }
+    escape_toml_string(val)
+}
+
+/// Looks up a resolved configuration value from `Config` for well-known keys.
+pub fn config_resolved_value(cfg: Config, key: str) -> Option<str> {
+    if key == "db_path" { return .Some(cfg.db_path.clone()) }
+    if key == "record_store_path" { return .Some(cfg.record_store_path.clone()) }
+    if key == "meta_store_path" { return .Some(cfg.meta_store_path.clone()) }
+    if key == "key_path" { return .Some(cfg.key_path.clone()) }
+    if key == "session_path" { return .Some(cfg.session_path.clone()) }
+    if key == "sync_address" { return .Some(cfg.sync_address.clone()) }
+    if key == "search_mode" { return .Some(cfg.search_mode.clone()) }
+    if key == "filter_mode" { return .Some(cfg.filter_mode.clone()) }
+    if key == "inline_height" { return .Some("${cfg.inline_height}") }
+    if key == "style" { return .Some(cfg.style.clone()) }
+    if key == "invert" { return .Some(if cfg.invert { "true" } else { "false" }) }
+    if key == "show_preview" { return .Some(if cfg.show_preview { "true" } else { "false" }) }
+    if key == "history_format" { return .Some(cfg.history_format.clone()) }
+    if key == "strip_trailing_whitespace" { return .Some(if cfg.strip_trailing_whitespace { "true" } else { "false" }) }
+    if key == "workspaces" { return .Some(if cfg.workspaces { "true" } else { "false" }) }
+    if key == "sync.records" { return .Some(if cfg.sync_records { "true" } else { "false" }) }
+    if key == "auto_sync" { return .Some(if cfg.auto_sync { "true" } else { "false" }) }
+    if key == "exit_mode" { return .Some(cfg.exit_mode.clone()) }
+    if key == "timezone" { return .Some(cfg.timezone.clone()) }
+    if key == "bind_ctrl_r" { return .Some(if cfg.bind_ctrl_r { "true" } else { "false" }) }
+    if key == "bind_up_arrow" { return .Some(if cfg.bind_up_arrow { "true" } else { "false" }) }
+    .None
+}
+
+/// Applies a comment-preserving TOML key/value edit to `config_file`, creating the file if needed.
+pub fn config_file_set_raw(config_file: str, key: str, raw_literal: str) -> bool needs { std.sys.Fs } {
+    ensure_parent_dir(config_file)
+    let existing = try { std.sys.Fs.read_text(config_file)? } catch { _ => "" }
+    let updated_opt: Option<str> = try {
+        .Some(toml.set_value(existing, key, raw_literal)?)
+    } catch {
+        _ => .None,
+    }
+    let updated = match updated_opt {
+        .Some(u) => u,
+        .None => {
+            // Fallback append for simple top-level or nested table creation
+            let out = std.bytes.Bytes.with_capacity(existing.len() + key.len() + raw_literal.len() + 16u64)
+            out.push_str(existing)
+            if existing.len() > 0u64 && !existing.ends_with("\n") { out.push_byte('\n') }
+            if key.contains(".") {
+                let parts = key.split(".")
+                if parts.len() == 2u64 {
+                    out.push_byte('[')
+                    out.push_str(parts[0])
+                    out.push_str("]\n")
+                    out.push_str(parts[1])
+                    out.push_str(" = ")
+                    out.push_str(raw_literal)
+                    out.push_byte('\n')
+                } else {
+                    out.push_str(key)
+                    out.push_str(" = ")
+                    out.push_str(raw_literal)
+                    out.push_byte('\n')
+                }
+            } else {
+                out.push_str(key)
+                out.push_str(" = ")
+                out.push_str(raw_literal)
+                out.push_byte('\n')
+            }
+            try { out.to_str()? } catch { std.Malformed { .. } => return false }
+        },
+    }
+    try {
+        std.sys.write_text(config_file, updated)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+// ---------- `batuin config get|set|enable|disable|print` ----------
+
+pub fn cmd_config_entry(cfg: Config, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 3u64 {
+        std.sys.Stdio.eprintln("usage: batuin config <get|set|enable|disable|print> [OPTIONS]")
+        return 2u8
+    }
+    let sub = args[2]
+    let config_file = "${cfg.config_dir}/config.toml"
+
+    if sub == "get" {
+        let resolved = false
+        let verbose = false
+        let key = ""
+        for i in 3u64..args.len() {
+            let a = args[i]
+            if a == "-r" || a == "--resolved" { resolved = true }
+            else if a == "-v" || a == "--verbose" { verbose = true }
+            else if !a.starts_with("-") && key.len() == 0u64 { key = a.clone() }
+        }
+        if key.len() == 0u64 {
+            std.sys.Stdio.eprintln("usage: batuin config get [-r|--resolved] [-v|--verbose] <KEY>")
+            return 2u8
+        }
+
+        let file_val: Option<str> = .None
+        let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(config_file)?) } catch { _ => .None }
+        if raw_opt is .Some(txt) {
+            let parsed_opt: Option<toml.Value> = try { .Some(toml.parse(txt)?) } catch { _ => .None }
+            if parsed_opt is .Some(doc) {
+                let q_opt: Option<toml.Value> = try { doc.query(key)? } catch { _ => .None }
+                if q_opt is .Some(v) {
+                    file_val = .Some(format_toml_value(v))
+                }
+            }
+        }
+        let file_val_fallback = match file_val {
+            .Some(fv) => fv.clone(),
+            .None => "",
+        }
+        let res_val = config_resolved_value(cfg, key) ?? file_val_fallback
+
+        if verbose {
+            io_println("Config file:")
+            match file_val {
+                .Some(fv) => io_println("  ${fv}"),
+                .None => io_println("  <unset>"),
+            }
+            io_println("\nResolved:")
+            io_println("  ${res_val}")
+            return 0u8
+        }
+        if resolved {
+            if res_val.len() > 0u64 {
+                io_println(res_val)
+                return 0u8
+            }
+            std.sys.Stdio.eprintln("batuin config get: key '${key}' not found")
+            return 1u8
+        }
+        match file_val {
+            .Some(fv) => { io_println(fv); return 0u8 },
+            .None => {
+                if config_resolved_value(cfg, key) is .Some(rv) {
+                    io_println(rv)
+                    return 0u8
+                }
+                std.sys.Stdio.eprintln("batuin config get: key '${key}' not set in ${config_file}")
+                return 1u8
+            },
+        }
+    }
+
+    if sub == "set" {
+        let ty = "auto"
+        let pos: Vec<str> = []
+        let i: u64 = 3u64
+        while i < args.len() {
+            let a = args[i]
+            if (a == "-t" || a == "--type") && i + 1u64 < args.len() {
+                ty = args[i + 1u64].clone()
+                i += 2u64
+                continue
+            }
+            if a.starts_with("--type=") {
+                ty = a[7..a.len()].clone()
+                i += 1u64
+                continue
+            }
+            if !a.starts_with("-") { pos.push(a.clone()) }
+            i += 1u64
+        }
+        if pos.len() < 2u64 {
+            std.sys.Stdio.eprintln("usage: batuin config set [-t auto|string|boolean|integer|float] <KEY> <VALUE>")
+            return 2u8
+        }
+        let key = pos[0]
+        let val = pos[1]
+        let raw_lit = encode_toml_typed_literal(val, ty)
+        if !config_file_set_raw(config_file, key, raw_lit) {
+            std.sys.Stdio.eprintln("batuin config set: failed to write ${config_file}")
+            return 1u8
+        }
+        return 0u8
+    }
+
+    if sub == "enable" {
+        if args.len() < 4u64 {
+            std.sys.Stdio.eprintln("usage: batuin config enable <daemon|output-capture|threads>")
+            return 2u8
+        }
+        let feat = args[3]
+        if feat == "daemon" {
+            let _ = config_file_set_raw(config_file, "daemon.enabled", "true")
+            let _ = config_file_set_raw(config_file, "daemon.autostart", "true")
+            let _ = config_file_set_raw(config_file, "search_mode", "\"daemon-fuzzy\"")
+            io_println("Enabled daemon (daemon.enabled=true, daemon.autostart=true, search_mode=\"daemon-fuzzy\").")
+            return 0u8
+        }
+        if feat == "output-capture" {
+            let _ = config_file_set_raw(config_file, "daemon.enabled", "true")
+            let _ = config_file_set_raw(config_file, "daemon.autostart", "true")
+            let _ = config_file_set_raw(config_file, "pty_proxy.enabled", "true")
+            io_println("Enabled output-capture (and daemon dependency).")
+            return 0u8
+        }
+        if feat == "threads" {
+            let _ = config_file_set_raw(config_file, "daemon.enabled", "true")
+            let _ = config_file_set_raw(config_file, "daemon.autostart", "true")
+            let _ = config_file_set_raw(config_file, "threads.enabled", "true")
+            io_println("Enabled threads (and daemon dependency).")
+            return 0u8
+        }
+        std.sys.Stdio.eprintln("batuin config enable: unknown feature '${feat}' (expected daemon, output-capture, or threads)")
+        return 2u8
+    }
+
+    if sub == "disable" {
+        if args.len() < 4u64 {
+            std.sys.Stdio.eprintln("usage: batuin config disable <daemon|output-capture|threads>")
+            return 2u8
+        }
+        let feat = args[3]
+        if feat == "daemon" {
+            let _ = config_file_set_raw(config_file, "daemon.enabled", "false")
+            let _ = config_file_set_raw(config_file, "daemon.autostart", "false")
+            let _ = config_file_set_raw(config_file, "search_mode", "\"fuzzy\"")
+            io_println("Disabled daemon.")
+            return 0u8
+        }
+        if feat == "output-capture" {
+            let _ = config_file_set_raw(config_file, "pty_proxy.enabled", "false")
+            io_println("Disabled output-capture.")
+            return 0u8
+        }
+        if feat == "threads" {
+            let _ = config_file_set_raw(config_file, "threads.enabled", "false")
+            io_println("Disabled threads.")
+            return 0u8
+        }
+        std.sys.Stdio.eprintln("batuin config disable: unknown feature '${feat}' (expected daemon, output-capture, or threads)")
+        return 2u8
+    }
+
+    if sub == "print" {
+        let key_opt: Option<str> = if args.len() >= 4u64 && !args[3].starts_with("-") { .Some(args[3].clone()) } else { .None }
+        let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(config_file)?) } catch { _ => .None }
+        if key_opt is .Some(key) {
+            if raw_opt is .Some(txt) {
+                let parsed_opt: Option<toml.Value> = try { .Some(toml.parse(txt)?) } catch { _ => .None }
+                if parsed_opt is .Some(doc) {
+                    let q_opt: Option<toml.Value> = try { doc.query(key)? } catch { _ => .None }
+                    if q_opt is .Some(v) {
+                        if v is toml.Value.Table(_) {
+                            io_print(format_toml_value(v))
+                        } else {
+                            io_println("${key} = ${format_toml_literal(v)}")
+                        }
+                        return 0u8
+                    }
+                }
+            }
+            if config_resolved_value(cfg, key) is .Some(rv) {
+                let lit = encode_toml_typed_literal(rv, "auto")
+                io_println("${key} = ${lit}")
+                return 0u8
+            }
+            std.sys.Stdio.eprintln("batuin config print: key '${key}' not found")
+            return 1u8
+        }
+        match raw_opt {
+            .Some(txt) => {
+                io_print(txt)
+                if txt.len() > 0u64 && !txt.ends_with("\n") { io_println("") }
+            },
+            .None => {
+                io_println("search_mode = ${escape_toml_string(cfg.search_mode)}")
+                io_println("filter_mode = ${escape_toml_string(cfg.filter_mode)}")
+                io_println("style = ${escape_toml_string(cfg.style)}")
+                io_println("inline_height = ${cfg.inline_height}")
+                io_println("invert = ${if cfg.invert { "true" } else { "false" }}")
+                io_println("show_preview = ${if cfg.show_preview { "true" } else { "false" }}")
+                io_println("workspaces = ${if cfg.workspaces { "true" } else { "false" }}")
+                io_println("auto_sync = ${if cfg.auto_sync { "true" } else { "false" }}")
+                io_println("sync_address = ${escape_toml_string(cfg.sync_address)}")
+                io_println("timezone = ${escape_toml_string(cfg.timezone)}")
+                io_println("\n[sync]")
+                io_println("records = ${if cfg.sync_records { "true" } else { "false" }}")
+            },
+        }
+        return 0u8
+    }
+
+    std.sys.Stdio.eprintln("batuin config: unknown subcommand '${sub}'")
+    2u8
+}
+
+// ---------- `batuin default-config` ----------
+
+pub fn default_config_toml() -> str {
+    let out = std.bytes.Bytes.with_capacity(2048u64)
+    out.push_str("## Default batuin configuration (Atuin 18.24.5 compatible, MIT)\n\n")
+    out.push_str("## Default timezone: \"local\" / \"l\" or UTC offset like \"+9\", \"-05:30\"\n")
+    out.push_str("# timezone = \"local\"\n\n")
+    out.push_str("## Enable or disable automatic sync\n")
+    out.push_str("# auto_sync = false\n\n")
+    out.push_str("## Address of the Atuin Sync v2 server\n")
+    out.push_str("# sync_address = \"https://api.atuin.sh\"\n\n")
+    out.push_str("## Sync interval (e.g. \"5m\", \"1h\", \"0\")\n")
+    out.push_str("# sync_frequency = \"5m\"\n\n")
+    out.push_str("## Search mode: \"prefix\", \"fulltext\", \"fuzzy\", \"daemon-fuzzy\"\n")
+    out.push_str("# search_mode = \"fuzzy\"\n\n")
+    out.push_str("## Filter mode: \"global\", \"host\", \"session\", \"directory\", \"workspace\"\n")
+    out.push_str("# filter_mode = \"global\"\n\n")
+    out.push_str("## Enable git workspace filtering\n")
+    out.push_str("# workspaces = true\n\n")
+    out.push_str("## TUI style: \"auto\", \"full\", \"compact\"\n")
+    out.push_str("# style = \"compact\"\n\n")
+    out.push_str("## Maximum lines for inline TUI (0 = fullscreen alt-screen)\n")
+    out.push_str("# inline_height = 40\n\n")
+    out.push_str("## Invert UI layout (prompt at top)\n")
+    out.push_str("# invert = false\n\n")
+    out.push_str("## Show selected command preview bar\n")
+    out.push_str("# show_preview = true\n\n")
+    out.push_str("## Keybindings enabled by `batuin init`\n")
+    out.push_str("# bind_ctrl_r = true\n")
+    out.push_str("# bind_up_arrow = true\n\n")
+    out.push_str("## Exit mode on Esc: \"return-original\" or \"return-query\"\n")
+    out.push_str("# exit_mode = \"return-original\"\n\n")
+    out.push_str("## Output format for `history list` and `search`\n")
+    out.push_str("# history_format = \"{time}\\t{command}\\t{duration}\"\n\n")
+    out.push_str("## Strip trailing whitespace before saving commands\n")
+    out.push_str("# strip_trailing_whitespace = true\n\n")
+    out.push_str("## POSIX extended regexes excluding matching commands or directories\n")
+    out.push_str("# history_filter = [\n#   \"^secret-cmd\",\n# ]\n")
+    out.push_str("# cwd_filter = [\n#   \"^/private\",\n# ]\n\n")
+    out.push_str("[sync]\n")
+    out.push_str("# records = true\n\n")
+    out.push_str("[daemon]\n")
+    out.push_str("# enabled = false\n")
+    out.push_str("# autostart = false\n\n")
+    out.push_str("[pty_proxy]\n")
+    out.push_str("# enabled = false\n\n")
+    out.push_str("[threads]\n")
+    out.push_str("# enabled = false\n")
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn cmd_default_config() -> u8 needs { std.sys.Stdio } {
+    io_print(default_config_toml())
+    0u8
+}
+
+// ---------- `batuin info` ----------
+
+priv fn env_display(name: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) => "\"${v}\"",
+        .None => "None",
+    }
+}
+
+pub fn cmd_info(cfg: Config) -> u8 needs { SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let host_id = try { resolve_host_id_fast(cfg)? } catch { _ => "unavailable" }
+    io_println("Config files:")
+    io_println("client config: \"${cfg.config_dir}/config.toml\"")
+    io_println("server config: \"${cfg.config_dir}/server.toml\"")
+    io_println("client db path: ${cfg.db_path}")
+    io_println("record store path: ${cfg.record_store_path}")
+    io_println("key path: ${cfg.key_path}")
+    io_println("meta db path: ${cfg.meta_store_path}")
+    io_println("\nEnv Vars:")
+    io_println("ATUIN_HOME = ${env_display("ATUIN_HOME")}")
+    io_println("ATUIN_CONFIG_DIR = ${env_display("ATUIN_CONFIG_DIR")}")
+    io_println("ATUIN_DB_PATH = ${env_display("ATUIN_DB_PATH")}")
+    io_println("ATUIN_SYNC_ADDRESS = ${env_display("ATUIN_SYNC_ADDRESS")}")
+    io_println("ATUIN_SESSION = ${env_display("ATUIN_SESSION")}")
+    io_println("ATUIN_SHELL = ${env_display("ATUIN_SHELL")}")
+    io_println("\nVersion info:")
+    io_println("version: ${BATUIN_VERSION} (Atuin 18.24.5 compatible)")
+    io_println("license: MIT")
+    io_println("\nHost info:")
+    io_println("host id: ${host_id}")
+    0u8
+}
+
+// ---------- `batuin gen-completions` ----------
+
+pub fn generate_completions(shell: str) -> Option<(str, str)> {
+    let cmds = "search history stats wrapped init import config default-config info gen-completions setup update contributors key login logout register status sync store account kv dotfiles scripts daemon output pty-proxy mcp threads resume ai hook doctor uuid"
+    if shell == "zsh" {
+        let s = "#compdef batuin\n\n_batuin() {\n    local -a commands\n    commands=(\n        'search:Interactive and CLI history search'\n        'history:Manipulate shell history (start, end, list, last, prune, dedup, tail, init-store)'\n        'stats:Calculate shell history statistics'\n        'wrapped:Show year-in-review shell history recap'\n        'init:Print shell hook integration script'\n        'import:Import history from another shell'\n        'config:Get, set, enable, disable, or print config.toml'\n        'default-config:Print default config.toml'\n        'info:Show batuin paths, env vars, and host info'\n        'gen-completions:Generate shell completions'\n        'setup:Configure batuin features'\n        'update:Show version and update information'\n        'contributors:List batuin contributors'\n        'key:Print encryption key'\n        'login:Log into Sync v2 server'\n        'logout:Log out of Sync v2 server'\n        'register:Register account on Sync v2 server'\n        'status:Show sync status'\n        'sync:Synchronize encrypted records'\n        'store:Manage encrypted record store'\n        'account:Manage sync account'\n        'kv:Key-value store'\n        'dotfiles:Synced dotfiles aliases and vars'\n        'scripts:Synced scripts'\n        'daemon:Manage background daemon'\n        'output:Work with captured command output'\n        'pty-proxy:PTY proxy'\n        'mcp:Start stdio MCP server'\n        'threads:Manage captured AI agent threads'\n        'resume:Resume a captured AI agent thread'\n        'ai:Natural language command assistant'\n        'hook:Manage AI agent shell hooks'\n        'doctor:Run diagnostics'\n        'uuid:Generate a UUIDv7'\n    )\n    _describe 'command' commands\n}\n\n_batuin \"$$@\"\n"
+        return .Some(("_batuin", s))
+    }
+    if shell == "bash" {
+        let s = "# batuin bash completion (MIT)\n_batuin_completions() {\n    local cur=\"$${COMP_WORDS[COMP_CWORD]}\"\n    if [[ $${COMP_CWORD} -eq 1 ]]; then\n        COMPREPLY=( $$(compgen -W \"${cmds}\" -- \"$$cur\") )\n        return 0\n    fi\n    case \"$${COMP_WORDS[1]}\" in\n        history) COMPREPLY=( $$(compgen -W \"start end list last prune dedup tail init-store\" -- \"$$cur\") ) ;;\n        init) COMPREPLY=( $$(compgen -W \"zsh bash fish nu xonsh powershell\" -- \"$$cur\") ) ;;\n        import) COMPREPLY=( $$(compgen -W \"auto zsh zsh-hist-db bash fish nu nu-hist-db xonsh xonsh-sqlite powershell replxx resh\" -- \"$$cur\") ) ;;\n        config) COMPREPLY=( $$(compgen -W \"get set enable disable print\" -- \"$$cur\") ) ;;\n        store) COMPREPLY=( $$(compgen -W \"status verify rebuild push pull compact purge rekey\" -- \"$$cur\") ) ;;\n        gen-completions) COMPREPLY=( $$(compgen -W \"--shell --out-dir\" -- \"$$cur\") ) ;;\n    esac\n}\ncomplete -F _batuin_completions batuin\n"
+        return .Some(("batuin.bash", s))
+    }
+    if shell == "fish" {
+        let s = "# batuin fish completion (MIT)\ncomplete -c batuin -f\ncomplete -c batuin -n '__fish_use_subcommand' -a '${cmds}'\ncomplete -c batuin -n '__fish_seen_subcommand_from history' -a 'start end list last prune dedup tail init-store'\ncomplete -c batuin -n '__fish_seen_subcommand_from init' -a 'zsh bash fish nu xonsh powershell'\ncomplete -c batuin -n '__fish_seen_subcommand_from import' -a 'auto zsh zsh-hist-db bash fish nu nu-hist-db xonsh xonsh-sqlite powershell replxx resh'\ncomplete -c batuin -n '__fish_seen_subcommand_from config' -a 'get set enable disable print'\ncomplete -c batuin -n '__fish_seen_subcommand_from store' -a 'status verify rebuild push pull compact purge rekey'\n"
+        return .Some(("batuin.fish", s))
+    }
+    if shell == "nu" || shell == "nushell" {
+        let s = "# batuin nushell completion (MIT)\ndef \"nu-complete batuin subcommands\" [] {\n    [search history stats wrapped init import config default-config info gen-completions setup update contributors key login logout register status sync store account kv dotfiles scripts daemon output pty-proxy mcp threads resume ai hook doctor uuid]\n}\nexport extern \"batuin\" [\n    subcommand?: string@\"nu-complete batuin subcommands\"\n    --help(-h)\n    --version(-V)\n]\n"
+        return .Some(("batuin.nu", s))
+    }
+    if shell == "powershell" || shell == "pwsh" {
+        let s = "# batuin PowerShell completion (MIT)\nRegister-ArgumentCompleter -Native -CommandName batuin -ScriptBlock {\n    param($$wordToComplete, $$commandAst, $$cursorPosition)\n    @('${cmds}'.Split(' ')) | Where-Object { $$_ -like \"$$wordToComplete*\" } | ForEach-Object {\n        [System.Management.Automation.CompletionResult]::new($$_, $$_, 'ParameterValue', $$_)\n    }\n}\n"
+        return .Some(("_batuin.ps1", s))
+    }
+    if shell == "elvish" {
+        let s = "# batuin elvish completion (MIT)\nset edit:completion:arg-completer[batuin] = {|@words|\n    if (== (count $$words) 2) {\n        put search history stats wrapped init import config default-config info gen-completions setup update contributors key login logout register status sync store account kv dotfiles scripts daemon output pty-proxy mcp threads resume ai hook doctor uuid\n    }\n}\n"
+        return .Some(("batuin.elv", s))
+    }
+    .None
+}
+
+pub fn cmd_gen_completions(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let shell = ""
+    let out_dir: Option<str> = .None
+    let i: u64 = 2u64
+    while i < args.len() {
+        let a = args[i]
+        if (a == "-s" || a == "--shell") && i + 1u64 < args.len() {
+            shell = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--shell=") {
+            shell = a[8..a.len()].clone()
+            i += 1u64
+            continue
+        }
+        if (a == "-o" || a == "--out-dir") && i + 1u64 < args.len() {
+            out_dir = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--out-dir=") {
+            out_dir = .Some(a[10..a.len()].clone())
+            i += 1u64
+            continue
+        }
+        i += 1u64
+    }
+    let .Some((fname, content)) = generate_completions(shell) else {
+        std.sys.Stdio.eprintln("usage: batuin gen-completions --shell <zsh|bash|fish|nu|nushell|powershell|elvish> [--out-dir <DIR>]")
+        return 2u8
+    }
+    if out_dir is .Some(dir) {
+        let target = "${dir}/${fname}"
+        ensure_parent_dir(target)
+        let ok = try { std.sys.write_text(target, content)?; true } catch { _ => false }
+        if !ok {
+            std.sys.Stdio.eprintln("batuin gen-completions: failed to write ${target}")
+            return 1u8
+        }
+        io_println("Wrote ${target}")
+        return 0u8
+    }
+    io_print(content)
+    0u8
+}
+
+// ---------- `batuin contributors`, `setup`, `update` ----------
+
+pub fn cmd_contributors() -> u8 needs { std.sys.Stdio } {
+    io_println("batuin contributors (pure MIT clean-room Blood implementation):")
+    io_println("  batuin authors & Blood language contributors")
+    io_println("  Inspired by the Atuin open-source community (https://atuin.sh)")
+    0u8
+}
+
+pub fn cmd_setup(cfg: Config, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let yes = false
+    let no_shell_history = false
+    let no_threads = false
+    let no_agent_history = false
+    let no_ctrl_r = false
+    let no_up_arrow = false
+    let no_mcp = false
+    let no_import = false
+    let sync_opt: Option<str> = .None
+
+    let i: u64 = 2u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--yes" { yes = true; i += 1u64; continue }
+        if a == "--no-shell-history" { no_shell_history = true; i += 1u64; continue }
+        if a == "--no-threads" { no_threads = true; i += 1u64; continue }
+        if a == "--no-agent-history" { no_agent_history = true; i += 1u64; continue }
+        if a == "--no-ctrl-r" { no_ctrl_r = true; i += 1u64; continue }
+        if a == "--no-up-arrow" { no_up_arrow = true; i += 1u64; continue }
+        if a == "--no-mcp" { no_mcp = true; i += 1u64; continue }
+        if a == "--no-import" { no_import = true; i += 1u64; continue }
+        if a == "--sync" && i + 1u64 < args.len() {
+            sync_opt = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--sync=") {
+            sync_opt = .Some(a[7..a.len()].clone())
+            i += 1u64
+            continue
+        }
+        i += 1u64
+    }
+
+    let config_file = "${cfg.config_dir}/config.toml"
+    let _ = config_file_set_raw(config_file, "bind_ctrl_r", if no_ctrl_r { "false" } else { "true" })
+    let _ = config_file_set_raw(config_file, "bind_up_arrow", if no_up_arrow { "false" } else { "true" })
+    if no_threads {
+        let _ = config_file_set_raw(config_file, "threads.enabled", "false")
+    }
+    if sync_opt is .Some(st) {
+        if st == "off" {
+            let _ = config_file_set_raw(config_file, "auto_sync", "false")
+        } else if st == "cloud" {
+            let _ = config_file_set_raw(config_file, "auto_sync", "true")
+            let _ = config_file_set_raw(config_file, "sync_address", "\"https://api.atuin.sh\"")
+        } else {
+            let _ = config_file_set_raw(config_file, "auto_sync", "true")
+            let _ = config_file_set_raw(config_file, "sync_address", escape_toml_string(st))
+        }
+    }
+
+    let sh_env = std.sys.Env.var("SHELL") ?? "zsh"
+    let sh_name = if sh_env.ends_with("bash") { "bash" }
+        else if sh_env.ends_with("fish") { "fish" }
+        else if sh_env.ends_with("nu") { "nu" }
+        else if sh_env.ends_with("xonsh") { "xonsh" }
+        else { "zsh" }
+
+    let sh_status = if no_shell_history { "disabled" } else { "enabled" }
+    let kr_status = if no_ctrl_r { "off" } else { "on" }
+    let ua_status = if no_up_arrow { "off" } else { "on" }
+    let th_status = if no_threads { "off" } else { "available" }
+    let ah_status = if no_agent_history { "off" } else { "available" }
+    let mcp_status = if no_mcp { "off" } else { "available" }
+    io_println("batuin setup complete (non-destructive).")
+    io_println("  Config file:   ${config_file}")
+    io_println("  Shell history: ${sh_status}")
+    io_println("  Keybindings:   ctrl-r=${kr_status}, up-arrow=${ua_status}")
+    io_println("  Threads/MCP:   threads=${th_status}, agent-history=${ah_status}, mcp=${mcp_status}")
+    if !no_shell_history {
+        io_println("\nAdd to your shell rc:")
+        io_println("  eval \"$$(batuin init ${sh_name})\"")
+    }
+    if !no_import && !yes {
+        io_println("To import existing shell history, run:")
+        io_println("  batuin import auto")
+    }
+    0u8
+}
+
+pub fn cmd_update(args: [str]) -> u8 needs { std.sys.Stdio } {
+    let check_only = false
+    let prerelease = false
+    let target_ver: Option<str> = .None
+    let i: u64 = 2u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--check" { check_only = true; i += 1u64; continue }
+        if a == "--prerelease" { prerelease = true; i += 1u64; continue }
+        if a == "--version" && i + 1u64 < args.len() {
+            target_ver = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        i += 1u64
+    }
+    let channel = if prerelease { "nightly" } else { "stable" }
+    io_println("batuin ${BATUIN_VERSION} (channel: ${channel})")
+    if target_ver is .Some(v) {
+        io_println("Requested version: ${v}")
+    }
+    if check_only {
+        io_println("Up to date: batuin is a local Blood build (Atuin 18.24.5 compatible).")
+    } else {
+        io_println("batuin is built from source via Blood; rebuild with `blood build` to update.")
+    }
+    0u8
+}

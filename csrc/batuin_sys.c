@@ -3,8 +3,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <pwd.h>
 #include <time.h>
+#include <regex.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 
@@ -93,4 +95,69 @@ int32_t batuin_sys_isatty_stdin(void) {
 
 int32_t batuin_sys_isatty_stdout(void) {
     return isatty(1) ? 1 : 0;
+}
+
+int32_t batuin_sys_regex_match(
+    const uint8_t *pat, size_t pat_len,
+    const uint8_t *text, size_t text_len,
+    int32_t icase
+) {
+    if (!pat || pat_len == 0) return 0;
+    char *p = (char *)malloc(pat_len + 1);
+    if (!p) return -2;
+    memcpy(p, pat, pat_len);
+    p[pat_len] = '\0';
+
+    char *t = (char *)malloc(text_len + 1);
+    if (!t) {
+        free(p);
+        return -2;
+    }
+    if (text_len > 0 && text) memcpy(t, text, text_len);
+    t[text_len] = '\0';
+
+    regex_t re;
+    int flags = REG_EXTENDED | REG_NOSUB | (icase ? REG_ICASE : 0);
+    int rc = regcomp(&re, p, flags);
+    free(p);
+    if (rc != 0) {
+        free(t);
+        return -1;
+    }
+    int m = regexec(&re, t, 0, NULL, 0);
+    regfree(&re);
+    free(t);
+    return (m == 0) ? 1 : 0;
+}
+
+int32_t batuin_sys_regex_valid(const uint8_t *pat, size_t pat_len) {
+    if (!pat || pat_len == 0) return 0;
+    char *p = (char *)malloc(pat_len + 1);
+    if (!p) return 0;
+    memcpy(p, pat, pat_len);
+    p[pat_len] = '\0';
+
+    regex_t re;
+    int rc = regcomp(&re, p, REG_EXTENDED | REG_NOSUB);
+    free(p);
+    if (rc != 0) return 0;
+    regfree(&re);
+    return 1;
+}
+
+int32_t batuin_sys_write_tty(const uint8_t *data, size_t len) {
+    if (!data || len == 0) return 0;
+    int fd = open("/dev/tty", O_WRONLY | O_NOCTTY);
+    if (fd < 0) return -1;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w <= 0) {
+            close(fd);
+            return -2;
+        }
+        off += (size_t)w;
+    }
+    close(fd);
+    return 0;
 }

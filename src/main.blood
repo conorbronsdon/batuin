@@ -8,11 +8,19 @@ priv fn print_usage() needs { std.sys.Stdio } {
     io_println("batuin ${BATUIN_VERSION} — MIT clean-room Atuin-compatible shell history CLI (Blood)\n")
     io_println("Usage: batuin <COMMAND> [OPTIONS]\n")
     io_println("Commands:")
-    io_println("  init <zsh|bash|fish>   Output shell hook script")
-    io_println("  history <subcmd>       Record, list, prune, or init-store history (start|end|last|list|prune|init-store)")
+    io_println("  init <shell>           Output shell hook script (zsh|bash|fish|nu|xonsh|powershell)")
+    io_println("  history <subcmd>       Record, list, prune, dedup, or init-store history (start|end|last|list|prune|dedup|init-store)")
     io_println("  search [OPTIONS] [Q]   Search history (non-interactive or -i interactive Ctrl+R TUI)")
-    io_println("  stats [OPTIONS]        Calculate shell usage statistics")
-    io_println("  import <shell|auto>    Import history from zsh, bash, or fish")
+    io_println("  stats [OPTIONS] [P..]  Calculate shell usage statistics")
+    io_println("  wrapped [YEAR]         Show year-in-review shell history recap")
+    io_println("  import <source>        Import history (auto|zsh|zsh-hist-db|bash|fish|nu|nu-hist-db|xonsh|xonsh-sqlite|powershell|replxx|resh)")
+    io_println("  config <subcmd>        Get, set, enable, disable, or print config.toml")
+    io_println("  default-config         Print default config.toml")
+    io_println("  info                   Show data locations, env vars, and host info")
+    io_println("  gen-completions        Generate shell completions (zsh|bash|fish|nu|powershell|elvish)")
+    io_println("  setup [OPTIONS]        Configure batuin features")
+    io_println("  update [OPTIONS]       Show version and update info")
+    io_println("  contributors           List batuin contributors")
     io_println("  key [--base64|--paserk] Print encryption key (BIP-39 / Atuin Base64 / PASERK k4.local)")
     io_println("  register               Register account on Atuin Sync v2 server")
     io_println("  login                  Log into Atuin Sync v2 server")
@@ -63,34 +71,12 @@ priv fn matches_any_filter(text: str, patterns: [str]) -> bool {
 // ---------- `batuin init` ----------
 
 priv fn cmd_init(args: [str]) -> u8 needs { std.sys.Stdio } {
-    let shell = ""
-    let disable_ctrl_r = false
-    let disable_up_arrow = false
-    for i in 2u64..args.len() {
-        let a = args[i]
-        if a == "--disable-ctrl-r" { disable_ctrl_r = true }
-        else if a == "--disable-up-arrow" { disable_up_arrow = true }
-        else if !a.starts_with("-") && shell.len() == 0u64 { shell = a.clone() }
-    }
-    if shell == "zsh" {
-        io_print(generate_init_zsh(disable_ctrl_r, disable_up_arrow))
-        return 0u8
-    }
-    if shell == "bash" {
-        io_print(generate_init_bash(disable_ctrl_r, disable_up_arrow))
-        return 0u8
-    }
-    if shell == "fish" {
-        io_print(generate_init_fish(disable_ctrl_r, disable_up_arrow))
-        return 0u8
-    }
-    std.sys.Stdio.eprintln("usage: batuin init <zsh|bash|fish> [--disable-ctrl-r] [--disable-up-arrow]")
-    2u8
+    cmd_init_entry(args)
 }
 
 // ---------- `batuin history ...` ----------
 
-priv fn cmd_history_start(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_history_start(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SodiumNative, SysNative, RegexNative, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let author: Option<str> = .None
     let intent: Option<str> = .None
     let author_kind: Option<i64> = .None
@@ -137,8 +123,8 @@ priv fn cmd_history_start(cfg: Config, args: [str]) -> u8 needs { SqliteNative, 
     // Honor leading-space ignore & config filters
     if cmd.len() == 0u64 || cmd.starts_with(" ") { return 0u8 }
     let cwd = sys_cwd()
-    if matches_any_filter(cmd, cfg.history_filter.view_of()) { return 0u8 }
-    if matches_any_filter(cwd, cfg.cwd_filter.view_of()) { return 0u8 }
+    if matches_any_regex(cmd, cfg.history_filter.view_of()) { return 0u8 }
+    if matches_any_regex(cwd, cfg.cwd_filter.view_of()) { return 0u8 }
 
     let id = uuid_v7_compact()
     let ts_ns = sys_wall_time_ns()
@@ -247,15 +233,21 @@ priv fn cmd_history_end(cfg: Config, args: [str]) -> u8 needs { SqliteNative, So
 
 priv fn cmd_history_last(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SysNative, std.sys.Fs, std.sys.Stdio } {
     let cmd_only = false
-    let fmt = cfg.history_format.clone()
+    let human = false
+    let fmt_opt: Option<str> = .None
     let tz = cfg.timezone.clone()
     let i: u64 = 3u64
     while i < args.len() {
         let a = args[i]
         if a == "--cmd-only" { cmd_only = true }
-        else if (a == "--format" || a == "-f") && i + 1u64 < args.len() { fmt = args[i + 1u64].clone(); i += 1u64 }
-        else if a == "--timezone" && i + 1u64 < args.len() { tz = args[i + 1u64].clone(); i += 1u64 }
+        else if a == "--human" { human = true }
+        else if (a == "--format" || a == "-f") && i + 1u64 < args.len() { fmt_opt = .Some(args[i + 1u64].clone()); i += 1u64 }
+        else if (a == "--timezone" || a == "--tz") && i + 1u64 < args.len() { tz = args[i + 1u64].clone(); i += 1u64 }
         i += 1u64
+    }
+    let fmt = match fmt_opt {
+        .Some(f) => f,
+        .None => if human { "{relativetime}\t{command}\t{duration}" } else { cfg.history_format.clone() },
     }
     let db = try { open_history_db(cfg.db_path, true)? } catch {
         SqliteError { message, .. } => {
@@ -271,8 +263,9 @@ priv fn cmd_history_last(cfg: Config, args: [str]) -> u8 needs { SqliteNative, S
     } else {
         let now_ns = sys_wall_time_ns()
         let tz_off = resolve_tz_offset_secs(tz, now_ns / 1_000_000_000i64)
-        let line = format_history_template(
-            fmt, e.id, e.timestamp, e.duration, e.exit, e.command, e.cwd, e.session, e.hostname, tz_off, now_ns
+        let line = format_history_template_ext(
+            fmt, e.id, e.timestamp, e.duration, e.exit, e.command, e.cwd, e.session, e.hostname,
+            e.author ?? "", e.intent ?? "", e.shell ?? "", tz_off, now_ns
         )
         io_println(line)
     }
@@ -295,12 +288,13 @@ priv fn cmd_history_list(cfg: Config, args: [str]) -> u8 needs { SqliteNative, S
         if a == "-c" || a == "--cwd" { filter_cwd = true }
         else if a == "-s" || a == "--session" { filter_session = true }
         else if a == "--cmd-only" { cmd_only = true }
+        else if a == "--human" { fmt = "{relativetime}\t{command}\t{duration}" }
         else if a == "--print0" { print0 = true }
         else if a == "-r" || a == "--reverse" || a == "--reverse=true" { reverse = true }
         else if a == "--reverse=false" { reverse = false }
         else if (a == "--format" || a == "-f") && i + 1u64 < args.len() { fmt = args[i + 1u64].clone(); i += 1u64 }
         else if (a == "--limit" || a == "-l") && i + 1u64 < args.len() { limit = parse_i64_or(args[i + 1u64], 0i64); i += 1u64 }
-        else if a == "--timezone" && i + 1u64 < args.len() { tz = args[i + 1u64].clone(); i += 1u64 }
+        else if (a == "--timezone" || a == "--tz") && i + 1u64 < args.len() { tz = args[i + 1u64].clone(); i += 1u64 }
         i += 1u64
     }
 
@@ -353,35 +347,13 @@ priv fn cmd_history_list(cfg: Config, args: [str]) -> u8 needs { SqliteNative, S
     0u8
 }
 
-priv fn cmd_history_prune(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SysNative, std.sys.Fs, std.sys.Stdio } {
-    let dry_run = false
-    for i in 3u64..args.len() {
-        if args[i] == "--dry-run" { dry_run = true }
-    }
-    let db = try { open_history_db(cfg.db_path, dry_run)? } catch {
-        SqliteError { message, .. } => {
-            std.sys.Stdio.eprintln("batuin history prune: ${message}")
-            return 1u8
-        },
-    }
-    defer db.close()
-    let n = try { history_prune_patterns(db, cfg.history_filter.view_of(), cfg.cwd_filter.view_of(), dry_run)? } catch {
-        SqliteError { message, .. } => {
-            std.sys.Stdio.eprintln("batuin history prune: ${message}")
-            return 1u8
-        },
-    }
-    if dry_run {
-        io_println("Would prune ${n} entries")
-    } else {
-        io_println("Pruned ${n} entries")
-    }
-    0u8
+priv fn cmd_history_prune(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SodiumNative, SysNative, RegexNative, std.sys.Fs, std.sys.Stdio } {
+    cmd_history_prune_regex(cfg, args)
 }
 
-priv fn cmd_history(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_history(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SodiumNative, SysNative, RegexNative, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if args.len() < 3u64 {
-        std.sys.Stdio.eprintln("usage: batuin history <start|end|last|list|prune|init-store>")
+        std.sys.Stdio.eprintln("usage: batuin history <start|end|last|list|prune|dedup|init-store>")
         return 2u8
     }
     let sub = args[2]
@@ -390,6 +362,7 @@ priv fn cmd_history(cfg: Config, args: [str]) -> u8 needs { SqliteNative, Sodium
     if sub == "last" { return cmd_history_last(cfg, args) }
     if sub == "list" { return cmd_history_list(cfg, args) }
     if sub == "prune" { return cmd_history_prune(cfg, args) }
+    if sub == "dedup" { return cmd_history_dedup(cfg, args) }
     if sub == "init-store" { return run_history_init_store(cfg) }
     std.sys.Stdio.eprintln("batuin history: unknown subcommand '${sub}'")
     2u8
@@ -397,285 +370,22 @@ priv fn cmd_history(cfg: Config, args: [str]) -> u8 needs { SqliteNative, Sodium
 
 // ---------- `batuin search` ----------
 
-priv fn build_safe_sql_like(query: str, mode: SearchMode) -> Option<str> {
-    let q = query.trim()
-    let qb: [u8] = q
-    if qb.len() == 0u64 || qb.len() > 24u64 { return .None }
-    for i in 0u64..qb.len() {
-        let c = qb[i]
-        // Reject special fuzzy/SQLite LIKE characters or spaces so extended syntax is never over-filtered
-        let safe = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '/'
-        if !safe { return .None }
-    }
-    let out = std.bytes.Bytes.with_capacity(qb.len() * 2u64 + 4u64)
-    match mode {
-        SearchMode.Prefix => {
-            out.push_bytes(qb)
-            out.push_byte('%')
-        },
-        SearchMode.Fulltext => {
-            out.push_byte('%')
-            out.push_bytes(qb)
-            out.push_byte('%')
-        },
-        SearchMode.Fuzzy | SearchMode.Skim => {
-            out.push_byte('%')
-            for i in 0u64..qb.len() {
-                out.push_byte(qb[i])
-                out.push_byte('%')
-            }
-        },
-    }
-    let s = try { out.to_str()? } catch { std.Malformed { .. } => return .None }
-    .Some(s)
-}
-
 priv fn cmd_search(cfg: Config, args: [str]) -> u8 needs {
-    SqliteNative, SodiumNative, SysNative,
+    SqliteNative, SodiumNative, SysNative, RegexNative,
     std.sys.Env, std.sys.Fs, std.sys.Stdio,
     terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
 } {
-    let interactive = false
-    let cwd_opt: Option<str> = .None
-    let sess_opt: Option<str> = .None
-    let host_opt: Option<str> = .None
-    let exit_opt: Option<i64> = .None
-    let before_opt: Option<i64> = .None
-    let after_opt: Option<i64> = .None
-    let limit: u64 = 0u64
-    let cmd_only = false
-    let print0 = false
-    let reverse = false
-    let dedup = true
-    let do_delete = false
-    let fmt = cfg.history_format.clone()
-    let tz = cfg.timezone.clone()
-    let search_mode = parse_search_mode(cfg.search_mode)
-    let filter_mode = parse_filter_mode(cfg.filter_mode)
-    let query_parts: Vec<str> = []
-    let now_ns = sys_wall_time_ns()
-    let init_tz_off = resolve_tz_offset_secs(tz, now_ns / 1_000_000_000i64)
-
-    let after_dd = false
-    let i: u64 = 2u64
-    while i < args.len() {
-        let a = args[i]
-        if !after_dd && a == "--" { after_dd = true; i += 1u64; continue }
-        if !after_dd {
-            if a == "-i" || a == "--interactive" { interactive = true; i += 1u64; continue }
-            if a == "--cmd-only" { cmd_only = true; i += 1u64; continue }
-            if a == "--print0" { print0 = true; i += 1u64; continue }
-            if a == "--reverse" || a == "-r" { reverse = true; i += 1u64; continue }
-            if a == "--no-dedup" { dedup = false; i += 1u64; continue }
-            if a == "--delete" { do_delete = true; i += 1u64; continue }
-            if a == "--shell-up-key-binding" { i += 1u64; continue }
-            if (a == "-c" || a == "--cwd") && i + 1u64 < args.len() {
-                cwd_opt = .Some(args[i + 1u64].clone())
-                i += 2u64
-                continue
-            }
-            if a == "--session" && i + 1u64 < args.len() {
-                sess_opt = .Some(args[i + 1u64].clone())
-                i += 2u64
-                continue
-            }
-            if a == "--host" && i + 1u64 < args.len() {
-                host_opt = .Some(args[i + 1u64].clone())
-                i += 2u64
-                continue
-            }
-            if (a == "-e" || a == "--exit") && i + 1u64 < args.len() {
-                exit_opt = .Some(parse_i64_or(args[i + 1u64], 0i64))
-                i += 2u64
-                continue
-            }
-            if (a == "-b" || a == "--before") && i + 1u64 < args.len() {
-                before_opt = parse_time_filter_ns(args[i + 1u64], now_ns, init_tz_off)
-                i += 2u64
-                continue
-            }
-            if a == "--after" && i + 1u64 < args.len() {
-                after_opt = parse_time_filter_ns(args[i + 1u64], now_ns, init_tz_off)
-                i += 2u64
-                continue
-            }
-            if (a == "--limit" || a == "-l") && i + 1u64 < args.len() {
-                limit = parse_u64_or(args[i + 1u64], 0u64)
-                i += 2u64
-                continue
-            }
-            if (a == "-f" || a == "--format") && i + 1u64 < args.len() {
-                fmt = args[i + 1u64].clone()
-                i += 2u64
-                continue
-            }
-            if a == "--timezone" && i + 1u64 < args.len() {
-                tz = args[i + 1u64].clone()
-                i += 2u64
-                continue
-            }
-            if a == "--search-mode" && i + 1u64 < args.len() {
-                search_mode = parse_search_mode(args[i + 1u64])
-                i += 2u64
-                continue
-            }
-            if a == "--filter-mode" && i + 1u64 < args.len() {
-                filter_mode = parse_filter_mode(args[i + 1u64])
-                i += 2u64
-                continue
-            }
-        }
-        query_parts.push(a.clone())
-        i += 1u64
-    }
-
-    let query = if query_parts.len() > 0u64 {
-        join_args(query_parts.view_of(), 0u64)
-    } else if interactive {
-        std.sys.Env.var("ATUIN_QUERY") ?? ""
-    } else {
-        ""
-    }
-
-    let cur_host = "${sys_hostname()}:${sys_username()}"
-    let cur_sess = std.sys.Env.var("ATUIN_SESSION") ?? ""
-    let cur_cwd = sys_cwd()
-
-    if interactive {
-        return run_interactive_search(
-            cfg,
-            query,
-            filter_mode,
-            search_mode,
-            host_opt ?? cur_host,
-            sess_opt ?? cur_sess,
-            cwd_opt ?? cur_cwd,
-        )
-    }
-
-    let db = try { open_history_db(cfg.db_path, !do_delete)? } catch {
-        SqliteError { message, .. } => {
-            std.sys.Stdio.eprintln("batuin search: ${message}")
-            return 1u8
-        },
-    }
-    defer db.close()
-
-    let like_opt = build_safe_sql_like(query, search_mode)
-    let table = try {
-        history_load_compact_like(db, cwd_opt, .None, sess_opt, host_opt, exit_opt, before_opt, after_opt, like_opt, dedup, 0u64)?
-    } catch {
-        SqliteError { message, .. } => {
-            std.sys.Stdio.eprintln("batuin search: ${message}")
-            return 1u8
-        },
-    }
-
-    let ws_root = if filter_mode == FilterMode.Workspace { find_workspace_root(cur_cwd) ?? "" } else { "" }
-    let eng = SearchEngine.new()
-    let hits = eng.search_table(
-        table,
-        query,
-        search_mode,
-        filter_mode,
-        host_opt ?? cur_host,
-        sess_opt ?? cur_sess,
-        cwd_opt ?? cur_cwd,
-        ws_root,
-        limit,
-    )
-
-    if do_delete {
-        let del_ts = sys_wall_time_ns()
-        let del_n: u64 = 0u64
-        for h in hits {
-            let id = table.id_str(h.row)
-            let ok = try { history_soft_delete(db, id, del_ts)?; true } catch { _ => false }
-            if ok {
-                del_n += 1u64
-                if cfg.sync_records {
-                    let _ = try { store_append_history_delete(cfg, id)? } catch { _ => () }
-                }
-            }
-        }
-        io_println("Deleted ${del_n} entries")
-        return 0u8
-    }
-
-    let tz_off = resolve_tz_offset_secs(tz, now_ns / 1_000_000_000i64)
-    let sep = if print0 { "\0" } else { "\n" }
-    let nh = hits.len()
-    for k in 0u64..nh {
-        let h = if reverse { hits[nh - 1u64 - k] } else { hits[k] }
-        let row = h.row
-        let line = if cmd_only {
-            table.cmd_str(row)
-        } else {
-            format_history_template(
-                fmt,
-                table.id_str(row),
-                table.timestamp(row),
-                table.duration(row),
-                table.exit_code(row),
-                table.cmd_str(row),
-                table.cwd_str(row),
-                table.session_str(row),
-                table.host_str(row),
-                tz_off,
-                now_ns,
-            )
-        }
-        io_print("${line}${sep}")
-    }
-    0u8
+    cmd_search_entry(cfg, args)
 }
 
 // ---------- `batuin stats`, `import`, `key`, `register`, `login`, `store`, `doctor` ----------
 
 priv fn cmd_stats(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let top_count: u64 = 10u64
-    let ngram_size: u64 = 1u64
-    let filter_mode = FilterMode.Global
-    let i: u64 = 2u64
-    while i < args.len() {
-        let a = args[i]
-        if (a == "-c" || a == "--count") && i + 1u64 < args.len() {
-            top_count = parse_u64_or(args[i + 1u64], 10u64)
-            i += 2u64
-            continue
-        }
-        if (a == "-n" || a == "--ngram-size") && i + 1u64 < args.len() {
-            ngram_size = parse_u64_or(args[i + 1u64], 1u64)
-            i += 2u64
-            continue
-        }
-        if a == "--filter-mode" && i + 1u64 < args.len() {
-            filter_mode = parse_filter_mode(args[i + 1u64])
-            i += 2u64
-            continue
-        }
-        i += 1u64
-    }
-    run_stats(cfg, top_count, ngram_size, filter_mode)
+    cmd_stats_entry(cfg, args)
 }
 
 priv fn cmd_import(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    if args.len() < 3u64 {
-        std.sys.Stdio.eprintln("usage: batuin import <zsh|bash|fish|auto> [--file PATH]")
-        return 2u8
-    }
-    let shell = args[2]
-    let file_opt: Option<str> = .None
-    let i: u64 = 3u64
-    while i < args.len() {
-        if (args[i] == "--file" || args[i] == "-f") && i + 1u64 < args.len() {
-            file_opt = .Some(args[i + 1u64].clone())
-            i += 2u64
-            continue
-        }
-        i += 1u64
-    }
-    run_import(cfg, shell, file_opt)
+    cmd_import_entry(cfg, args)
 }
 
 priv fn cmd_key(cfg: Config, args: [str]) -> u8 needs { SodiumNative, SysNative, std.sys.Fs, std.sys.Stdio } {
@@ -807,6 +517,7 @@ pub fn main() -> u8 {
         SodiumNative,
         OpenSslNative,
         SysNative,
+        RegexNative,
     } {
         let _ = SodiumNative.init()
         let raw_args = std.os.args()
@@ -833,12 +544,20 @@ pub fn main() -> u8 {
         if cmd == "init" {
             return cmd_init(args.view_of())
         }
+        if cmd == "default-config" { return cmd_default_config() }
+        if cmd == "gen-completions" { return cmd_gen_completions(args.view_of()) }
+        if cmd == "contributors" { return cmd_contributors() }
+        if cmd == "update" { return cmd_update(args.view_of()) }
 
         let cfg = load_config()
         if cmd == "history" { return cmd_history(cfg, args.view_of()) }
         if cmd == "search" { return cmd_search(cfg, args.view_of()) }
         if cmd == "stats" { return cmd_stats(cfg, args.view_of()) }
+        if cmd == "wrapped" { return cmd_wrapped(cfg, args.view_of()) }
         if cmd == "import" { return cmd_import(cfg, args.view_of()) }
+        if cmd == "config" { return cmd_config_entry(cfg, args.view_of()) }
+        if cmd == "info" { return cmd_info(cfg) }
+        if cmd == "setup" { return cmd_setup(cfg, args.view_of()) }
         if cmd == "key" { return cmd_key(cfg, args.view_of()) }
         if cmd == "register" { return cmd_register(cfg, args.view_of()) }
         if cmd == "login" { return cmd_login(cfg, args.view_of()) }

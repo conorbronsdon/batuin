@@ -1,10 +1,38 @@
 /// Interactive Ctrl+R fuzzy search TUI built on Blood 1st-party `pkg/tui` + `pkg/fuzzy`.
+/// Full Atuin 18.24.5 TUI parity:
+/// - Real matched-character highlighting (`pkg/fuzzy` match indices + `tui.View.open_rich/span`)
+/// - Vim keymap modes (`emacs`, `vim-normal`, `vim-insert`) + `--keymap-mode`
+/// - `Alt+1..9` quick-run shortcuts
+/// - `Ctrl+O` inspector overlay (full cmd, cwd, host, session, duration, exit, timestamp, author, shell)
+/// - `Ctrl+Y` clipboard copy via OSC-52
+/// - `invert` layout inversion, `style` (`compact`/`full`/`auto`), `inline_height` override
 /// Pure MIT clean-room implementation.
 namespace batuin
 
 @derive(std.Eq, std.Show, Copy)
 pub enum TuiMsg {
     Noop,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum KeymapMode {
+    Emacs,
+    VimNormal,
+    VimInsert,
+}
+
+pub fn parse_keymap_mode(s: str) -> KeymapMode {
+    if s == "vim-normal" || s == "vim_normal" { KeymapMode.VimNormal }
+    else if s == "vim-insert" || s == "vim_insert" { KeymapMode.VimInsert }
+    else { KeymapMode.Emacs }
+}
+
+pub fn keymap_mode_badge(m: KeymapMode) -> str {
+    match m {
+        KeymapMode.Emacs => "EMACS",
+        KeymapMode.VimNormal => "VIM-N",
+        KeymapMode.VimInsert => "VIM-I",
+    }
 }
 
 @derive(std.Eq, std.Show)
@@ -24,6 +52,7 @@ pub struct BatuinTuiState {
     pub scroll_top: u64,
     pub filter_mode: FilterMode,
     pub search_mode: SearchMode,
+    pub keymap_mode: KeymapMode,
     pub host_filter: str,
     pub session_filter: str,
     pub cwd_filter: str,
@@ -33,12 +62,18 @@ pub struct BatuinTuiState {
     pub tz_offset_secs: i64,
     pub last_query_us: u64,
     pub show_preview: bool,
+    pub invert: bool,
+    pub style: str,
     pub exit_mode: str,
     pub initial_query: str,
     pub outcome: TuiOutcome,
     pub deleted_rows: Vec<u64>,
     pub deleted_ids: Vec<str>,
     pub status_msg: str,
+    pub show_inspector: bool,
+    pub inspector_entry: Option<HistoryEntry>,
+    pub db_path: str,
+    pub last_copied: str,
 }
 
 priv const TUI_RESULT_LIMIT: u64 = 1000u64
@@ -70,6 +105,7 @@ pub fn BatuinTuiState.new(
         scroll_top: 0u64,
         filter_mode,
         search_mode,
+        keymap_mode: KeymapMode.Emacs,
         host_filter: host_filter.clone(),
         session_filter: session_filter.clone(),
         cwd_filter: cwd_filter.clone(),
@@ -79,15 +115,34 @@ pub fn BatuinTuiState.new(
         tz_offset_secs,
         last_query_us: 0u64,
         show_preview,
+        invert: false,
+        style: "compact",
         exit_mode: exit_mode.clone(),
         initial_query: initial_query.clone(),
         outcome: TuiOutcome.Cancel,
         deleted_rows: [],
         deleted_ids: [],
         status_msg: "",
+        show_inspector: false,
+        inspector_entry: .None,
+        db_path: "",
+        last_copied: "",
     }
     st.requery()
     st
+}
+
+pub fn BatuinTuiState.configure(
+    mut s: BatuinTuiState,
+    keymap_mode: KeymapMode,
+    invert: bool,
+    style: str,
+    db_path: str,
+) {
+    s.keymap_mode = keymap_mode
+    s.invert = invert
+    s.style = style.clone()
+    s.db_path = db_path.clone()
 }
 
 priv fn is_row_deleted(deleted_rows: [u64], row: u64) -> bool {
@@ -188,17 +243,19 @@ priv fn pad_right_fixed(s: str, width: u64) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
 }
 
+/// Flattens newlines/tabs and strips C0/DEL control bytes so text is safe inside rich spans.
 priv fn single_line_cmd(cmd: str) -> str {
     let b: [u8] = cmd
-    let has_nl = false
+    let needs_clean = false
     for i in 0u64..b.len() {
-        if b[i] == '\n' || b[i] == '\r' || b[i] == '\t' { has_nl = true; break }
+        let c = b[i]
+        if c < 0x20u8 || c == 0x7fu8 { needs_clean = true; break }
     }
-    if !has_nl { return cmd.clone() }
+    if !needs_clean { return cmd.clone() }
     let out = std.bytes.Bytes.with_capacity(b.len())
     for i in 0u64..b.len() {
         let c = b[i]
-        if c == '\n' || c == '\r' || c == '\t' {
+        if c < 0x20u8 || c == 0x7fu8 {
             out.push_byte(' ')
         } else {
             out.push_byte(c)
@@ -207,19 +264,108 @@ priv fn single_line_cmd(cmd: str) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => cmd.clone() }
 }
 
-/// Renders one frame of the interactive history search TUI into `v`.
-pub fn draw_batuin_tui(s: BatuinTuiState, mut v: tui.View<TuiMsg>) {
-    let th = v.theme.clone()
-    let total_rows = v.rows.to_u64()
-    let preview_h: u64 = if s.show_preview && total_rows >= 9u64 { 2u64 } else { 0u64 }
-    // Header(1) + Divider(1) + List(fill) + Preview(0 or 2) + Prompt(1) + Footer(1)
-    let chrome: u64 = 4u64 + preview_h
-    let list_rows: u64 = if total_rows > chrome { total_rows - chrome } else { 1u64 }
+/// Draws a single-line command with matched characters highlighted using `pkg/fuzzy` match indices.
+priv fn draw_highlighted_cmd(
+    mut v: tui.View<TuiMsg>,
+    cmd_one: str,
+    query: str,
+    mode: SearchMode,
+    normal_fg: tui.Color,
+    highlight_fg: tui.Color,
+    row_bg: tui.Color,
+    is_sel: bool,
+) {
+    let q = query.trim()
+    if q.len() == 0u64 || cmd_one.len() == 0u64 {
+        v.text_untrusted(cmd_one, tui.TextOptions {
+            foreground: normal_fg,
+            background: row_bg,
+            width: .Fill,
+            bold: is_sel,
+        })
+        return
+    }
+    let eng = SearchEngine.new()
+    let positions = compute_match_positions(mut eng, q, mode, cmd_one)
+    if positions.len() == 0u64 {
+        v.text_untrusted(cmd_one, tui.TextOptions {
+            foreground: normal_fg,
+            background: row_bg,
+            width: .Fill,
+            bold: is_sel,
+        })
+        return
+    }
 
-    let root = v.open_col(tui.Box { width: .Fill, height: .Fill, background: th.base })
-    defer v.end(move root)
+    let cb: [u8] = cmd_one
+    let n = cb.len()
+    let norm_style = tui.Style { foreground: normal_fg, background: row_bg, bold: is_sel }
+    let hi_style = tui.Style { foreground: highlight_fg, background: row_bg, bold: true, underline: true }
 
-    // 1. Header bar
+    let rg = v.open_rich(tui.TextOptions {
+        foreground: normal_fg,
+        background: row_bg,
+        width: .Fill,
+        bold: is_sel,
+    })
+    let cur: u64 = 0u64
+    let pi: u64 = 0u64
+    let plen = positions.len()
+    while cur < n {
+        if pi < plen && positions[pi] == cur {
+            // Collect contiguous matched run (advancing to full UTF-8 scalar boundary)
+            let run_start = cur
+            while pi < plen && positions[pi] == cur {
+                let next_c = next_utf8_boundary(cmd_one, cur)
+                while pi < plen && positions[pi] < next_c { pi += 1u64 }
+                cur = next_c
+            }
+            v.span(cmd_one[run_start..cur], hi_style)
+        } else {
+            let next_hit = if pi < plen { positions[pi] } else { n }
+            if next_hit > n { next_hit = n }
+            // Align stop to valid UTF-8 boundary
+            if next_hit > cur {
+                while next_hit < n && (cb[next_hit] & 0xc0u8) == 0x80u8 { next_hit += 1u64 }
+                v.span(cmd_one[cur..next_hit], norm_style)
+                cur = next_hit
+            } else {
+                let next_c = next_utf8_boundary(cmd_one, cur)
+                v.span(cmd_one[cur..next_c], norm_style)
+                cur = next_c
+            }
+        }
+    }
+    v.end_rich(move rg)
+}
+
+priv fn draw_prompt_bar(s: BatuinTuiState, mut v: tui.View<TuiMsg>, th: tui.Theme) {
+    let prompt_g = v.open_row(tui.Box {
+        width: .Fill,
+        height: tui.Sizing.fixed(1u16),
+        gap: 1u8,
+        background: th.raised,
+        padding: tui.Insets.x(1u8),
+    })
+    let prompt_glyph = match s.keymap_mode {
+        KeymapMode.VimNormal => ":",
+        _ => ">",
+    }
+    v.text(prompt_glyph, tui.TextOptions { foreground: th.accent.foreground, background: th.raised, bold: true })
+    let qb: [u8] = s.query
+    let cpos = if s.cursor > qb.len() { qb.len() } else { s.cursor }
+    let before = s.query[0..cpos]
+    let after = s.query[cpos..qb.len()]
+    let cursor_ch = if s.keymap_mode == KeymapMode.VimNormal { "|" } else { "_" }
+    v.text_untrusted("${before}${cursor_ch}${after}", tui.TextOptions {
+        foreground: th.title.foreground,
+        background: th.raised,
+        width: .Fill,
+    })
+    v.end(move prompt_g)
+}
+
+priv fn draw_header_bar(s: BatuinTuiState, mut v: tui.View<TuiMsg>, th: tui.Theme) {
     let hdr = v.open_row(tui.Box {
         width: .Fill,
         height: tui.Sizing.fixed(1u16),
@@ -231,12 +377,95 @@ pub fn draw_batuin_tui(s: BatuinTuiState, mut v: tui.View<TuiMsg>) {
     v.text("batuin", tui.TextOptions { foreground: th.accent.foreground, bold: true })
     v.badge(filter_mode_name(s.filter_mode), tui.Style { foreground: th.base, background: th.accent.foreground, bold: true })
     v.badge(search_mode_name(s.search_mode), tui.Style { foreground: th.title.foreground, background: th.sunken })
+    if s.keymap_mode != KeymapMode.Emacs {
+        v.badge(keymap_mode_badge(s.keymap_mode), tui.Style { foreground: th.base, background: th.warn.foreground, bold: true })
+    }
     v.text("${s.hits.len()}/${s.table.rows}", tui.TextOptions { foreground: th.quiet.foreground })
     v.text(format_us_ms(s.last_query_us), tui.TextOptions { foreground: th.faint.foreground })
     if s.status_msg.len() > 0u64 {
         v.text(s.status_msg, tui.TextOptions { foreground: th.warn.foreground })
     }
     v.end(move hdr)
+}
+
+priv fn draw_inspector_overlay(s: BatuinTuiState, mut v: tui.View<TuiMsg>, th: tui.Theme) {
+    if !s.show_inspector || s.hits.len() == 0u64 || s.selected >= s.hits.len() { return }
+    let row_i = s.hits[s.selected].row
+
+    let cmd = s.table.cmd_str(row_i)
+    let cwd = s.table.cwd_str(row_i)
+    let host = s.table.host_str(row_i)
+    let sess = s.table.session_str(row_i)
+    let ts_ns = s.table.timestamp(row_i)
+    let dur_ns = s.table.duration(row_i)
+    let exit_c = s.table.exit_code(row_i)
+    let author_str = "-"
+    let shell_str = "-"
+    let intent_str = ""
+
+    if s.inspector_entry is .Some(ent) {
+        if ent.author is .Some(a) { author_str = a.clone() }
+        if ent.shell is .Some(sh) { shell_str = sh.clone() }
+        if ent.intent is .Some(it) { intent_str = it.clone() }
+    }
+
+    let ov = v.open_overlay("inspector", tui.Overlay {
+        background: th.raised,
+        border_color: th.accent.foreground,
+        border: tui.Border.Rounded,
+        padding: tui.Insets.xy(2u8, 1u8),
+        width: tui.Sizing.percent(84u8),
+        height: tui.Sizing.hug(),
+        anchor: tui.Anchor.Center,
+        backdrop: true,
+        gap: 0u8,
+    })
+    defer v.end(move ov)
+
+    v.text("Command Inspector", tui.TextOptions { foreground: th.accent.foreground, background: th.raised, bold: true })
+    v.divider(tui.DividerOptions { foreground: th.border })
+    v.text_untrusted("Command:   ${single_line_cmd(cmd)}", tui.TextOptions { foreground: th.title.foreground, background: th.raised, bold: true, width: .Fill })
+    v.text_untrusted("Directory: ${cwd}", tui.TextOptions { foreground: th.text.foreground, background: th.raised, width: .Fill })
+    v.text_untrusted("Host:      ${host}", tui.TextOptions { foreground: th.text.foreground, background: th.raised, width: .Fill })
+    v.text_untrusted("Session:   ${sess}", tui.TextOptions { foreground: th.quiet.foreground, background: th.raised, width: .Fill })
+    let ts_fmt = format_timestamp_ns(ts_ns, s.tz_offset_secs)
+    let rel_fmt = format_relative_ns(s.now_ns, ts_ns)
+    v.text_untrusted("Time:      ${ts_fmt} (${rel_fmt})", tui.TextOptions { foreground: th.text.foreground, background: th.raised, width: .Fill })
+    v.text_untrusted("Duration:  ${format_duration_ns(dur_ns)}   Exit: ${exit_c}", tui.TextOptions { foreground: th.text.foreground, background: th.raised, width: .Fill })
+    v.text_untrusted("Author:    ${author_str}   Shell: ${shell_str}", tui.TextOptions { foreground: th.quiet.foreground, background: th.raised, width: .Fill })
+    if intent_str.len() > 0u64 {
+        v.text_untrusted("Intent:    ${single_line_cmd(intent_str)}", tui.TextOptions { foreground: th.quiet.foreground, background: th.raised, width: .Fill })
+    }
+    v.divider(tui.DividerOptions { foreground: th.border })
+    v.text("Ctrl+O/Esc:close  Ctrl+Y:copy  Enter:run  Tab:edit", tui.TextOptions { foreground: th.faint.foreground, background: th.raised })
+}
+
+/// Renders one frame of the interactive history search TUI into `v`.
+pub fn draw_batuin_tui(s: BatuinTuiState, mut v: tui.View<TuiMsg>) {
+    let th = v.theme.clone()
+    let total_rows = v.rows.to_u64()
+    let full_style = s.style == "full" || (s.style == "auto" && total_rows >= 18u64)
+    let border_overhead: u64 = if full_style && total_rows >= 10u64 { 2u64 } else { 0u64 }
+    let preview_h: u64 = if s.show_preview && total_rows >= 9u64 + border_overhead { 2u64 } else { 0u64 }
+    let chrome: u64 = 4u64 + preview_h + border_overhead
+    let list_rows: u64 = if total_rows > chrome { total_rows - chrome } else { 1u64 }
+
+    let root = v.open_col(tui.Box {
+        width: .Fill,
+        height: .Fill,
+        background: th.base,
+        border: if border_overhead > 0u64 { tui.Border.Rounded } else { tui.Border.None },
+        border_color: th.border,
+    })
+    defer v.end(move root)
+
+    // Inverted layout places the search prompt at the top
+    if s.invert {
+        draw_prompt_bar(s, mut v, th.clone())
+    }
+
+    // 1. Header bar
+    draw_header_bar(s, mut v, th.clone())
 
     // 2. Divider
     v.divider(tui.DividerOptions { foreground: th.border })
@@ -260,7 +489,10 @@ pub fn draw_batuin_tui(s: BatuinTuiState, mut v: tui.View<TuiMsg>) {
                 gap: 1u8,
                 background: row_bg,
             })
-            let marker = if is_sel { ">" } else { " " }
+            let vis_slot = idx - top
+            let marker = if is_sel { ">" }
+                else if vis_slot < 9u64 { "${vis_slot + 1u64}" }
+                else { " " }
             let marker_fg = if is_sel { th.accent.foreground } else { th.faint.foreground }
             v.text(marker, tui.TextOptions { foreground: marker_fg, background: row_bg, bold: is_sel })
 
@@ -277,12 +509,7 @@ pub fn draw_batuin_tui(s: BatuinTuiState, mut v: tui.View<TuiMsg>) {
 
             let cmd_one = single_line_cmd(s.table.cmd_str(hit.row))
             let cmd_fg = if is_sel { th.title.foreground } else { th.text.foreground }
-            v.text_untrusted(cmd_one, tui.TextOptions {
-                foreground: cmd_fg,
-                background: row_bg,
-                width: .Fill,
-                bold: is_sel,
-            })
+            draw_highlighted_cmd(mut v, cmd_one, s.query, s.search_mode, cmd_fg, th.accent.foreground, row_bg, is_sel)
             v.end(move row_g)
         }
     }
@@ -319,25 +546,10 @@ pub fn draw_batuin_tui(s: BatuinTuiState, mut v: tui.View<TuiMsg>) {
         v.end(move pv)
     }
 
-    // 5. Search input prompt
-    let prompt_g = v.open_row(tui.Box {
-        width: .Fill,
-        height: tui.Sizing.fixed(1u16),
-        gap: 1u8,
-        background: th.raised,
-        padding: tui.Insets.x(1u8),
-    })
-    v.text(">", tui.TextOptions { foreground: th.accent.foreground, background: th.raised, bold: true })
-    let qb: [u8] = s.query
-    let cpos = if s.cursor > qb.len() { qb.len() } else { s.cursor }
-    let before = s.query[0..cpos]
-    let after = s.query[cpos..qb.len()]
-    v.text_untrusted("${before}_${after}", tui.TextOptions {
-        foreground: th.title.foreground,
-        background: th.raised,
-        width: .Fill,
-    })
-    v.end(move prompt_g)
+    // 5. Search input prompt (at bottom unless inverted)
+    if !s.invert {
+        draw_prompt_bar(s, mut v, th.clone())
+    }
 
     // 6. Footer key hints
     let ftr = v.open_row(tui.Box {
@@ -346,13 +558,61 @@ pub fn draw_batuin_tui(s: BatuinTuiState, mut v: tui.View<TuiMsg>) {
         background: th.base,
         padding: tui.Insets.x(1u8),
     })
-    v.text("Enter:run  Tab:edit  Ctrl+R:filter  Ctrl+S:mode  Ctrl+D:del  Esc:quit", tui.TextOptions {
+    v.text("Enter:run Tab:edit Alt+1-9:quick Ctrl+O:info Ctrl+Y:copy Ctrl+R:filter Ctrl+S:mode Ctrl+D:del Esc:quit", tui.TextOptions {
         foreground: th.faint.foreground,
     })
     v.end(move ftr)
+
+    // 7. Inspector overlay (Ctrl+O)
+    draw_inspector_overlay(s, mut v, th)
+}
+
+priv fn tui_delete_selected(mut s: BatuinTuiState) -> tui.Action {
+    if s.hits.len() > 0u64 && s.selected < s.hits.len() {
+        let row_i = s.hits[s.selected].row
+        let id = s.table.id_str(row_i)
+        s.deleted_rows.push(row_i)
+        s.deleted_ids.push(id)
+        let next_hits: Vec<SearchHit> = Vec.with_capacity(s.hits.len())
+        for i in 0u64..s.hits.len() {
+            if i != s.selected { next_hits.push(s.hits[i]) }
+        }
+        s.hits = next_hits
+        if s.selected >= s.hits.len() && s.hits.len() > 0u64 {
+            s.selected = s.hits.len() - 1u64
+        }
+        s.status_msg = "deleted 1 entry"
+        return tui.Action.Redraw
+    }
+    tui.Action.None
+}
+
+priv fn tui_copy_selected(mut s: BatuinTuiState) -> tui.Action {
+    if s.hits.len() > 0u64 && s.selected < s.hits.len() {
+        let cmd = s.table.cmd_str(s.hits[s.selected].row)
+        s.last_copied = cmd.clone()
+        s.status_msg = "copied to clipboard"
+        return tui.Action.Redraw
+    }
+    tui.Action.None
+}
+
+priv fn tui_load_inspector_entry(mut s: BatuinTuiState) needs { SqliteNative, std.sys.Fs } {
+    if s.hits.len() == 0u64 || s.selected >= s.hits.len() || s.db_path.len() == 0u64 {
+        s.inspector_entry = .None
+        return
+    }
+    let id = s.table.id_str(s.hits[s.selected].row)
+    let ent_opt: Option<HistoryEntry> = try {
+        let db = open_history_db(s.db_path, true)?
+        defer db.close()
+        history_load_by_id(db, id)?
+    } catch { _ => .None }
+    s.inspector_entry = ent_opt
 }
 
 /// Processes one decoded terminal input event and mutates `s`.
+/// Pure state-machine handler (callable from headless tests without TTY/RegexNative).
 pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action needs { SysNative } {
     let terminal.Event.Key { code, mods, kind, .. } = ev else {
         return tui.Action.None
@@ -362,8 +622,54 @@ pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action
     let ctrl = (mods & terminal.MOD_CTRL) != 0u8
     let alt = (mods & terminal.MOD_ALT) != 0u8
 
-    // Exit / cancel
-    if code == terminal.KEY_ESCAPE || (ctrl && (code == 99u32 || code == 67u32 || code == 103u32)) {
+    // Ctrl+O -> toggle inspector overlay
+    if ctrl && (code == 111u32 || code == 79u32) {
+        if s.hits.len() > 0u64 {
+            s.show_inspector = !s.show_inspector
+            return tui.Action.Redraw
+        }
+        return tui.Action.None
+    }
+
+    // Ctrl+Y -> copy selected command (caller/live loop also emits OSC-52 to /dev/tty)
+    if ctrl && (code == 121u32 || code == 89u32) {
+        return tui_copy_selected(mut s)
+    }
+
+    // When inspector overlay is open, Esc closes inspector instead of quitting
+    if s.show_inspector && code == terminal.KEY_ESCAPE {
+        s.show_inspector = false
+        return tui.Action.Redraw
+    }
+
+    // Alt+1..9 -> quick-run visible row 1..9
+    if alt && !ctrl && code >= 49u32 && code <= 57u32 {
+        let slot = (code - 49u32).to_u64()
+        let target = s.scroll_top + slot
+        if target < s.hits.len() {
+            let cmd = s.table.cmd_str(s.hits[target].row)
+            s.outcome = TuiOutcome.Execute { cmd }
+            return tui.Action.Quit
+        }
+        return tui.Action.None
+    }
+
+    // Escape behavior depends on keymap mode
+    if code == terminal.KEY_ESCAPE {
+        if s.keymap_mode == KeymapMode.VimInsert {
+            s.keymap_mode = KeymapMode.VimNormal
+            return tui.Action.Redraw
+        }
+        if s.exit_mode == "return-query" && s.query.len() > 0u64 {
+            s.outcome = TuiOutcome.Edit { cmd: s.query.clone() }
+        } else {
+            s.outcome = TuiOutcome.Cancel
+        }
+        return tui.Action.Quit
+    }
+
+    // Ctrl+C / Ctrl+G always cancel immediately
+    if ctrl && (code == 99u32 || code == 67u32 || code == 103u32) {
         if s.exit_mode == "return-query" && s.query.len() > 0u64 {
             s.outcome = TuiOutcome.Edit { cmd: s.query.clone() }
         } else {
@@ -414,24 +720,7 @@ pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action
 
     // Ctrl+D -> delete selected entry
     if ctrl && (code == 100u32 || code == 68u32) {
-        if s.hits.len() > 0u64 && s.selected < s.hits.len() {
-            let row_i = s.hits[s.selected].row
-            let id = s.table.id_str(row_i)
-            s.deleted_rows.push(row_i)
-            s.deleted_ids.push(id)
-            // Remove selected hit in-place
-            let next_hits: Vec<SearchHit> = Vec.with_capacity(s.hits.len())
-            for i in 0u64..s.hits.len() {
-                if i != s.selected { next_hits.push(s.hits[i]) }
-            }
-            s.hits = next_hits
-            if s.selected >= s.hits.len() && s.hits.len() > 0u64 {
-                s.selected = s.hits.len() - 1u64
-            }
-            s.status_msg = "deleted 1 entry"
-            return tui.Action.Redraw
-        }
-        return tui.Action.None
+        return tui_delete_selected(mut s)
     }
 
     // Navigation: Up / Ctrl+P / Ctrl+K
@@ -468,7 +757,98 @@ pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action
         return tui.Action.None
     }
 
-    // Query line editing
+    // Vim-Normal mode keybindings
+    if s.keymap_mode == KeymapMode.VimNormal && !ctrl && !alt {
+        // j -> down
+        if code == 106u32 {
+            if s.hits.len() > 0u64 && s.selected + 1u64 < s.hits.len() {
+                s.selected += 1u64
+                return tui.Action.Redraw
+            }
+            return tui.Action.None
+        }
+        // k -> up
+        if code == 107u32 {
+            if s.selected > 0u64 {
+                s.selected -= 1u64
+                if s.selected < s.scroll_top { s.scroll_top = s.selected }
+                return tui.Action.Redraw
+            }
+            return tui.Action.None
+        }
+        // g -> first hit
+        if code == 103u32 {
+            s.selected = 0u64
+            s.scroll_top = 0u64
+            return tui.Action.Redraw
+        }
+        // G -> last hit
+        if code == 71u32 {
+            if s.hits.len() > 0u64 {
+                s.selected = s.hits.len() - 1u64
+                return tui.Action.Redraw
+            }
+            return tui.Action.None
+        }
+        // i or / -> VimInsert
+        if code == 105u32 || code == 47u32 {
+            s.keymap_mode = KeymapMode.VimInsert
+            return tui.Action.Redraw
+        }
+        // a -> append (move right + VimInsert)
+        if code == 97u32 {
+            s.cursor = next_utf8_boundary(s.query, s.cursor)
+            s.keymap_mode = KeymapMode.VimInsert
+            return tui.Action.Redraw
+        }
+        // A -> append at end
+        if code == 65u32 {
+            s.cursor = s.query.len()
+            s.keymap_mode = KeymapMode.VimInsert
+            return tui.Action.Redraw
+        }
+        // I -> insert at beginning
+        if code == 73u32 {
+            s.cursor = 0u64
+            s.keymap_mode = KeymapMode.VimInsert
+            return tui.Action.Redraw
+        }
+        // h / l / 0 / $
+        if code == 104u32 { s.cursor = prev_utf8_boundary(s.query, s.cursor); return tui.Action.Redraw }
+        if code == 108u32 { s.cursor = next_utf8_boundary(s.query, s.cursor); return tui.Action.Redraw }
+        if code == 48u32 { s.cursor = 0u64; return tui.Action.Redraw }
+        if code == 36u32 { s.cursor = s.query.len(); return tui.Action.Redraw }
+        // x -> delete char at cursor
+        if code == 120u32 {
+            if s.cursor < s.query.len() {
+                let next = next_utf8_boundary(s.query, s.cursor)
+                s.query = delete_range(s.query, s.cursor, next)
+                s.requery()
+                return tui.Action.Redraw
+            }
+            return tui.Action.None
+        }
+        // y -> copy selected
+        if code == 121u32 { return tui_copy_selected(mut s) }
+        // o -> toggle inspector
+        if code == 111u32 {
+            if s.hits.len() > 0u64 {
+                s.show_inspector = !s.show_inspector
+                return tui.Action.Redraw
+            }
+            return tui.Action.None
+        }
+        // d -> delete selected
+        if code == 100u32 { return tui_delete_selected(mut s) }
+        // q -> quit
+        if code == 113u32 {
+            s.outcome = TuiOutcome.Cancel
+            return tui.Action.Quit
+        }
+        return tui.Action.None
+    }
+
+    // Query line editing (Emacs & VimInsert)
     if code == terminal.KEY_LEFT {
         s.cursor = prev_utf8_boundary(s.query, s.cursor)
         return tui.Action.Redraw
@@ -486,7 +866,6 @@ pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action
         return tui.Action.Redraw
     }
     if ctrl && code == 117u32 {
-        // Ctrl+U: clear query
         if s.query.len() > 0u64 {
             s.query = ""
             s.cursor = 0u64
@@ -497,7 +876,6 @@ pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action
         return tui.Action.None
     }
     if ctrl && code == 119u32 {
-        // Ctrl+W: delete previous word
         if s.cursor > 0u64 {
             let qb: [u8] = s.query
             let p = s.cursor
@@ -546,8 +924,7 @@ pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action
     tui.Action.None
 }
 
-/// Runs the live interactive Ctrl+R TUI, persists any deleted entries, and prints the selected
-/// command (`__atuin_accept__:<cmd>` or `<cmd>`) to stderr per Atuin's shell-hook protocol.
+/// Runs the live interactive Ctrl+R TUI (default keymap/height from config).
 pub fn run_interactive_search(
     cfg: Config,
     initial_query: str,
@@ -557,7 +934,36 @@ pub fn run_interactive_search(
     session_filter: str,
     cwd_filter: str,
 ) -> u8 needs {
-    SqliteNative, SodiumNative, SysNative,
+    SqliteNative, SodiumNative, SysNative, RegexNative,
+    std.sys.Env, std.sys.Fs, std.sys.Stdio,
+    terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
+} {
+    run_interactive_search_opts(
+        cfg,
+        initial_query,
+        initial_filter,
+        initial_mode,
+        host_filter,
+        session_filter,
+        cwd_filter,
+        KeymapMode.Emacs,
+        .None,
+    )
+}
+
+/// Runs the live interactive Ctrl+R TUI with explicit keymap mode and inline height overrides.
+pub fn run_interactive_search_opts(
+    cfg: Config,
+    initial_query: str,
+    initial_filter: FilterMode,
+    initial_mode: SearchMode,
+    host_filter: str,
+    session_filter: str,
+    cwd_filter: str,
+    keymap_mode: KeymapMode,
+    inline_height_override: Option<u64>,
+) -> u8 needs {
+    SqliteNative, SodiumNative, SysNative, RegexNative,
     std.sys.Env, std.sys.Fs, std.sys.Stdio,
     terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
 } {
@@ -607,6 +1013,7 @@ pub fn run_interactive_search(
         cfg.show_preview,
         cfg.exit_mode,
     )
+    state.configure(keymap_mode, cfg.invert, cfg.style, cfg.db_path)
 
     // Headless per-keystroke latency benchmark hook (prints ONLY numeric timings, never history text)
     if bench_mode.is_some() {
@@ -627,7 +1034,6 @@ pub fn run_interactive_search(
             samples_us.push(dt_us)
             sum_us += dt_us
         }
-        // Insertion sort for p50/p95/min/max
         for i in 1u64..samples_us.len() {
             let key = samples_us[i]
             let j = i
@@ -648,10 +1054,11 @@ pub fn run_interactive_search(
         return 0u8
     }
 
-    let use_inline = cfg.inline_height > 0u64 && cfg.inline_height < 65535u64
+    let eff_height = inline_height_override ?? cfg.inline_height
+    let use_inline = eff_height > 0u64 && eff_height < 65535u64
     let rcfg = tui.RunConfig {
         alt_screen: !use_inline,
-        inline_rows: if use_inline { cfg.inline_height.to_u16() } else { 0u16 },
+        inline_rows: if use_inline { eff_height.to_u16() } else { 0u16 },
         mouse: false,
         title: "batuin",
     }
@@ -669,7 +1076,18 @@ pub fn run_interactive_search(
         inbox,
         { mut s, mut v => draw_batuin_tui(s, mut v) },
         { mut _s, move _msg => tui.Action.None },
-        { mut s, ev, _rx => handle_tui_event(mut s, ev) },
+        { mut s, ev, _rx =>
+            let prev_insp = s.show_inspector
+            let prev_copied = s.last_copied.clone()
+            let act = handle_tui_event(mut s, ev)
+            if s.show_inspector && !prev_insp {
+                tui_load_inspector_entry(mut s)
+            }
+            if s.last_copied.len() > 0u64 && s.last_copied != prev_copied {
+                let _ = copy_to_clipboard_osc52(s.last_copied)
+            }
+            act
+        },
     )
 
     // Persist any deletions performed during the TUI session

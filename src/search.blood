@@ -1,4 +1,7 @@
 /// High-performance history search engine over flat `HistoryTable` + `pkg/fuzzy`.
+/// Full Atuin 18.24.5 CLI search flag parity (`--exclude-cwd`, `--exclude-exit`, repeated `-e/--exit`,
+/// `--offset`, `--author`, `--shell`, `--inline-height`, `--keymap-mode`, `--include-duplicates`,
+/// `--delete-it-all`, `--human`, `--tz`, `--search-mode daemon-fuzzy`).
 /// Pure MIT clean-room implementation: zero copyleft code.
 namespace batuin
 
@@ -8,6 +11,7 @@ pub enum SearchMode {
     Prefix,
     Fulltext,
     Skim,
+    DaemonFuzzy,
 }
 
 @derive(std.Eq, std.Show, Copy)
@@ -29,6 +33,7 @@ pub fn parse_search_mode(s: str) -> SearchMode {
     if s == "prefix" { SearchMode.Prefix }
     else if s == "fulltext" { SearchMode.Fulltext }
     else if s == "skim" { SearchMode.Skim }
+    else if s == "daemon-fuzzy" || s == "daemon_fuzzy" { SearchMode.DaemonFuzzy }
     else { SearchMode.Fuzzy }
 }
 
@@ -38,6 +43,7 @@ pub fn search_mode_name(m: SearchMode) -> str {
         SearchMode.Prefix => "prefix",
         SearchMode.Fulltext => "fulltext",
         SearchMode.Skim => "skim",
+        SearchMode.DaemonFuzzy => "daemon-fuzzy",
     }
 }
 
@@ -46,7 +52,8 @@ pub fn next_search_mode(m: SearchMode) -> SearchMode {
         SearchMode.Fuzzy => SearchMode.Prefix,
         SearchMode.Prefix => SearchMode.Fulltext,
         SearchMode.Fulltext => SearchMode.Skim,
-        SearchMode.Skim => SearchMode.Fuzzy,
+        SearchMode.Skim => SearchMode.DaemonFuzzy,
+        SearchMode.DaemonFuzzy => SearchMode.Fuzzy,
     }
 }
 
@@ -165,6 +172,10 @@ pub fn SearchEngine.new() -> SearchEngine {
     SearchEngine { matcher: fuzzy.Matcher.new(fuzzy.CaseMode.Smart) }
 }
 
+priv fn is_fuzzy_like(m: SearchMode) -> bool {
+    m == SearchMode.Fuzzy || m == SearchMode.Skim || m == SearchMode.DaemonFuzzy
+}
+
 priv fn score_term_on_bytes(
     mut m: fuzzy.Matcher,
     term: fuzzy.Term,
@@ -216,6 +227,90 @@ priv fn score_term_on_bytes(
     }
 }
 
+/// Computes strictly increasing matched byte indices in `cmd` for `query` under `mode`.
+/// Used by the interactive TUI to render real character-level highlights on visible rows.
+pub fn compute_match_positions(
+    mut eng: SearchEngine,
+    query: str,
+    mode: SearchMode,
+    cmd: str,
+) -> Vec<u64> {
+    let q = query.trim()
+    let qb: [u8] = q
+    let cb: [u8] = cmd
+    if qb.len() == 0u64 || cb.len() == 0u64 { return [] }
+
+    let sensitive = has_ascii_upper(qb)
+    let raw_pos: Vec<u64> = []
+
+    match mode {
+        SearchMode.Prefix => {
+            if bytes_starts_with_smart(cb, qb, sensitive) {
+                for p in 0u64..qb.len() { raw_pos.push(p) }
+            }
+        },
+        SearchMode.Fulltext => {
+            if bytes_contains_smart(cb, qb, sensitive) is .Some(start) {
+                for p in start..(start + qb.len()) { raw_pos.push(p) }
+            }
+        },
+        SearchMode.Fuzzy | SearchMode.Skim | SearchMode.DaemonFuzzy => {
+            let terms = fuzzy.parse_terms(q, fuzzy.QueryMode.Fuzzy)
+            for t in terms {
+                if t.negate { continue }
+                let tb: [u8] = t.text
+                if tb.len() == 0u64 { continue }
+                let ts = has_ascii_upper(tb)
+                match t.kind {
+                    fuzzy.TermKind.Fuzzy => {
+                        if eng.matcher.match_indices(tb, cb) is .Some(m) {
+                            for p in m.positions { raw_pos.push(p) }
+                        }
+                    },
+                    fuzzy.TermKind.Prefix => {
+                        if bytes_starts_with_smart(cb, tb, ts) {
+                            for p in 0u64..tb.len() { raw_pos.push(p) }
+                        }
+                    },
+                    fuzzy.TermKind.Suffix => {
+                        if cb.len() >= tb.len() {
+                            let off = cb.len() - tb.len()
+                            if bytes_starts_with_smart(cb[off..cb.len()], tb, ts) {
+                                for p in off..cb.len() { raw_pos.push(p) }
+                            }
+                        }
+                    },
+                    fuzzy.TermKind.Whole => {
+                        if cb.len() == tb.len() && bytes_starts_with_smart(cb, tb, ts) {
+                            for p in 0u64..cb.len() { raw_pos.push(p) }
+                        }
+                    },
+                    fuzzy.TermKind.Exact | fuzzy.TermKind.Boundary => {
+                        if bytes_contains_smart(cb, tb, ts) is .Some(start) {
+                            for p in start..(start + tb.len()) { raw_pos.push(p) }
+                        }
+                    },
+                }
+            }
+        },
+    }
+
+    if raw_pos.len() <= 1u64 { return raw_pos }
+    // Sort and deduplicate byte positions
+    raw_pos.sort_by({ a, b =>
+        if a < b { std.Ordering.Less }
+        else if a > b { std.Ordering.Greater }
+        else { std.Ordering.Equal }
+    })
+    let uniq: Vec<u64> = Vec.with_capacity(raw_pos.len())
+    for p in raw_pos {
+        if p < cb.len() && (uniq.len() == 0u64 || uniq[uniq.len() - 1u64] != p) {
+            uniq.push(p)
+        }
+    }
+    uniq
+}
+
 priv fn hit_better(a: SearchHit, b: SearchHit) -> bool {
     if a.score != b.score { return a.score > b.score }
     a.row < b.row
@@ -228,7 +323,6 @@ priv fn sift_down_worst(mut heap: Vec<SearchHit>, start: u64) {
         let left = i * 2u64 + 1u64
         if left >= n { break }
         let right = left + 1u64
-        // Min-heap of best elements: parent is WORST of the top-K
         let worst = left
         if right < n && hit_better(heap[left], heap[right]) {
             worst = right
@@ -284,7 +378,8 @@ pub fn SearchEngine.search_table(
     let cwd_b: [u8] = cwd_filter
     let ws_b: [u8] = workspace_root
 
-    let terms: Vec<fuzzy.Term> = if has_query && (mode == SearchMode.Fuzzy || mode == SearchMode.Skim) {
+    let fuzzy_mode = is_fuzzy_like(mode)
+    let terms: Vec<fuzzy.Term> = if has_query && fuzzy_mode {
         fuzzy.parse_terms(q_trimmed, fuzzy.QueryMode.Fuzzy)
     } else {
         []
@@ -292,7 +387,7 @@ pub fn SearchEngine.search_table(
     let single_fuzzy_fast = terms.len() == 1u64 && !terms[0].negate && (terms[0].kind is fuzzy.TermKind.Fuzzy)
     let single_needle: [u8] = if single_fuzzy_fast { terms[0].text } else { qb }
 
-    let use_topk = has_query && limit > 0u64 && (mode == SearchMode.Fuzzy || mode == SearchMode.Skim)
+    let use_topk = has_query && limit > 0u64 && fuzzy_mode
     let init_cap = if limit > 0u64 && limit < 4096u64 { limit } else { 256u64 }
     let hits: Vec<SearchHit> = Vec.with_capacity(init_cap)
 
@@ -342,7 +437,7 @@ pub fn SearchEngine.search_table(
             SearchMode.Fulltext => {
                 if bytes_contains_smart(cmd, qb, sensitive).is_some() { .Some(0i64) } else { .None }
             },
-            SearchMode.Fuzzy => {
+            SearchMode.Fuzzy | SearchMode.DaemonFuzzy => {
                 if single_fuzzy_fast {
                     eng.matcher.score_only(single_needle, cmd)
                 } else {
@@ -360,7 +455,6 @@ pub fn SearchEngine.search_table(
                 }
             },
             SearchMode.Skim => {
-                // Skim mode: multi-term extended query with exact/prefix/fuzzy scoring
                 let total: i64 = 0i64
                 let ok: bool = true
                 for t in terms {
@@ -394,7 +488,7 @@ pub fn SearchEngine.search_table(
         }
     }
 
-    if has_query && (mode == SearchMode.Fuzzy || mode == SearchMode.Skim) {
+    if has_query && fuzzy_mode {
         hits.sort_by({ a, b =>
             if a.score > b.score { std.Ordering.Less }
             else if a.score < b.score { std.Ordering.Greater }
@@ -418,6 +512,26 @@ pub fn format_history_template(
     cwd: str,
     session: str,
     hostname: str,
+    tz_offset_secs: i64,
+    now_ns: i64,
+) -> str {
+    format_history_template_ext(fmt, id, ts_ns, dur_ns, exit_code, command, cwd, session, hostname, "", "", "", tz_offset_secs, now_ns)
+}
+
+/// Extended formatter also supporting `{author}`, `{intent}`, `{shell}`.
+pub fn format_history_template_ext(
+    fmt: str,
+    id: str,
+    ts_ns: i64,
+    dur_ns: i64,
+    exit_code: i64,
+    command: str,
+    cwd: str,
+    session: str,
+    hostname: str,
+    author: str,
+    intent: str,
+    shell_name: str,
     tz_offset_secs: i64,
     now_ns: i64,
 ) -> str {
@@ -454,10 +568,621 @@ pub fn format_history_template(
                 if key == "user" { out.push_str(user_part); i = end_i + 1u64; continue }
                 if key == "session" { out.push_str(session); i = end_i + 1u64; continue }
                 if key == "uuid" { out.push_str(id); i = end_i + 1u64; continue }
+                if key == "author" { out.push_str(author); i = end_i + 1u64; continue }
+                if key == "intent" { out.push_str(intent); i = end_i + 1u64; continue }
+                if key == "shell" { out.push_str(shell_name); i = end_i + 1u64; continue }
             }
         }
         out.push_byte(fb[i])
         i += 1u64
     }
     try { out.to_str()? } catch { std.Malformed { .. } => command.clone() }
+}
+
+// ---------- Extended SQL Loader & Full-Parity CLI `batuin search` ----------
+
+pub struct SearchSqlFilter {
+    pub cwd_opt: Option<str>,
+    pub exclude_cwds: Vec<str>,
+    pub session_opt: Option<str>,
+    pub host_opt: Option<str>,
+    pub exits: Vec<i64>,
+    pub exclude_exits: Vec<i64>,
+    pub before_opt: Option<i64>,
+    pub after_opt: Option<i64>,
+    pub authors: Vec<str>,
+    pub shells: Vec<str>,
+    pub cmd_like_opt: Option<str>,
+    pub dedup: bool,
+}
+
+pub fn SearchSqlFilter.empty() -> SearchSqlFilter {
+    SearchSqlFilter {
+        cwd_opt: .None,
+        exclude_cwds: [],
+        session_opt: .None,
+        host_opt: .None,
+        exits: [],
+        exclude_exits: [],
+        before_opt: .None,
+        after_opt: .None,
+        authors: [],
+        shells: [],
+        cmd_like_opt: .None,
+        dedup: true,
+    }
+}
+
+priv enum BindVal {
+    Text(str),
+    Int(i64),
+}
+
+/// Loads `HistoryTable` applying all Atuin 18.24.5 SQL filters:
+/// `--cwd`, `--exclude-cwd`, repeated `-e/--exit`, repeated `--exclude-exit`,
+/// `--before`, `--after`, repeated `--author` (`$all-user`, `$all-agent`, literal),
+/// repeated `--shell` (including `""` for unknown/NULL), `--session`, `--host`, and `dedup`.
+pub fn history_load_filtered(
+    db: SqliteDb,
+    f: SearchSqlFilter,
+    max_rows: u64,
+) -> HistoryTable needs { SqliteNative } fails { SqliteError } {
+    let has_extra = f.exclude_cwds.len() > 0u64
+        || f.exits.len() > 0u64
+        || f.exclude_exits.len() > 0u64
+        || f.authors.len() > 0u64
+        || f.shells.len() > 0u64
+
+    // Fast path when none of the extended filters are set
+    if !has_extra {
+        return history_load_compact_like(
+            db,
+            f.cwd_opt,
+            .None,
+            f.session_opt,
+            f.host_opt,
+            .None,
+            f.before_opt,
+            f.after_opt,
+            f.cmd_like_opt,
+            f.dedup,
+            max_rows,
+        )?
+    }
+
+    let sql = std.bytes.Bytes.with_capacity(1024u64)
+    if f.dedup {
+        sql.push_str("SELECT id, timestamp, duration, exit, command, cwd, session, hostname FROM (")
+        sql.push_str("SELECT id, max(timestamp) AS timestamp, duration, exit, command, cwd, session, hostname FROM history WHERE deleted_at IS NULL")
+    } else {
+        sql.push_str("SELECT id, timestamp, duration, exit, command, cwd, session, hostname FROM history WHERE deleted_at IS NULL")
+    }
+
+    let binds: Vec<BindVal> = []
+
+    if f.cwd_opt is .Some(v) {
+        binds.push(BindVal.Text(v.clone()))
+        sql.push_str(" AND cwd = ?")
+        sql.push_u64(binds.len())
+    }
+    for ec in f.exclude_cwds {
+        binds.push(BindVal.Text(ec.clone()))
+        sql.push_str(" AND cwd != ?")
+        sql.push_u64(binds.len())
+    }
+    if f.session_opt is .Some(v) {
+        binds.push(BindVal.Text(v.clone()))
+        sql.push_str(" AND session = ?")
+        sql.push_u64(binds.len())
+    }
+    if f.host_opt is .Some(v) {
+        binds.push(BindVal.Text(v.clone()))
+        sql.push_str(" AND lower(hostname) = lower(?")
+        sql.push_u64(binds.len())
+        sql.push_byte(')')
+    }
+    if f.exits.len() > 0u64 {
+        sql.push_str(" AND exit IN (")
+        for k in 0u64..f.exits.len() {
+            if k > 0u64 { sql.push_str(", ") }
+            binds.push(BindVal.Int(f.exits[k]))
+            sql.push_byte('?')
+            sql.push_u64(binds.len())
+        }
+        sql.push_byte(')')
+    }
+    if f.exclude_exits.len() > 0u64 {
+        sql.push_str(" AND exit NOT IN (")
+        for k in 0u64..f.exclude_exits.len() {
+            if k > 0u64 { sql.push_str(", ") }
+            binds.push(BindVal.Int(f.exclude_exits[k]))
+            sql.push_byte('?')
+            sql.push_u64(binds.len())
+        }
+        sql.push_byte(')')
+    }
+    if f.before_opt is .Some(v) {
+        binds.push(BindVal.Int(v))
+        sql.push_str(" AND timestamp < ?")
+        sql.push_u64(binds.len())
+    }
+    if f.after_opt is .Some(v) {
+        binds.push(BindVal.Int(v))
+        sql.push_str(" AND timestamp > ?")
+        sql.push_u64(binds.len())
+    }
+    if f.authors.len() > 0u64 {
+        sql.push_str(" AND (")
+        for k in 0u64..f.authors.len() {
+            if k > 0u64 { sql.push_str(" OR ") }
+            let a = f.authors[k]
+            if a == "$$all-user" {
+                sql.push_str("(author_kind IS NULL OR author_kind = 0)")
+            } else if a == "$$all-agent" {
+                sql.push_str("(author_kind = 1)")
+            } else {
+                binds.push(BindVal.Text(a.clone()))
+                sql.push_str("author = ?")
+                sql.push_u64(binds.len())
+            }
+        }
+        sql.push_byte(')')
+    }
+    if f.shells.len() > 0u64 {
+        sql.push_str(" AND (")
+        for k in 0u64..f.shells.len() {
+            if k > 0u64 { sql.push_str(" OR ") }
+            let sh = f.shells[k]
+            if sh.len() == 0u64 {
+                sql.push_str("(shell IS NULL OR shell = '')")
+            } else {
+                binds.push(BindVal.Text(sh.clone()))
+                sql.push_str("shell = ?")
+                sql.push_u64(binds.len())
+            }
+        }
+        sql.push_byte(')')
+    }
+    if f.cmd_like_opt is .Some(v) {
+        binds.push(BindVal.Text(v.clone()))
+        sql.push_str(" AND command LIKE ?")
+        sql.push_u64(binds.len())
+    }
+
+    if f.dedup {
+        sql.push_str(" GROUP BY command) ORDER BY timestamp DESC")
+    } else {
+        sql.push_str(" ORDER BY timestamp DESC")
+    }
+    if max_rows > 0u64 {
+        sql.push_str(" LIMIT ")
+        sql.push_u64(max_rows)
+    }
+
+    let sql_str = try { sql.to_str()? } catch { std.Malformed { .. } => "" }
+    let stmt = db.prepare(sql_str)?
+    defer stmt.finalize()
+
+    for idx in 0u64..binds.len() {
+        let p = (idx + 1u64).to_i32()
+        match binds[idx] {
+            BindVal.Text(s) => stmt.bind_text(p, s)?,
+            BindVal.Int(n) => stmt.bind_i64(p, n)?,
+        }
+    }
+
+    stmt.load_history_table(max_rows)?
+}
+
+priv fn build_sql_like_pattern(query: str, mode: SearchMode) -> Option<str> {
+    let q = query.trim()
+    let qb: [u8] = q
+    if qb.len() == 0u64 || qb.len() > 24u64 { return .None }
+    for i in 0u64..qb.len() {
+        let c = qb[i]
+        let safe = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '/'
+        if !safe { return .None }
+    }
+    let out = std.bytes.Bytes.with_capacity(qb.len() * 2u64 + 4u64)
+    match mode {
+        SearchMode.Prefix => {
+            out.push_bytes(qb)
+            out.push_byte('%')
+        },
+        SearchMode.Fulltext => {
+            out.push_byte('%')
+            out.push_bytes(qb)
+            out.push_byte('%')
+        },
+        SearchMode.Fuzzy | SearchMode.Skim | SearchMode.DaemonFuzzy => {
+            out.push_byte('%')
+            for i in 0u64..qb.len() {
+                out.push_byte(qb[i])
+                out.push_byte('%')
+            }
+        },
+    }
+    let s = try { out.to_str()? } catch { std.Malformed { .. } => return .None }
+    .Some(s)
+}
+
+priv fn parse_i64_fb(s: str, fb: i64) -> i64 {
+    try { std.num.parse_i64(s)? } catch { _ => fb }
+}
+
+priv fn parse_u64_fb(s: str, fb: u64) -> u64 {
+    try { std.num.parse_u64(s)? } catch { _ => fb }
+}
+
+/// Full-parity CLI entry point for `batuin search [OPTIONS] [QUERY...]`.
+pub fn cmd_search_entry(cfg: Config, args: [str]) -> u8 needs {
+    SqliteNative, SodiumNative, SysNative, RegexNative,
+    std.sys.Env, std.sys.Fs, std.sys.Stdio,
+    terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
+} {
+    let interactive = false
+    let flt = SearchSqlFilter.empty()
+    let limit: u64 = 0u64
+    let offset: u64 = 0u64
+    let cmd_only = false
+    let print0 = false
+    let reverse = false
+    let human = false
+    let do_delete = false
+    let delete_it_all = false
+    let fmt_override: Option<str> = .None
+    let tz = cfg.timezone.clone()
+    let search_mode = parse_search_mode(cfg.search_mode)
+    let filter_mode = parse_filter_mode(cfg.filter_mode)
+    let inline_height_override: Option<u64> = .None
+    let keymap_mode = KeymapMode.Emacs
+    let query_parts: Vec<str> = []
+    let before_raw: Option<str> = .None
+    let after_raw: Option<str> = .None
+    let now_ns = sys_wall_time_ns()
+
+    let after_dd = false
+    let i: u64 = 2u64
+    while i < args.len() {
+        let a = args[i]
+        if !after_dd && a == "--" { after_dd = true; i += 1u64; continue }
+        if !after_dd {
+            if a == "-i" || a == "--interactive" { interactive = true; i += 1u64; continue }
+            if a == "--cmd-only" { cmd_only = true; i += 1u64; continue }
+            if a == "--print0" { print0 = true; i += 1u64; continue }
+            if a == "--reverse" || a == "-r" { reverse = true; i += 1u64; continue }
+            if a == "--human" { human = true; i += 1u64; continue }
+            if a == "--include-duplicates" || a == "--no-dedup" { flt.dedup = false; i += 1u64; continue }
+            if a == "--delete" { do_delete = true; i += 1u64; continue }
+            if a == "--delete-it-all" { delete_it_all = true; i += 1u64; continue }
+            if a == "--shell-up-key-binding" { i += 1u64; continue }
+            if (a == "-c" || a == "--cwd") && i + 1u64 < args.len() {
+                flt.cwd_opt = .Some(args[i + 1u64].clone())
+                i += 2u64
+                continue
+            }
+            if a.starts_with("--cwd=") {
+                flt.cwd_opt = .Some(a[6..a.len()].clone())
+                i += 1u64
+                continue
+            }
+            if a == "--exclude-cwd" && i + 1u64 < args.len() {
+                flt.exclude_cwds.push(args[i + 1u64].clone())
+                i += 2u64
+                continue
+            }
+            if a.starts_with("--exclude-cwd=") {
+                flt.exclude_cwds.push(a[14..a.len()].clone())
+                i += 1u64
+                continue
+            }
+            if a == "--session" && i + 1u64 < args.len() {
+                flt.session_opt = .Some(args[i + 1u64].clone())
+                i += 2u64
+                continue
+            }
+            if a == "--host" && i + 1u64 < args.len() {
+                flt.host_opt = .Some(args[i + 1u64].clone())
+                i += 2u64
+                continue
+            }
+            if (a == "-e" || a == "--exit") && i + 1u64 < args.len() {
+                flt.exits.push(parse_i64_fb(args[i + 1u64], 0i64))
+                i += 2u64
+                continue
+            }
+            if a.starts_with("--exit=") {
+                flt.exits.push(parse_i64_fb(a[7..a.len()], 0i64))
+                i += 1u64
+                continue
+            }
+            if a == "--exclude-exit" && i + 1u64 < args.len() {
+                flt.exclude_exits.push(parse_i64_fb(args[i + 1u64], 0i64))
+                i += 2u64
+                continue
+            }
+            if a.starts_with("--exclude-exit=") {
+                flt.exclude_exits.push(parse_i64_fb(a[15..a.len()], 0i64))
+                i += 1u64
+                continue
+            }
+            if (a == "-b" || a == "--before") && i + 1u64 < args.len() {
+                before_raw = .Some(args[i + 1u64].clone())
+                i += 2u64
+                continue
+            }
+            if a.starts_with("--before=") {
+                before_raw = .Some(a[9..a.len()].clone())
+                i += 1u64
+                continue
+            }
+            if a == "--after" && i + 1u64 < args.len() {
+                after_raw = .Some(args[i + 1u64].clone())
+                i += 2u64
+                continue
+            }
+            if a.starts_with("--after=") {
+                after_raw = .Some(a[8..a.len()].clone())
+                i += 1u64
+                continue
+            }
+            if (a == "--limit" || a == "-l") && i + 1u64 < args.len() {
+                limit = parse_u64_fb(args[i + 1u64], 0u64)
+                i += 2u64
+                continue
+            }
+            if a.starts_with("--limit=") {
+                limit = parse_u64_fb(a[8..a.len()], 0u64)
+                i += 1u64
+                continue
+            }
+            if a == "--offset" && i + 1u64 < args.len() {
+                offset = parse_u64_fb(args[i + 1u64], 0u64)
+                i += 2u64
+                continue
+            }
+            if a.starts_with("--offset=") {
+                offset = parse_u64_fb(a[9..a.len()], 0u64)
+                i += 1u64
+                continue
+            }
+            if (a == "-f" || a == "--format") && i + 1u64 < args.len() {
+                fmt_override = .Some(args[i + 1u64].clone())
+                i += 2u64
+                continue
+            }
+            if a.starts_with("--format=") {
+                fmt_override = .Some(a[9..a.len()].clone())
+                i += 1u64
+                continue
+            }
+            if a == "--timezone" || a == "--tz" {
+                if i + 1u64 < args.len() && !args[i + 1u64].starts_with("--") {
+                    tz = args[i + 1u64].clone()
+                    i += 2u64
+                } else {
+                    tz = "local"
+                    i += 1u64
+                }
+                continue
+            }
+            if a.starts_with("--timezone=") {
+                tz = a[11..a.len()].clone()
+                i += 1u64
+                continue
+            }
+            if a.starts_with("--tz=") {
+                tz = a[5..a.len()].clone()
+                i += 1u64
+                continue
+            }
+            if a == "--search-mode" && i + 1u64 < args.len() {
+                search_mode = parse_search_mode(args[i + 1u64])
+                i += 2u64
+                continue
+            }
+            if a.starts_with("--search-mode=") {
+                search_mode = parse_search_mode(a[14..a.len()])
+                i += 1u64
+                continue
+            }
+            if a == "--filter-mode" && i + 1u64 < args.len() {
+                filter_mode = parse_filter_mode(args[i + 1u64])
+                i += 2u64
+                continue
+            }
+            if a.starts_with("--filter-mode=") {
+                filter_mode = parse_filter_mode(a[14..a.len()])
+                i += 1u64
+                continue
+            }
+            if a == "--keymap-mode" && i + 1u64 < args.len() {
+                keymap_mode = parse_keymap_mode(args[i + 1u64])
+                i += 2u64
+                continue
+            }
+            if a.starts_with("--keymap-mode=") {
+                keymap_mode = parse_keymap_mode(a[14..a.len()])
+                i += 1u64
+                continue
+            }
+            if a == "--inline-height" && i + 1u64 < args.len() {
+                inline_height_override = .Some(parse_u64_fb(args[i + 1u64], cfg.inline_height))
+                i += 2u64
+                continue
+            }
+            if a.starts_with("--inline-height=") {
+                inline_height_override = .Some(parse_u64_fb(a[16..a.len()], cfg.inline_height))
+                i += 1u64
+                continue
+            }
+            if a == "--author" && i + 1u64 < args.len() {
+                flt.authors.push(args[i + 1u64].clone())
+                i += 2u64
+                continue
+            }
+            if a.starts_with("--author=") {
+                flt.authors.push(a[9..a.len()].clone())
+                i += 1u64
+                continue
+            }
+            if a == "--shell" && i + 1u64 < args.len() {
+                flt.shells.push(args[i + 1u64].clone())
+                i += 2u64
+                continue
+            }
+            if a.starts_with("--shell=") {
+                flt.shells.push(a[8..a.len()].clone())
+                i += 1u64
+                continue
+            }
+        }
+        query_parts.push(a.clone())
+        i += 1u64
+    }
+
+    let tz_off = resolve_tz_offset_secs(tz, now_ns / 1_000_000_000i64)
+    if before_raw is .Some(br) { flt.before_opt = parse_time_filter_ns(br, now_ns, tz_off) }
+    if after_raw is .Some(ar) { flt.after_opt = parse_time_filter_ns(ar, now_ns, tz_off) }
+
+    let qbuf = std.bytes.Bytes.with_capacity(64u64)
+    for qi in 0u64..query_parts.len() {
+        if qi > 0u64 { qbuf.push_byte(' ') }
+        qbuf.push_str(query_parts[qi])
+    }
+    let query = if query_parts.len() > 0u64 {
+        try { qbuf.to_str()? } catch { std.Malformed { .. } => "" }
+    } else if interactive {
+        std.sys.Env.var("ATUIN_QUERY") ?? ""
+    } else {
+        ""
+    }
+
+    let cur_host = sys_host_user()
+    let cur_sess = std.sys.Env.var("ATUIN_SESSION") ?? ""
+    let cur_cwd = sys_cwd()
+
+    if interactive {
+        return run_interactive_search_opts(
+            cfg,
+            query,
+            filter_mode,
+            search_mode,
+            flt.host_opt ?? cur_host,
+            flt.session_opt ?? cur_sess,
+            flt.cwd_opt ?? cur_cwd,
+            keymap_mode,
+            inline_height_override,
+        )
+    }
+
+    let need_write = do_delete || delete_it_all
+    let db = try { open_history_db(cfg.db_path, !need_write)? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin search: ${message}")
+            return 1u8
+        },
+    }
+    defer db.close()
+
+    // `--delete-it-all` deletes ALL active history entries
+    if delete_it_all {
+        let all_tbl = try {
+            history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, false, 0u64)?
+        } catch {
+            SqliteError { message, .. } => {
+                std.sys.Stdio.eprintln("batuin search --delete-it-all: ${message}")
+                return 1u8
+            },
+        }
+        let del_ts = sys_wall_time_ns()
+        let del_n: u64 = 0u64
+        for r in 0u64..all_tbl.rows {
+            let id = all_tbl.id_str(r)
+            let ok = try { history_soft_delete(db, id, del_ts)?; true } catch { _ => false }
+            if ok {
+                del_n += 1u64
+                if cfg.sync_records {
+                    let _ = try { store_append_history_delete(cfg, id)? } catch { _ => () }
+                }
+            }
+        }
+        io_println("Deleted ${del_n} entries")
+        return 0u8
+    }
+
+    flt.cmd_like_opt = build_sql_like_pattern(query, search_mode)
+    let table = try { history_load_filtered(db, flt, 0u64)? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin search: ${message}")
+            return 1u8
+        },
+    }
+
+    let ws_root = if filter_mode == FilterMode.Workspace { find_workspace_root(cur_cwd) ?? "" } else { "" }
+    let eng = SearchEngine.new()
+    // Fetch enough rows to honor offset + limit
+    let fetch_limit: u64 = if limit > 0u64 { limit + offset } else { 0u64 }
+    let all_hits = eng.search_table(
+        table,
+        query,
+        search_mode,
+        filter_mode,
+        flt.host_opt ?? cur_host,
+        flt.session_opt ?? cur_sess,
+        flt.cwd_opt ?? cur_cwd,
+        ws_root,
+        fetch_limit,
+    )
+
+    // Apply `--offset` and `--limit`
+    let start_i = std.num.min(offset, all_hits.len())
+    let end_i = if limit > 0u64 { std.num.min(start_i + limit, all_hits.len()) } else { all_hits.len() }
+
+    if do_delete {
+        let del_ts = sys_wall_time_ns()
+        let del_n: u64 = 0u64
+        for idx in start_i..end_i {
+            let id = table.id_str(all_hits[idx].row)
+            let ok = try { history_soft_delete(db, id, del_ts)?; true } catch { _ => false }
+            if ok {
+                del_n += 1u64
+                if cfg.sync_records {
+                    let _ = try { store_append_history_delete(cfg, id)? } catch { _ => () }
+                }
+            }
+        }
+        io_println("Deleted ${del_n} entries")
+        return 0u8
+    }
+
+    let eff_fmt = match fmt_override {
+        .Some(f) => f,
+        .None => if human { "{relativetime}\t{command}\t{duration}" } else { cfg.history_format.clone() },
+    }
+    let sep = if print0 { "\0" } else { "\n" }
+    let count = end_i - start_i
+    for k in 0u64..count {
+        let h = if reverse { all_hits[end_i - 1u64 - k] } else { all_hits[start_i + k] }
+        let row = h.row
+        let line = if cmd_only {
+            table.cmd_str(row)
+        } else {
+            format_history_template(
+                eff_fmt,
+                table.id_str(row),
+                table.timestamp(row),
+                table.duration(row),
+                table.exit_code(row),
+                table.cmd_str(row),
+                table.cwd_str(row),
+                table.session_str(row),
+                table.host_str(row),
+                tz_off,
+                now_ns,
+            )
+        }
+        io_print("${line}${sep}")
+    }
+    0u8
 }

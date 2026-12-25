@@ -1,0 +1,304 @@
+/// POSIX Extended Regular Expression (`regcomp`/`regexec`) FFI, history dedup/prune,
+/// and OSC-52 terminal clipboard helpers.
+/// Pure MIT clean-room implementation.
+namespace batuin
+
+pub extern service RegexNative {
+    fn regex_match(pat: [u8], text: [u8], icase: i32) -> i32 = "batuin_sys_regex_match"
+    fn regex_valid(pat: [u8]) -> i32 = "batuin_sys_regex_valid"
+    fn write_tty(data: [u8]) -> i32 = "batuin_sys_write_tty"
+}
+
+/// Evaluates whether POSIX ERE `pattern` matches `text`.
+/// Supports leading `(?i)` inline case-insensitive flag for Atuin config compatibility.
+pub fn regex_is_match(pattern: str, text: str) -> bool needs { RegexNative } {
+    if pattern.len() == 0u64 { return false }
+    let icase: i32 = 0i32
+    let eff_pat = pattern
+    if eff_pat.starts_with("(?i)") {
+        icase = 1i32
+        eff_pat = eff_pat[4..eff_pat.len()]
+        if eff_pat.len() == 0u64 { return false }
+    }
+    let pb: [u8] = eff_pat
+    let tb: [u8] = text
+    RegexNative.regex_match(pb, tb, icase) == 1i32
+}
+
+/// Returns `true` if `pattern` compiles as a valid POSIX extended regex.
+pub fn regex_is_valid(pattern: str) -> bool needs { RegexNative } {
+    if pattern.len() == 0u64 { return false }
+    let eff_pat = if pattern.starts_with("(?i)") { pattern[4..pattern.len()] } else { pattern }
+    if eff_pat.len() == 0u64 { return false }
+    let pb: [u8] = eff_pat
+    RegexNative.regex_valid(pb) == 1i32
+}
+
+/// Returns `true` if `text` matches any POSIX regex in `patterns`.
+/// Falls back to simple anchor/substring matching only if a pattern fails to compile as POSIX ERE.
+pub fn matches_any_regex(text: str, patterns: [str]) -> bool needs { RegexNative } {
+    for p in patterns {
+        if p.len() == 0u64 { continue }
+        let icase: i32 = 0i32
+        let eff = p
+        if eff.starts_with("(?i)") {
+            icase = 1i32
+            eff = eff[4..eff.len()]
+            if eff.len() == 0u64 { continue }
+        }
+        let pb: [u8] = eff
+        let tb: [u8] = text
+        let rc = RegexNative.regex_match(pb, tb, icase)
+        if rc == 1i32 { return true }
+        if rc < 0i32 {
+            // Invalid POSIX ERE: graceful fallback to simple anchor/substring check
+            if pattern_matches_simple(p, text) { return true }
+        }
+    }
+    false
+}
+
+/// Prunes history entries matching `cmd_patterns` (`history_filter`) or `cwd_patterns` (`cwd_filter`)
+/// using real POSIX extended regular expressions.
+/// Returns `(matched_count, matched_ids)`. When `dry_run` is false, soft-deletes matching rows.
+pub fn history_prune_regex(
+    db: SqliteDb,
+    cmd_patterns: [str],
+    cwd_patterns: [str],
+    dry_run: bool,
+) -> (u64, Vec<str>) needs { SqliteNative, SysNative, RegexNative } fails { SqliteError } {
+    if cmd_patterns.len() == 0u64 && cwd_patterns.len() == 0u64 {
+        return (0u64, [])
+    }
+    let table = history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, false, 0u64)?
+    let matched_ids: Vec<str> = []
+    for i in 0u64..table.rows {
+        let cmd = table.cmd_str(i)
+        let cwd = table.cwd_str(i)
+        let hit = matches_any_regex(cmd, cmd_patterns) || matches_any_regex(cwd, cwd_patterns)
+        if hit {
+            matched_ids.push(table.id_str(i))
+        }
+    }
+    let count = matched_ids.len()
+    if dry_run || count == 0u64 {
+        return (count, matched_ids)
+    }
+    let now = sys_wall_time_ns()
+    db.exec("BEGIN IMMEDIATE")?
+    let stmt = db.prepare("UPDATE history SET deleted_at = ?1 WHERE id = ?2")?
+    defer stmt.finalize()
+    for id in matched_ids {
+        stmt.reset()?
+        stmt.bind_i64(1i32, now)?
+        stmt.bind_text(2i32, id)?
+        let _ = stmt.step()?
+    }
+    db.exec("COMMIT")?
+    (count, matched_ids)
+}
+
+/// Deletes duplicate history entries having the same `(command, cwd, hostname)`.
+/// Keeps the `dupkeep` most recent entries in each group and soft-deletes older duplicates
+/// whose `timestamp < before_ns` (when `before_ns_opt` is `Some`).
+/// Returns `(deleted_count, deleted_ids, preview_lines)`.
+pub fn history_dedup(
+    db: SqliteDb,
+    before_ns_opt: Option<i64>,
+    dupkeep: u64,
+    dry_run: bool,
+) -> (u64, Vec<str>, Vec<str>) needs { SqliteNative, SysNative } fails { SqliteError } {
+    // Load active entries ordered newest-first
+    let table = history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, false, 0u64)?
+    let seen = Map.new<str, u64>()
+    let to_delete: Vec<str> = []
+    let previews: Vec<str> = []
+
+    for i in 0u64..table.rows {
+        let cmd = table.cmd_str(i)
+        let cwd = table.cwd_str(i)
+        let host = table.host_str(i)
+        let ts = table.timestamp(i)
+
+        // Composite dedup key: (command, cwd, hostname) separated by ASCII unit separator
+        let key_buf = std.bytes.Bytes.with_capacity(cmd.len() + cwd.len() + host.len() + 4u64)
+        key_buf.push_str(cmd)
+        key_buf.push_byte(0x1fu8)
+        key_buf.push_str(cwd)
+        key_buf.push_byte(0x1fu8)
+        key_buf.push_str(host)
+        let key = try { key_buf.to_str()? } catch { std.Malformed { .. } => continue }
+
+        let count_so_far = seen.lookup(key) ?? 0u64
+        seen.insert(move key, count_so_far + 1u64)
+
+        if count_so_far >= dupkeep {
+            let before_ok = match before_ns_opt {
+                .Some(b) => ts < b,
+                .None => true,
+            }
+            if before_ok {
+                to_delete.push(table.id_str(i))
+                if dry_run && previews.len() < 1000u64 {
+                    previews.push(cmd)
+                }
+            }
+        }
+    }
+
+    let n = to_delete.len()
+    if dry_run || n == 0u64 {
+        return (n, to_delete, previews)
+    }
+
+    let now = sys_wall_time_ns()
+    db.exec("BEGIN IMMEDIATE")?
+    let stmt = db.prepare("UPDATE history SET deleted_at = ?1 WHERE id = ?2")?
+    defer stmt.finalize()
+    for id in to_delete {
+        stmt.reset()?
+        stmt.bind_i64(1i32, now)?
+        stmt.bind_text(2i32, id)?
+        let _ = stmt.step()?
+    }
+    db.exec("COMMIT")?
+    (n, to_delete, previews)
+}
+
+/// CLI handler for `batuin history dedup [-n|--dry-run] [-b|--before <BEFORE>] [--dupkeep <N>]`.
+pub fn cmd_history_dedup(cfg: Config, args: [str]) -> u8
+    needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs, std.sys.Stdio }
+{
+    let dry_run = false
+    let dupkeep: u64 = 1u64
+    let before_str: Option<str> = .None
+
+    let i: u64 = 3u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "-n" || a == "--dry-run" {
+            dry_run = true
+            i += 1u64
+            continue
+        }
+        if (a == "-b" || a == "--before") && i + 1u64 < args.len() {
+            before_str = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--before=") {
+            before_str = .Some(a[9..a.len()].clone())
+            i += 1u64
+            continue
+        }
+        if a == "--dupkeep" && i + 1u64 < args.len() {
+            dupkeep = try { std.num.parse_u64(args[i + 1u64])? } catch { _ => 1u64 }
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--dupkeep=") {
+            dupkeep = try { std.num.parse_u64(a[10..a.len()])? } catch { _ => 1u64 }
+            i += 1u64
+            continue
+        }
+        i += 1u64
+    }
+
+    let now_ns = sys_wall_time_ns()
+    let tz_off = resolve_tz_offset_secs(cfg.timezone, now_ns / 1_000_000_000i64)
+    let before_ns_opt: Option<i64> = match before_str {
+        .Some(bs) => parse_time_filter_ns(bs, now_ns, tz_off),
+        .None => .None,
+    }
+
+    let db = try { open_history_db(cfg.db_path, dry_run)? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin history dedup: ${message}")
+            return 1u8
+        },
+    }
+    defer db.close()
+
+    let (count, deleted_ids, previews) = try {
+        history_dedup(db, before_ns_opt, dupkeep, dry_run)?
+    } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin history dedup: ${message}")
+            return 1u8
+        },
+    }
+
+    if dry_run {
+        for line in previews {
+            io_println(line)
+        }
+        io_println("Would delete ${count} duplicate entries (keeping ${dupkeep} per command/cwd/host)")
+    } else {
+        if cfg.sync_records {
+            for did in deleted_ids {
+                let _ = try { store_append_history_delete(cfg, did)? } catch { _ => () }
+            }
+        }
+        io_println("Deleted ${count} duplicate entries")
+    }
+    0u8
+}
+
+/// CLI handler for `batuin history prune [-n|--dry-run]` using real POSIX regexes.
+pub fn cmd_history_prune_regex(cfg: Config, args: [str]) -> u8
+    needs { SqliteNative, SodiumNative, SysNative, RegexNative, std.sys.Fs, std.sys.Stdio }
+{
+    let dry_run = false
+    for i in 3u64..args.len() {
+        if args[i] == "--dry-run" || args[i] == "-n" { dry_run = true }
+    }
+    let db = try { open_history_db(cfg.db_path, dry_run)? } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin history prune: ${message}")
+            return 1u8
+        },
+    }
+    defer db.close()
+
+    let (n, matched_ids) = try {
+        history_prune_regex(db, cfg.history_filter.view_of(), cfg.cwd_filter.view_of(), dry_run)?
+    } catch {
+        SqliteError { message, .. } => {
+            std.sys.Stdio.eprintln("batuin history prune: ${message}")
+            return 1u8
+        },
+    }
+
+    if dry_run {
+        io_println("Would prune ${n} entries")
+    } else {
+        if cfg.sync_records {
+            for did in matched_ids {
+                let _ = try { store_append_history_delete(cfg, did)? } catch { _ => () }
+            }
+        }
+        io_println("Pruned ${n} entries")
+    }
+    0u8
+}
+
+// ---------- OSC-52 Clipboard Copy (uses `base64_std_encode` from crypto_ffi.blood) ----------
+
+/// Builds an OSC-52 clipboard sequence (`ESC ] 52 ; c ; <base64> BEL`).
+pub fn osc52_sequence(text: str) -> str {
+    let tb: [u8] = text
+    let b64 = base64_std_encode(tb)
+    let out = std.bytes.Bytes.with_capacity(b64.len() + 10u64)
+    out.push_byte(0x1bu8)
+    out.push_str("]52;c;")
+    out.push_str(b64)
+    out.push_byte(0x07u8)
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+/// Writes an OSC-52 clipboard copy sequence directly to `/dev/tty`.
+pub fn copy_to_clipboard_osc52(text: str) -> bool needs { RegexNative } {
+    let seq = osc52_sequence(text)
+    let sb: [u8] = seq
+    RegexNative.write_tty(sb) == 0i32
+}

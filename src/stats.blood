@@ -1,4 +1,5 @@
-/// Command statistics (`batuin stats`).
+/// Command statistics (`batuin stats [PERIOD...] [-c N] [-n N] [--filter-mode MODE]`).
+/// Pure MIT clean-room implementation.
 namespace batuin
 
 priv struct CmdCount {
@@ -6,12 +7,215 @@ priv struct CmdCount {
     count: u64,
 }
 
-priv fn command_head(cmd: str) -> str {
+/// Converts civil date (year, month 1..12, day 1..31) to Unix epoch seconds at 00:00:00 UTC.
+pub fn civil_date_to_epoch_secs(year: i64, month: i64, day: i64) -> i64 {
+    let y_adj = if month <= 2i64 { year - 1i64 } else { year }
+    let era = if y_adj >= 0i64 { y_adj / 400i64 } else { (y_adj - 399i64) / 400i64 }
+    let yoe = y_adj - era * 400i64
+    let mp = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + day - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    let days = era * 146097i64 + doe - 719468i64
+    days * 86400i64
+}
+
+/// Converts Unix epoch seconds (already timezone-adjusted) into `(year, month 1..12, day 1..31, hour 0..23, weekday 0=Sun..6=Sat)`.
+pub fn epoch_secs_to_civil(local_secs: i64) -> (i64, i64, i64, i64, i64) {
+    let days = local_secs / 86400i64
+    let rem = local_secs % 86400i64
+    if rem < 0i64 {
+        rem += 86400i64
+        days -= 1i64
+    }
+    let hour = rem / 3600i64
+    // 1970-01-01 was Thursday (4)
+    let wd = (days + 4i64) % 7i64
+    if wd < 0i64 { wd += 7i64 }
+
+    let z = days + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year = if m <= 2i64 { y + 1i64 } else { y }
+    (year, m, d, hour, wd)
+}
+
+priv fn ascii_to_lower_str(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32u8) } else { out.push_byte(c) }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn parse_month_name(s: str) -> Option<i64> {
+    if s == "january" || s == "jan" { return .Some(1i64) }
+    if s == "february" || s == "feb" { return .Some(2i64) }
+    if s == "march" || s == "mar" { return .Some(3i64) }
+    if s == "april" || s == "apr" { return .Some(4i64) }
+    if s == "may" { return .Some(5i64) }
+    if s == "june" || s == "jun" { return .Some(6i64) }
+    if s == "july" || s == "jul" { return .Some(7i64) }
+    if s == "august" || s == "aug" { return .Some(8i64) }
+    if s == "september" || s == "sep" || s == "sept" { return .Some(9i64) }
+    if s == "october" || s == "oct" { return .Some(10i64) }
+    if s == "november" || s == "nov" { return .Some(11i64) }
+    if s == "december" || s == "dec" { return .Some(12i64) }
+    .None
+}
+
+priv fn parse_i64_opt_stats(s: str) -> Option<i64> {
+    try { .Some(std.num.parse_i64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+/// Parses a human period specification for `batuin stats [PERIOD...]` into `(after_ns, before_ns)`
+/// where `after_ns` is exclusive lower bound (or inclusive -1ns) and `before_ns` is upper bound.
+/// Supports: `today`, `yesterday`, `this week`, `last week`, `this month`, `last month`,
+/// `this year`, `last year`, `last N days/weeks/hours`, `YYYY-MM-DD`, `YYYY-MM`, `YYYY`,
+/// month names, and relative expressions (`7d`, `24h`, `2w`).
+pub fn parse_stats_period(period: str, now_ns: i64, tz_offset_secs: i64) -> (Option<i64>, Option<i64>) {
+    let raw = ascii_to_lower_str(period.trim())
+    if raw.len() == 0u64 || raw == "all" {
+        return (.None, .None)
+    }
+
+    let now_s = now_ns / 1_000_000_000i64
+    let local_s = now_s + tz_offset_secs
+    let (cy, cm, cd, _ch, cwd) = epoch_secs_to_civil(local_s)
+    let today_start_utc = civil_date_to_epoch_secs(cy, cm, cd) - tz_offset_secs
+    let ns: i64 = 1_000_000_000i64
+
+    if raw == "today" {
+        return (.Some(today_start_utc * ns - 1i64), .Some((today_start_utc + 86400i64) * ns))
+    }
+    if raw == "yesterday" {
+        let ystart = today_start_utc - 86400i64
+        return (.Some(ystart * ns - 1i64), .Some(today_start_utc * ns))
+    }
+    if raw == "this week" || raw == "week" {
+        // Week starting Monday (cwd: 0=Sun -> 6 days back, 1=Mon -> 0 days back)
+        let days_since_mon = if cwd == 0i64 { 6i64 } else { cwd - 1i64 }
+        let wstart = today_start_utc - days_since_mon * 86400i64
+        return (.Some(wstart * ns - 1i64), .Some((today_start_utc + 86400i64) * ns))
+    }
+    if raw == "last week" {
+        let days_since_mon = if cwd == 0i64 { 6i64 } else { cwd - 1i64 }
+        let this_wstart = today_start_utc - days_since_mon * 86400i64
+        let prev_wstart = this_wstart - 7i64 * 86400i64
+        return (.Some(prev_wstart * ns - 1i64), .Some(this_wstart * ns))
+    }
+    if raw == "this month" || raw == "month" {
+        let mstart = civil_date_to_epoch_secs(cy, cm, 1i64) - tz_offset_secs
+        let ny = if cm == 12i64 { cy + 1i64 } else { cy }
+        let nm = if cm == 12i64 { 1i64 } else { cm + 1i64 }
+        let mend = civil_date_to_epoch_secs(ny, nm, 1i64) - tz_offset_secs
+        return (.Some(mstart * ns - 1i64), .Some(mend * ns))
+    }
+    if raw == "last month" {
+        let py = if cm == 1i64 { cy - 1i64 } else { cy }
+        let pm = if cm == 1i64 { 12i64 } else { cm - 1i64 }
+        let pstart = civil_date_to_epoch_secs(py, pm, 1i64) - tz_offset_secs
+        let pend = civil_date_to_epoch_secs(cy, cm, 1i64) - tz_offset_secs
+        return (.Some(pstart * ns - 1i64), .Some(pend * ns))
+    }
+    if raw == "this year" || raw == "year" {
+        let ystart = civil_date_to_epoch_secs(cy, 1i64, 1i64) - tz_offset_secs
+        let yend = civil_date_to_epoch_secs(cy + 1i64, 1i64, 1i64) - tz_offset_secs
+        return (.Some(ystart * ns - 1i64), .Some(yend * ns))
+    }
+    if raw == "last year" {
+        let ystart = civil_date_to_epoch_secs(cy - 1i64, 1i64, 1i64) - tz_offset_secs
+        let yend = civil_date_to_epoch_secs(cy, 1i64, 1i64) - tz_offset_secs
+        return (.Some(ystart * ns - 1i64), .Some(yend * ns))
+    }
+
+    // Month name (e.g. "january", "dec")
+    if parse_month_name(raw) is .Some(mo) {
+        let yr = if mo > cm { cy - 1i64 } else { cy }
+        let mstart = civil_date_to_epoch_secs(yr, mo, 1i64) - tz_offset_secs
+        let ny = if mo == 12i64 { yr + 1i64 } else { yr }
+        let nm = if mo == 12i64 { 1i64 } else { mo + 1i64 }
+        let mend = civil_date_to_epoch_secs(ny, nm, 1i64) - tz_offset_secs
+        return (.Some(mstart * ns - 1i64), .Some(mend * ns))
+    }
+
+    // "last N days/weeks/months/hours"
+    if raw.starts_with("last ") {
+        let rest = raw[5..raw.len()].trim()
+        let parts = rest.split(" ")
+        if parts.len() >= 2u64 {
+            if parse_i64_opt_stats(parts[0]) is .Some(n) {
+                let unit = parts[1]
+                let secs: i64 = if unit.starts_with("day") { n * 86400i64 }
+                    else if unit.starts_with("week") { n * 604800i64 }
+                    else if unit.starts_with("hour") { n * 3600i64 }
+                    else if unit.starts_with("month") { n * 30i64 * 86400i64 }
+                    else if unit.starts_with("year") { n * 365i64 * 86400i64 }
+                    else { 0i64 }
+                if secs > 0i64 {
+                    return (.Some((now_s - secs) * ns - 1i64), .Some(now_ns + 1i64))
+                }
+            }
+        }
+    }
+
+    // Exact YYYY-MM-DD (single calendar day)
+    if raw.len() == 10u64 && raw.byte(4u64) == '-' && raw.byte(7u64) == '-' {
+        let y_opt = parse_i64_opt_stats(raw[0..4])
+        let m_opt = parse_i64_opt_stats(raw[5..7])
+        let d_opt = parse_i64_opt_stats(raw[8..10])
+        if y_opt is .Some(yr) && m_opt is .Some(mo) && d_opt is .Some(da) {
+            let start_u = civil_date_to_epoch_secs(yr, mo, da) - tz_offset_secs
+            return (.Some(start_u * ns - 1i64), .Some((start_u + 86400i64) * ns))
+        }
+    }
+
+    // YYYY-MM (single calendar month)
+    if raw.len() == 7u64 && raw.byte(4u64) == '-' {
+        let y_opt = parse_i64_opt_stats(raw[0..4])
+        let m_opt = parse_i64_opt_stats(raw[5..7])
+        if y_opt is .Some(yr) && m_opt is .Some(mo) {
+            if mo >= 1i64 && mo <= 12i64 {
+                let start_u = civil_date_to_epoch_secs(yr, mo, 1i64) - tz_offset_secs
+                let ny = if mo == 12i64 { yr + 1i64 } else { yr }
+                let nm = if mo == 12i64 { 1i64 } else { mo + 1i64 }
+                let end_u = civil_date_to_epoch_secs(ny, nm, 1i64) - tz_offset_secs
+                return (.Some(start_u * ns - 1i64), .Some(end_u * ns))
+            }
+        }
+    }
+
+    // YYYY (single calendar year)
+    if raw.len() == 4u64 {
+        if parse_i64_opt_stats(raw) is .Some(yr) {
+            if yr >= 1970i64 && yr <= 2999i64 {
+                let start_u = civil_date_to_epoch_secs(yr, 1i64, 1i64) - tz_offset_secs
+                let end_u = civil_date_to_epoch_secs(yr + 1i64, 1i64, 1i64) - tz_offset_secs
+                return (.Some(start_u * ns - 1i64), .Some(end_u * ns))
+            }
+        }
+    }
+
+    // Fallback to parse_time_filter_ns (e.g., "7d ago", "24h", ISO timestamp)
+    if parse_time_filter_ns(raw, now_ns, tz_offset_secs) is .Some(start_ns) {
+        return (.Some(start_ns - 1i64), .Some(now_ns + 1i64))
+    }
+    (.None, .None)
+}
+
+pub fn command_head(cmd: str) -> str {
     let t = cmd.trim()
     if t.len() == 0u64 { return "" }
     let parts = t.split(" ")
     let idx: u64 = 0u64
-    // Skip leading env assignments (FOO=bar) and sudo
+    // Skip leading env assignments (FOO=bar) and sudo/env
     while idx < parts.len() {
         let p = parts[idx].trim()
         if p.len() == 0u64 { idx += 1u64; continue }
@@ -30,6 +234,16 @@ pub fn run_stats(
     ngram_size: u64,
     filter_mode: FilterMode,
 ) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, SqliteNative, SysNative } {
+    run_stats_period(cfg, top_count, ngram_size, filter_mode, "")
+}
+
+pub fn run_stats_period(
+    cfg: Config,
+    top_count: u64,
+    ngram_size: u64,
+    filter_mode: FilterMode,
+    period: str,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, SqliteNative, SysNative } {
     let db = try { open_history_db(cfg.db_path, true)? } catch {
         SqliteError { message, .. } => {
             std.sys.Stdio.eprintln("batuin stats: ${message}")
@@ -38,13 +252,17 @@ pub fn run_stats(
     }
     defer db.close()
 
+    let now_ns = sys_wall_time_ns()
+    let tz_off = resolve_tz_offset_secs(cfg.timezone, now_ns / 1_000_000_000i64)
+    let (after_opt, before_opt) = parse_stats_period(period, now_ns, tz_off)
+
     let cwd_opt: Option<str> = if filter_mode == FilterMode.Directory { .Some(sys_cwd()) } else { .None }
     let ws_opt: Option<str> = if filter_mode == FilterMode.Workspace { find_workspace_root(sys_cwd()) } else { .None }
     let sess_opt: Option<str> = if filter_mode == FilterMode.Session { std.sys.Env.var("ATUIN_SESSION") } else { .None }
     let host_opt: Option<str> = if filter_mode == FilterMode.Host { .Some(sys_host_user()) } else { .None }
 
     let table = try {
-        history_load_compact(db, cwd_opt, ws_opt, sess_opt, host_opt, .None, .None, .None, false, 0u64)?
+        history_load_compact(db, cwd_opt, ws_opt, sess_opt, host_opt, .None, before_opt, after_opt, false, 0u64)?
     } catch {
         SqliteError { message, .. } => {
             std.sys.Stdio.eprintln("batuin stats: ${message}")
@@ -72,7 +290,6 @@ pub fn run_stats(
         if total >= ngram_size {
             let i: u64 = 0u64
             while i + ngram_size <= total {
-                // Table is newest-first, so chronological sequence is i+n-1 .. i
                 let buf = std.bytes.Bytes.with_capacity(64u64)
                 let k: u64 = ngram_size
                 while k > 0u64 {
@@ -125,4 +342,57 @@ pub fn run_stats(
 
     let _ = try { std.sys.Stdio.write_out(out.view_of())? } catch { std.sys.IoError { .. } => () }
     0u8
+}
+
+/// CLI entry point for `batuin stats [OPTIONS] [PERIOD...]`.
+pub fn cmd_stats_entry(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let top_count: u64 = 10u64
+    let ngram_size: u64 = 1u64
+    let filter_mode = FilterMode.Global
+    let period_parts: Vec<str> = []
+    let i: u64 = 2u64
+    while i < args.len() {
+        let a = args[i]
+        if (a == "-c" || a == "--count") && i + 1u64 < args.len() {
+            top_count = try { std.num.parse_u64(args[i + 1u64])? } catch { _ => 10u64 }
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--count=") {
+            top_count = try { std.num.parse_u64(a[8..a.len()])? } catch { _ => 10u64 }
+            i += 1u64
+            continue
+        }
+        if (a == "-n" || a == "--ngram-size") && i + 1u64 < args.len() {
+            ngram_size = try { std.num.parse_u64(args[i + 1u64])? } catch { _ => 1u64 }
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--ngram-size=") {
+            ngram_size = try { std.num.parse_u64(a[13..a.len()])? } catch { _ => 1u64 }
+            i += 1u64
+            continue
+        }
+        if a == "--filter-mode" && i + 1u64 < args.len() {
+            filter_mode = parse_filter_mode(args[i + 1u64])
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--filter-mode=") {
+            filter_mode = parse_filter_mode(a[14..a.len()])
+            i += 1u64
+            continue
+        }
+        if !a.starts_with("-") {
+            period_parts.push(a.clone())
+        }
+        i += 1u64
+    }
+    let period_buf = std.bytes.Bytes.with_capacity(32u64)
+    for k in 0u64..period_parts.len() {
+        if k > 0u64 { period_buf.push_byte(' ') }
+        period_buf.push_str(period_parts[k])
+    }
+    let period = try { period_buf.to_str()? } catch { std.Malformed { .. } => "" }
+    run_stats_period(cfg, top_count, ngram_size, filter_mode, period)
 }

@@ -1,0 +1,377 @@
+/// Unit and headless TUI tests for CLI, Search, TUI, Regex/Dedup, Stats, Wrapped,
+/// Importers (all 12), Shell Init (all 6), and Config/Completions parity.
+/// Pure MIT clean-room test suite.
+namespace batuin
+
+// ---------- 1. POSIX Regex FFI + History Prune + Dedup ----------
+
+test "cli_tui: POSIX regex matching, case-insensitive (?i), and prune/dedup" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative, RegexNative } {
+        let _ = SodiumNative.init()
+        assert regex_is_valid("^secret-[0-9]+$")
+        assert !regex_is_valid("[unclosed")
+        assert regex_is_match("^secret-[0-9]+$", "secret-42")
+        assert !regex_is_match("^secret-[0-9]+$", "secret-abc")
+        assert regex_is_match("(?i)^export aws_secret", "EXPORT AWS_SECRET_KEY=123")
+        assert matches_any_regex("/tmp/private/work", ["^/tmp/private", "^/var/secret"])
+        assert !matches_any_regex("/home/dev/app", ["^/tmp/private", "^/var/secret"])
+
+        // Test OSC-52 encoding
+        let osc = osc52_sequence("git status")
+        assert osc.contains("]52;c;Z2l0IHN0YXR1cw==")
+
+        // Test prune + dedup on isolated SQLite DB
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-re")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db("${std.r#test.TempDir.path(td)}/history.db", false)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { assert false; return }
+        defer db.close()
+
+        let base_ts: i64 = 1_750_000_000_000_000_000i64
+        let rows: [HistoryEntry; 5] = [
+            HistoryEntry { id: "d1", timestamp: base_ts, duration: 10i64, exit: 0i64, command: "ls -la", cwd: "/work", session: "s1", hostname: "h:u", deleted_at: .None, author: .Some("u"), intent: .None, shell: .Some("zsh"), author_kind: .Some(0i64) },
+            HistoryEntry { id: "d2", timestamp: base_ts + 1_000_000_000i64, duration: 10i64, exit: 0i64, command: "ls -la", cwd: "/work", session: "s1", hostname: "h:u", deleted_at: .None, author: .Some("u"), intent: .None, shell: .Some("zsh"), author_kind: .Some(0i64) },
+            HistoryEntry { id: "d3", timestamp: base_ts + 2_000_000_000i64, duration: 10i64, exit: 0i64, command: "ls -la", cwd: "/work", session: "s1", hostname: "h:u", deleted_at: .None, author: .Some("u"), intent: .None, shell: .Some("zsh"), author_kind: .Some(0i64) },
+            HistoryEntry { id: "p1", timestamp: base_ts + 3_000_000_000i64, duration: 10i64, exit: 0i64, command: "curl -H 'Authorization: Bearer tok123'", cwd: "/work", session: "s1", hostname: "h:u", deleted_at: .None, author: .Some("u"), intent: .None, shell: .Some("zsh"), author_kind: .Some(0i64) },
+            HistoryEntry { id: "p2", timestamp: base_ts + 4_000_000_000i64, duration: 10i64, exit: 0i64, command: "echo ok", cwd: "/secret/dir", session: "s1", hostname: "h:u", deleted_at: .None, author: .Some("u"), intent: .None, shell: .Some("zsh"), author_kind: .Some(0i64) },
+        ]
+        for r in rows {
+            let _ = try { history_save(db, r)? } catch { _ => assert false }
+        }
+
+        // Dry-run prune with real POSIX regexes
+        let empty_s: Vec<str> = []
+        let (pn_dry, _ids1): (u64, Vec<str>) = try { history_prune_regex(db, ["Bearer [a-z0-9]+"], ["^/secret/"], true)? } catch { _ => (0u64, empty_s.clone()) }
+        assert pn_dry == 2u64
+        let c_before = try { history_count(db)? } catch { _ => 0i64 }
+        assert c_before == 5i64
+
+        // Real prune deletes p1 and p2
+        let (pn_real, _ids2): (u64, Vec<str>) = try { history_prune_regex(db, ["Bearer [a-z0-9]+"], ["^/secret/"], false)? } catch { _ => (0u64, empty_s.clone()) }
+        assert pn_real == 2u64
+        let c_after_prune = try { history_count(db)? } catch { _ => 0i64 }
+        assert c_after_prune == 3i64
+
+        // Dedup keeping 1 of the 3 identical `ls -la` rows (only before base_ts + 2s)
+        let (dn_dry, _d1, _p1): (u64, Vec<str>, Vec<str>) = try { history_dedup(db, .Some(base_ts + 1_500_000_000i64), 1u64, true)? } catch { _ => (0u64, empty_s.clone(), empty_s.clone()) }
+        assert dn_dry == 2u64
+        let (dn_real, _d2, _p2): (u64, Vec<str>, Vec<str>) = try { history_dedup(db, .Some(base_ts + 1_500_000_000i64), 1u64, false)? } catch { _ => (0u64, empty_s.clone(), empty_s.clone()) }
+        assert dn_real == 2u64
+        let c_after_dedup = try { history_count(db)? } catch { _ => 0i64 }
+        assert c_after_dedup == 1i64
+    }
+}
+
+// ---------- 2. Extended Search Filters & Match Indices ----------
+
+test "cli_tui: search filters (exclude-cwd, multi-exit, exclude-exit, author, shell, daemon-fuzzy, match indices)" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-sf")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db("${std.r#test.TempDir.path(td)}/history.db", false)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { assert false; return }
+        defer db.close()
+
+        let base_ts: i64 = 1_750_000_000_000_000_000i64
+        let entries: [HistoryEntry; 4] = [
+            HistoryEntry { id: "s1", timestamp: base_ts, duration: 10i64, exit: 0i64, command: "git status", cwd: "/a", session: "sess", hostname: "h:u", deleted_at: .None, author: .Some("alice"), intent: .None, shell: .Some("zsh"), author_kind: .Some(0i64) },
+            HistoryEntry { id: "s2", timestamp: base_ts + 1_000_000_000i64, duration: 10i64, exit: 1i64, command: "git push", cwd: "/b", session: "sess", hostname: "h:u", deleted_at: .None, author: .Some("claude"), intent: .Some("push branch"), shell: .Some("bash"), author_kind: .Some(1i64) },
+            HistoryEntry { id: "s3", timestamp: base_ts + 2_000_000_000i64, duration: 10i64, exit: 2i64, command: "cargo test", cwd: "/a", session: "sess", hostname: "h:u", deleted_at: .None, author: .Some("alice"), intent: .None, shell: .None, author_kind: .None },
+            HistoryEntry { id: "s4", timestamp: base_ts + 3_000_000_000i64, duration: 10i64, exit: 0i64, command: "git status", cwd: "/a", session: "sess", hostname: "h:u", deleted_at: .None, author: .Some("alice"), intent: .None, shell: .Some("fish"), author_kind: .Some(0i64) },
+        ]
+        for e in entries {
+            let _ = try { history_save(db, e)? } catch { _ => assert false }
+        }
+
+        // exclude-cwd /b + exits [0, 2] + include duplicates
+        let f1 = SearchSqlFilter.empty()
+        f1.exclude_cwds.push("/b")
+        f1.exits.push(0i64)
+        f1.exits.push(2i64)
+        f1.dedup = false
+        let t1 = try { history_load_filtered(db, f1, 0u64)? } catch { _ => HistoryTable.empty() }
+        assert t1.rows == 3u64
+
+        // author $all-agent -> only s2
+        let f2 = SearchSqlFilter.empty()
+        f2.authors.push("$$all-agent")
+        let t2 = try { history_load_filtered(db, f2, 0u64)? } catch { _ => HistoryTable.empty() }
+        assert t2.rows == 1u64
+        assert t2.cmd_str(0u64) == "git push"
+
+        // author $all-user + exclude-exit 2 -> s1 and s4 (dedup=true -> 1 row)
+        let f3 = SearchSqlFilter.empty()
+        f3.authors.push("$$all-user")
+        f3.exclude_exits.push(2i64)
+        let t3 = try { history_load_filtered(db, f3, 0u64)? } catch { _ => HistoryTable.empty() }
+        assert t3.rows == 1u64
+        assert t3.cmd_str(0u64) == "git status"
+
+        // shell "" matches unknown/NULL shell (s3)
+        let f4 = SearchSqlFilter.empty()
+        f4.shells.push("")
+        let t4 = try { history_load_filtered(db, f4, 0u64)? } catch { _ => HistoryTable.empty() }
+        assert t4.rows == 1u64
+        assert t4.cmd_str(0u64) == "cargo test"
+
+        // daemon-fuzzy mode & match indices
+        assert parse_search_mode("daemon-fuzzy") == SearchMode.DaemonFuzzy
+        let eng = SearchEngine.new()
+        let pos = compute_match_positions(mut eng, "gtst", SearchMode.DaemonFuzzy, "git status")
+        assert pos.len() == 4u64
+        assert pos[0] == 0u64
+    }
+}
+
+// ---------- 3. Interactive TUI Parity (Highlight, Vim, Alt+1..9, Ctrl+O, Ctrl+Y, Invert, Full Style) ----------
+
+test "cli_tui: TUI vim modes, Alt+1..9, Ctrl+O inspector, Ctrl+Y copy, invert & full style" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-tui2")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = "${std.r#test.TempDir.path(td)}/history.db"
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db(db_path, false)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { assert false; return }
+        defer db.close()
+
+        let base_ts: i64 = 1_750_000_000_000_000_000i64
+        let cmds: [str; 3] = ["git status", "docker compose up", "blood test --show-output"]
+        for i in 0u64..3u64 {
+            let e = HistoryEntry {
+                id: "id_${i}", timestamp: base_ts + (i.to_i64() * 1_000_000_000i64),
+                duration: 20_000_000i64, exit: 0i64, command: cmds[i].clone(),
+                cwd: "/proj", session: "s1", hostname: "box:u",
+                deleted_at: .None, author: .Some("u"), intent: .None, shell: .Some("zsh"), author_kind: .None,
+            }
+            let _ = try { history_save(db, e)? } catch { _ => assert false }
+        }
+        let table = try { history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, true, 0u64)? } catch { _ => HistoryTable.empty() }
+
+        let st = BatuinTuiState.new(
+            move table, "", FilterMode.Global, SearchMode.Fuzzy,
+            "box:u", "s1", "/proj", "", false,
+            base_ts + 10_000_000_000i64, 0i64, true, "return-original",
+        )
+        st.configure(KeymapMode.VimInsert, true, "full", db_path)
+
+        let app = tui.TestApp.new<TuiMsg>(100u16, 22u16)
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert app.contains("VIM-I")
+        assert app.contains("blood test --show-output")
+        assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
+
+        // Esc in VimInsert -> switches to VimNormal instead of quitting
+        let a1 = handle_tui_event(mut st, terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS })
+        assert a1 == tui.Action.Redraw
+        assert st.keymap_mode == KeymapMode.VimNormal
+
+        // 'j' in VimNormal moves selection down to index 1 ("docker compose up")
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 106u32, mods: 0u8, kind: terminal.KEY_PRESS })
+        assert st.selected == 1u64
+
+        // Ctrl+O toggles inspector overlay
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 111u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert st.show_inspector
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert app.contains("Command Inspector")
+
+        // Esc closes inspector without quitting
+        let a_close = handle_tui_event(mut st, terminal.Event.Key { code: terminal.KEY_ESCAPE, mods: 0u8, kind: terminal.KEY_PRESS })
+        assert a_close == tui.Action.Redraw
+        assert !st.show_inspector
+
+        // Ctrl+Y copies selected command
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 121u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert st.last_copied == "docker compose up"
+
+        // Alt+3 quick-runs 3rd visible hit ("git status")
+        let a_quick = handle_tui_event(mut st, terminal.Event.Key { code: 51u32, mods: terminal.MOD_ALT, kind: terminal.KEY_PRESS })
+        assert a_quick == tui.Action.Quit
+        match st.outcome {
+            TuiOutcome.Execute { cmd } => assert cmd == "git status",
+            _ => assert false,
+        }
+    }
+}
+
+// ---------- 4. Stats Period Parsing & Wrapped Recap ----------
+
+test "cli_tui: stats periods and wrapped summary" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+        let ns: i64 = 1_000_000_000i64
+        // 2026-06-15 12:00:00 UTC
+        let now_s = civil_date_to_epoch_secs(2026i64, 6i64, 15i64) + 12i64 * 3600i64
+        let now_ns = now_s * ns
+
+        let (a_today, b_today) = parse_stats_period("today", now_ns, 0i64)
+        assert a_today.is_some() && b_today.is_some()
+        let (a_yest, b_yest) = parse_stats_period("yesterday", now_ns, 0i64)
+        assert a_yest.is_some() && b_yest.is_some()
+        let (a_lw, b_lw) = parse_stats_period("last week", now_ns, 0i64)
+        assert a_lw.is_some() && b_lw.is_some()
+        let (a_lm, b_lm) = parse_stats_period("last month", now_ns, 0i64)
+        assert a_lm.is_some() && b_lm.is_some()
+        let (a_iso, b_iso) = parse_stats_period("2026-03-01", now_ns, 0i64)
+        assert a_iso.is_some() && b_iso.is_some()
+
+        // Test Wrapped computation with 3 consecutive days
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-wrap")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db("${std.r#test.TempDir.path(td)}/history.db", false)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { assert false; return }
+        defer db.close()
+
+        let d1 = civil_date_to_epoch_secs(2026i64, 3i64, 10i64) + 14i64 * 3600i64
+        let d2 = civil_date_to_epoch_secs(2026i64, 3i64, 11i64) + 14i64 * 3600i64
+        let d3 = civil_date_to_epoch_secs(2026i64, 3i64, 12i64) + 14i64 * 3600i64
+        let we: [HistoryEntry; 4] = [
+            HistoryEntry { id: "w1", timestamp: d1 * ns, duration: 10i64, exit: 0i64, command: "git status", cwd: "/repo", session: "s", hostname: "h:u", deleted_at: .None, author: .Some("u"), intent: .None, shell: .Some("zsh"), author_kind: .None },
+            HistoryEntry { id: "w2", timestamp: d2 * ns, duration: 10i64, exit: 1i64, command: "git push", cwd: "/repo", session: "s", hostname: "h:u", deleted_at: .None, author: .Some("u"), intent: .None, shell: .Some("zsh"), author_kind: .None },
+            HistoryEntry { id: "w3", timestamp: d3 * ns, duration: 10i64, exit: 0i64, command: "cargo test", cwd: "/other", session: "s", hostname: "h:u", deleted_at: .None, author: .Some("u"), intent: .None, shell: .Some("zsh"), author_kind: .None },
+            HistoryEntry { id: "w4", timestamp: (d3 + 60i64) * ns, duration: 10i64, exit: 0i64, command: "git log", cwd: "/repo", session: "s", hostname: "h:u", deleted_at: .None, author: .Some("u"), intent: .None, shell: .Some("zsh"), author_kind: .None },
+        ]
+        for e in we {
+            let _ = try { history_save(db, e)? } catch { _ => assert false }
+        }
+        let tbl = try { history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, false, 0u64)? } catch { _ => HistoryTable.empty() }
+        let sum = compute_wrapped_summary(tbl, 2026i64, 0i64)
+        assert sum.total_commands == 4u64
+        assert sum.unique_commands == 4u64
+        assert sum.active_days == 3u64
+        assert sum.longest_streak_days == 3u64
+        assert sum.error_count == 1u64
+        assert sum.busiest_hour == 14u64
+        assert sum.busiest_month == 3u64
+        assert sum.top_commands[0].label == "git"
+        assert sum.top_commands[0].count == 3u64
+        let rep = format_wrapped_report(sum)
+        assert rep.contains("BATUIN WRAPPED 2026")
+        assert rep.contains("Longest streak:   3 consecutive days")
+    }
+}
+
+// ---------- 5. All 6 Shell Init Scripts & All 12 Importers ----------
+
+test "cli_tui: shell init for all 6 shells and flags" {
+    let opts = InitOptions { disable_ctrl_r: false, disable_up_arrow: false, disable_ai: false, bind_ai_resume: true }
+    let shells: [str; 6] = ["zsh", "bash", "fish", "nu", "xonsh", "powershell"]
+    for sh in shells {
+        let sc_opt = generate_init_shell(sh, opts)
+        assert sc_opt.is_some()
+        if sc_opt is .Some(sc) {
+            assert sc.contains("ATUIN_SESSION")
+            assert sc.contains("__atuin_accept__:")
+        }
+    }
+    let z_ai_off = generate_init_zsh_opts(InitOptions { disable_ctrl_r: true, disable_up_arrow: true, disable_ai: true, bind_ai_resume: false })
+    assert !z_ai_off.contains("self-batuin-ai-question-mark")
+    assert !z_ai_off.contains("batuin-ai-resume")
+}
+
+test "cli_tui: importers for nu, powershell, replxx, resh, xonsh-json, and sqlite sources" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+        let now_ns: i64 = 1_750_000_000_000_000_000i64
+
+        let nu_e = parse_nu_history("ls | where size > 1kb\necho a<\\n>b\n", "h:u", "u", now_ns)
+        assert nu_e.len() == 2u64
+        assert nu_e[1].command.contains("\n")
+
+        let ps_e = parse_powershell_history("Get-ChildItem `\n  -Recurse\npwd\n", "h:u", "u", now_ns)
+        assert ps_e.len() == 2u64
+        assert ps_e[0].command.contains("-Recurse")
+
+        let rx_e = parse_replxx_history("### 2025-05-01 10:20:30.123\necho replxx\n", "h:u", "u", now_ns)
+        assert rx_e.len() == 1u64
+        assert rx_e[0].command == "echo replxx"
+
+        let resh_e = parse_resh_history("{\"cmdLine\":\"git diff\",\"time\":1750000000,\"duration\":1.5,\"exitCode\":0,\"pwd\":\"/repo\",\"host\":\"box\",\"sessionId\":\"rs1\"}\n", "h:u", "u", now_ns)
+        assert resh_e.len() == 1u64
+        assert resh_e[0].command == "git diff"
+        assert resh_e[0].cwd == "/repo"
+
+        let xj_e = parse_xonsh_json("{\"data\":{\"cmds\":[{\"inp\":\"pytest -q\",\"ts\":[1750000000.0,1750000002.0],\"rtn\":0}]}}", "h:u", "u", now_ns)
+        assert xj_e.len() == 1u64
+        assert xj_e[0].command == "pytest -q"
+        assert xj_e[0].duration == 2_000_000_000i64
+
+        // SQLite importers: zsh-hist-db, nu-hist-db, xonsh-sqlite
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-imp")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td)
+
+        // zsh-hist-db
+        let zdb_p = "${dir}/zsh-hist.db"
+        let zdb_opt: Option<SqliteDb> = try { .Some(SqliteDb.open(zdb_p, false, true)?) } catch { _ => .None }
+        if zdb_opt is .Some(zdb) {
+            let _ = try { zdb.exec("CREATE TABLE commands(id INTEGER PRIMARY KEY, argv TEXT); CREATE TABLE places(id INTEGER PRIMARY KEY, host TEXT, dir TEXT); CREATE TABLE history(id INTEGER PRIMARY KEY, start_time INTEGER, duration INTEGER, exit_status INTEGER, command_id INTEGER, place_id INTEGER); INSERT INTO commands VALUES(1,'make all'); INSERT INTO places VALUES(1,'dev','/src'); INSERT INTO history VALUES(1,1750000000,3,0,1,1);")? } catch { _ => assert false }
+            zdb.close()
+            let ze = try { parse_zsh_histdb_sqlite(zdb_p, "h:u", "u")? } catch { _ => [] }
+            assert ze.len() == 1u64
+            assert ze[0].command == "make all"
+            assert ze[0].cwd == "/src"
+        }
+
+        // nu-hist-db
+        let ndb_p = "${dir}/nu-hist.sqlite3"
+        let ndb_opt: Option<SqliteDb> = try { .Some(SqliteDb.open(ndb_p, false, true)?) } catch { _ => .None }
+        if ndb_opt is .Some(ndb) {
+            let _ = try { ndb.exec("CREATE TABLE history(id INTEGER PRIMARY KEY, command_line TEXT, start_timestamp INTEGER, cwd TEXT, duration_ms INTEGER, exit_status INTEGER, hostname TEXT, session_id TEXT); INSERT INTO history VALUES(1,'open foo.json',1750000000000,'/tmp',42,0,'nubox','ns1');")? } catch { _ => assert false }
+            ndb.close()
+            let ne = try { parse_nu_histdb_sqlite(ndb_p, "h:u", "u", now_ns)? } catch { _ => [] }
+            assert ne.len() == 1u64
+            assert ne[0].command == "open foo.json"
+            assert ne[0].duration == 42_000_000i64
+        }
+
+        // xonsh-sqlite
+        let xdb_p = "${dir}/xonsh.sqlite"
+        let xdb_opt: Option<SqliteDb> = try { .Some(SqliteDb.open(xdb_p, false, true)?) } catch { _ => .None }
+        if xdb_opt is .Some(xdb) {
+            let _ = try { xdb.exec("CREATE TABLE xonsh_history(inp TEXT, tsb REAL, tse REAL, rtn INTEGER, cwd TEXT); INSERT INTO xonsh_history VALUES('python3 app.py',1750000000.0,1750000001.5,0,'/app');")? } catch { _ => assert false }
+            xdb.close()
+            let xe = try { parse_xonsh_sqlite(xdb_p, "h:u", "u")? } catch { _ => [] }
+            assert xe.len() == 1u64
+            assert xe[0].command == "python3 app.py"
+            assert xe[0].cwd == "/app"
+        }
+    }
+}
+
+// ---------- 6. Config Get/Set/Enable/Disable/Print, Default Config, Completions ----------
+
+test "cli_tui: config set/enable/disable and gen-completions for all 6 shells" {
+    provide { std.sys.Host } {
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-cfg")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cfg_file = "${std.r#test.TempDir.path(td)}/config.toml"
+
+        assert encode_toml_typed_literal("true", "auto") == "true"
+        assert encode_toml_typed_literal("42", "auto") == "42"
+        assert encode_toml_typed_literal("42", "string") == "\"42\""
+        assert encode_toml_typed_literal("fulltext", "auto") == "\"fulltext\""
+
+        assert config_file_set_raw(cfg_file, "search_mode", "\"fulltext\"")
+        assert config_file_set_raw(cfg_file, "inline_height", "25")
+        let txt = try { std.sys.Fs.read_text(cfg_file)? } catch { _ => "" }
+        assert txt.contains("search_mode = \"fulltext\"")
+        assert txt.contains("inline_height = 25")
+
+        assert default_config_toml().contains("search_mode")
+
+        let comp_shells: [str; 6] = ["zsh", "bash", "fish", "nu", "powershell", "elvish"]
+        for sh in comp_shells {
+            let c_opt = generate_completions(sh)
+            assert c_opt.is_some()
+        }
+    }
+}
