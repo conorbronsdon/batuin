@@ -230,8 +230,11 @@ pub fn encrypt_store_record(
 
 /// Normalizes a `StoreRecord.cek` blob (either 129-byte compact binary OR legacy JSON string)
 /// into `(wpk_raw_96, kid_raw_33)`.
+/// Note: compact binary CEK is ALWAYS exactly 129 bytes (`wpk(96) || kid(33)`), whereas legacy
+/// JSON `{"wpk":"k4.local-wrap.pie....","kid":"k4.lid...."}` is ~216 bytes — never check
+/// `cek_blob[0] != '{'` because the random 32-byte PIE nonce starts with `0x7b` (`'{'`) 1/256 of the time.
 pub fn parse_cek_blob(cek_blob: [u8]) -> ([u8; 96], [u8; 33]) fails { CryptoError } {
-    if cek_blob.len() == 129u64 && cek_blob[0] != '{' {
+    if cek_blob.len() == 129u64 {
         let wpk: [u8; 96] = [0u8; 96]
         let kid: [u8; 33] = [0u8; 33]
         for i in 0u64..96u64 { wpk[i] = cek_blob[i] }
@@ -318,5 +321,328 @@ pub fn wire_record_to_store(w: WireRecord) -> StoreRecord fails { CryptoError } 
         version: w.version.clone(),
         data: p_raw,
         cek: std.bytes.Bytes.into_vec(move cek_blob),
+    }
+}
+
+/// Returns `true` when `rec` already uses Atuin 18.24.5's compact on-disk encoding:
+/// 129-byte raw binary `cek` (`wpk_raw(96) || kid_raw(33)`) and raw binary `data` (no `"v4.local."` ASCII prefix).
+pub fn is_record_compact(rec: StoreRecord) -> bool {
+    let cek_ok = rec.cek.len() == 129u64
+    let data_legacy = rec.data.len() >= 9u64 && std.bytes.eq(rec.data[0..9], b"v4.local.")
+    cek_ok && !data_legacy
+}
+
+/// Rewrites any legacy JSON `cek` / ASCII `"v4.local."` `data` `StoreRecord` into
+/// Atuin 18.24.5's 129-byte binary `cek` + raw binary `data` compact format.
+pub fn compact_store_record(rec: StoreRecord) -> StoreRecord fails { CryptoError } {
+    let (wpk_raw, kid_raw) = parse_cek_blob(rec.cek.view_of())?
+    let p_raw = parse_data_blob(rec.data.view_of())?
+    let cek_blob = std.bytes.Bytes.with_capacity(129u64)
+    cek_blob.push_bytes(wpk_raw[0..96])
+    cek_blob.push_bytes(kid_raw[0..33])
+    StoreRecord {
+        id: rec.id.clone(),
+        idx: rec.idx,
+        host: rec.host.clone(),
+        tag: rec.tag.clone(),
+        timestamp: rec.timestamp,
+        version: rec.version.clone(),
+        data: p_raw,
+        cek: std.bytes.Bytes.into_vec(move cek_blob),
+    }
+}
+
+// ---------- KV record codec (`tag = "kv"`, `version = "v1"`) ----------
+
+pub struct KvRecord {
+    pub ns: str,
+    pub key: str,
+    pub value: Option<str>,
+}
+
+/// Encodes an Atuin 18.24.5 `kv` v1 MessagePack payload:
+/// `fixarray(4)[namespace, key, bool(is_some), (value if is_some)]`.
+/// Note: matches Atuin's exact v1 wire encoding where `None` writes array header 4 followed by
+/// `str(namespace), str(key), false` (3 elements after the 4-element header).
+pub fn encode_kv_msgpack(ns: str, key: str, value: Option<str>) -> Vec<u8> fails { CryptoError } {
+    let w = msgpack.Writer.with_capacity(64u64)
+    try {
+        w.write_array_len(4u32)
+        w.write_str(ns)?
+        w.write_str(key)?
+        match value {
+            .Some(v) => {
+                w.write_bool(true)
+                w.write_str(v)?
+            },
+            .None => {
+                w.write_bool(false)
+            },
+        }
+    } catch {
+        _ => fail CryptoError { message: "msgpack encode kv failed" },
+    }
+    w.finish()
+}
+
+/// Decodes an Atuin `kv` MessagePack payload (supports both `v1` and legacy `v0`).
+pub fn decode_kv_msgpack(buf: [u8]) -> KvRecord fails { CryptoError } {
+    let r = try { msgpack.Reader.new(buf)? } catch { _ => fail CryptoError { message: "invalid kv msgpack" } }
+    let n = try { r.read_array_len()? } catch { _ => fail CryptoError { message: "expected kv array" } }
+    let ns = read_str_mp(mut r)?
+    let key = read_str_mp(mut r)?
+    if n == 3u32 {
+        // Legacy v0 format: [namespace, key, value]
+        let v = read_str_mp(mut r)?
+        return KvRecord { ns, key, value: .Some(v) }
+    }
+    if n != 4u32 {
+        fail CryptoError { message: "unexpected kv array len ${n}" }
+    }
+    let next_b = try { r.peek_byte()? } catch { _ => fail CryptoError { message: "unexpected eof in kv" } }
+    if next_b == 0xc0u8 {
+        try { r.read_nil()? } catch { _ => fail CryptoError { message: "expected nil in kv" } }
+        return KvRecord { ns, key, value: .None }
+    }
+    let has_val = try { r.read_bool()? } catch { _ => fail CryptoError { message: "expected bool in kv v1" } }
+    if !has_val {
+        return KvRecord { ns, key, value: .None }
+    }
+    let v = read_str_mp(mut r)?
+    KvRecord { ns, key, value: .Some(v) }
+}
+
+// ---------- Dotfiles Alias codec (`tag = "config-shell-alias"`, `version = "v0"`) ----------
+
+pub enum DotfilesAliasEvent {
+    Create { name: str, value: str },
+    Delete { name: str },
+}
+
+/// Encodes an Atuin 18.24.5 shell alias Create record:
+/// `u8(0)` (`0xcc 0x00`) + `fixarray(2)[name, value]`.
+pub fn encode_dotfiles_alias_create_msgpack(name: str, value: str) -> Vec<u8> fails { CryptoError } {
+    let w = msgpack.Writer.with_capacity(64u64)
+    try {
+        w.write_array_len(2u32)
+        w.write_str(name)?
+        w.write_str(value)?
+    } catch {
+        _ => fail CryptoError { message: "msgpack encode alias create failed" },
+    }
+    let out = std.bytes.Bytes.with_capacity(2u64 + w.view_of().len())
+    out.push_byte(0xccu8)
+    out.push_byte(0x00u8)
+    out.push_bytes(w.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes an Atuin 18.24.5 shell alias Delete record:
+/// `u8(1)` (`0xcc 0x01`) + `fixarray(1)[name]`.
+pub fn encode_dotfiles_alias_delete_msgpack(name: str) -> Vec<u8> fails { CryptoError } {
+    let w = msgpack.Writer.with_capacity(32u64)
+    try {
+        w.write_array_len(1u32)
+        w.write_str(name)?
+    } catch {
+        _ => fail CryptoError { message: "msgpack encode alias delete failed" },
+    }
+    let out = std.bytes.Bytes.with_capacity(2u64 + w.view_of().len())
+    out.push_byte(0xccu8)
+    out.push_byte(0x01u8)
+    out.push_bytes(w.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes an Atuin 18.24.5 shell alias record (`Create` or `Delete`).
+pub fn decode_dotfiles_alias_msgpack(buf: [u8]) -> DotfilesAliasEvent fails { CryptoError } {
+    let r = try { msgpack.Reader.new(buf)? } catch { _ => fail CryptoError { message: "invalid alias msgpack" } }
+    let kind = try { r.read_uint64()? } catch { _ => fail CryptoError { message: "missing alias event kind" } }
+    if kind == 0u64 {
+        let n = try { r.read_array_len()? } catch { _ => fail CryptoError { message: "expected alias create array" } }
+        if n != 2u32 { fail CryptoError { message: "alias create array len != 2 (got ${n})" } }
+        let name = read_str_mp(mut r)?
+        let value = read_str_mp(mut r)?
+        return DotfilesAliasEvent.Create { name, value }
+    }
+    if kind == 1u64 {
+        let n = try { r.read_array_len()? } catch { _ => fail CryptoError { message: "expected alias delete array" } }
+        if n != 1u32 { fail CryptoError { message: "alias delete array len != 1 (got ${n})" } }
+        let name = read_str_mp(mut r)?
+        return DotfilesAliasEvent.Delete { name }
+    }
+    fail CryptoError { message: "unsupported alias record kind ${kind}" }
+}
+
+// ---------- Dotfiles Var codec (`tag = "dotfiles-var"`, `version = "v0"`) ----------
+
+pub enum DotfilesVarEvent {
+    Create { name: str, value: str, export: bool },
+    Delete { name: str },
+}
+
+/// Encodes an Atuin 18.24.5 dotfiles var Create record:
+/// `u8(0)` (`0xcc 0x00`) + `fixarray(3)[name, value, export]`.
+pub fn encode_dotfiles_var_create_msgpack(name: str, value: str, export: bool) -> Vec<u8> fails { CryptoError } {
+    let w = msgpack.Writer.with_capacity(64u64)
+    try {
+        w.write_array_len(3u32)
+        w.write_str(name)?
+        w.write_str(value)?
+        w.write_bool(export)
+    } catch {
+        _ => fail CryptoError { message: "msgpack encode var create failed" },
+    }
+    let out = std.bytes.Bytes.with_capacity(2u64 + w.view_of().len())
+    out.push_byte(0xccu8)
+    out.push_byte(0x00u8)
+    out.push_bytes(w.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes an Atuin 18.24.5 dotfiles var Delete record:
+/// `u8(1)` (`0xcc 0x01`) + `fixarray(1)[name]`.
+pub fn encode_dotfiles_var_delete_msgpack(name: str) -> Vec<u8> fails { CryptoError } {
+    let w = msgpack.Writer.with_capacity(32u64)
+    try {
+        w.write_array_len(1u32)
+        w.write_str(name)?
+    } catch {
+        _ => fail CryptoError { message: "msgpack encode var delete failed" },
+    }
+    let out = std.bytes.Bytes.with_capacity(2u64 + w.view_of().len())
+    out.push_byte(0xccu8)
+    out.push_byte(0x01u8)
+    out.push_bytes(w.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes an Atuin 18.24.5 dotfiles var record (`Create` or `Delete`).
+pub fn decode_dotfiles_var_msgpack(buf: [u8]) -> DotfilesVarEvent fails { CryptoError } {
+    let r = try { msgpack.Reader.new(buf)? } catch { _ => fail CryptoError { message: "invalid var msgpack" } }
+    let kind = try { r.read_uint64()? } catch { _ => fail CryptoError { message: "missing var event kind" } }
+    if kind == 0u64 {
+        let n = try { r.read_array_len()? } catch { _ => fail CryptoError { message: "expected var create array" } }
+        if n != 3u32 { fail CryptoError { message: "var create array len != 3 (got ${n})" } }
+        let name = read_str_mp(mut r)?
+        let value = read_str_mp(mut r)?
+        let export = try { r.read_bool()? } catch { _ => fail CryptoError { message: "expected export bool in var" } }
+        return DotfilesVarEvent.Create { name, value, export }
+    }
+    if kind == 1u64 {
+        let n = try { r.read_array_len()? } catch { _ => fail CryptoError { message: "expected var delete array" } }
+        if n != 1u32 { fail CryptoError { message: "var delete array len != 1 (got ${n})" } }
+        let name = read_str_mp(mut r)?
+        return DotfilesVarEvent.Delete { name }
+    }
+    fail CryptoError { message: "unsupported var record kind ${kind}" }
+}
+
+// ---------- Scripts codec (`tag = "script"`, `version = "v0"`) ----------
+
+pub struct ScriptRecord {
+    pub id: str,
+    pub name: str,
+    pub description: str,
+    pub shebang: str,
+    pub tags: Vec<str>,
+    pub script: str,
+}
+
+pub enum ScriptRecordEvent {
+    Create { script: ScriptRecord },
+    Update { script: ScriptRecord },
+    Delete { id: str },
+}
+
+priv fn encode_script_inner_msgpack(s: ScriptRecord) -> Vec<u8> fails { CryptoError } {
+    let w = msgpack.Writer.with_capacity(256u64)
+    try {
+        w.write_array_len(6u32)
+        w.write_str(s.id)?
+        w.write_str(s.name)?
+        w.write_str(s.description)?
+        w.write_str(s.shebang)?
+        w.write_array_len(s.tags.len().to_u32())
+        for i in 0u64..s.tags.len() {
+            w.write_str(s.tags[i])?
+        }
+        w.write_str(s.script)?
+    } catch {
+        _ => fail CryptoError { message: "msgpack encode script inner failed" },
+    }
+    w.finish()
+}
+
+priv fn encode_script_with_kind(kind_byte: u8, s: ScriptRecord) -> Vec<u8> fails { CryptoError } {
+    let inner = encode_script_inner_msgpack(s)?
+    let outer = msgpack.Writer.with_capacity(inner.len() + 16u64)
+    try {
+        outer.write_bin(inner.view_of())?
+    } catch {
+        _ => fail CryptoError { message: "msgpack encode script outer bin failed" },
+    }
+    let out = std.bytes.Bytes.with_capacity(2u64 + outer.view_of().len())
+    out.push_byte(0xccu8)
+    out.push_byte(kind_byte)
+    out.push_bytes(outer.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encodes an Atuin 18.24.5 script Create record (`0xcc 0x00` + `bin(fixarray(6))`).
+pub fn encode_script_create_msgpack(s: ScriptRecord) -> Vec<u8> fails { CryptoError } {
+    encode_script_with_kind(0x00u8, s)?
+}
+
+/// Encodes an Atuin 18.24.5 script Update record (`0xcc 0x02` + `bin(fixarray(6))`).
+pub fn encode_script_update_msgpack(s: ScriptRecord) -> Vec<u8> fails { CryptoError } {
+    encode_script_with_kind(0x02u8, s)?
+}
+
+/// Encodes an Atuin 18.24.5 script Delete record (`0xcc 0x01` + `str(id)`).
+pub fn encode_script_delete_msgpack(id: str) -> Vec<u8> fails { CryptoError } {
+    let w = msgpack.Writer.with_capacity(64u64)
+    try {
+        w.write_str(id)?
+    } catch {
+        _ => fail CryptoError { message: "msgpack encode script delete failed" },
+    }
+    let out = std.bytes.Bytes.with_capacity(2u64 + w.view_of().len())
+    out.push_byte(0xccu8)
+    out.push_byte(0x01u8)
+    out.push_bytes(w.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes an Atuin 18.24.5 `script` MessagePack payload into `Create`, `Update`, or `Delete`.
+pub fn decode_script_event_msgpack(buf: [u8]) -> ScriptRecordEvent fails { CryptoError } {
+    let r = try { msgpack.Reader.new(buf)? } catch { _ => fail CryptoError { message: "invalid script msgpack" } }
+    let kind = try { r.read_uint64()? } catch { _ => fail CryptoError { message: "missing script event kind" } }
+    if kind == 1u64 {
+        let id = read_str_mp(mut r)?
+        return ScriptRecordEvent.Delete { id }
+    }
+    if kind != 0u64 && kind != 2u64 {
+        fail CryptoError { message: "unsupported script record kind ${kind}" }
+    }
+    let inner_bytes = try { r.read_bin()? } catch { _ => fail CryptoError { message: "missing script bin payload" } }
+    let ir = try { msgpack.Reader.new(inner_bytes)? } catch { _ => fail CryptoError { message: "invalid script inner msgpack" } }
+    let nfields = try { ir.read_array_len()? } catch { _ => fail CryptoError { message: "expected script inner array" } }
+    if nfields < 6u32 { fail CryptoError { message: "script array too short (${nfields})" } }
+    let id = read_str_mp(mut ir)?
+    let name = read_str_mp(mut ir)?
+    let description = read_str_mp(mut ir)?
+    let shebang = read_str_mp(mut ir)?
+    let ntags = try { ir.read_array_len()? } catch { _ => fail CryptoError { message: "expected script tags array" } }
+    let tags: Vec<str> = Vec.with_capacity(ntags.to_u64())
+    for _i in 0u32..ntags {
+        tags.push(read_str_mp(mut ir)?)
+    }
+    let script = read_str_mp(mut ir)?
+    let rec = ScriptRecord { id, name, description, shebang, tags, script }
+    if kind == 0u64 {
+        ScriptRecordEvent.Create { script: rec }
+    } else {
+        ScriptRecordEvent.Update { script: rec }
     }
 }

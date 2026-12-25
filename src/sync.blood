@@ -732,6 +732,54 @@ pub fn run_store_verify(cfg: Config) -> u8 needs { SqliteNative, SodiumNative, S
                     },
                 }
                 if ev_ok { ok_count += 1u64 }
+            } else if r.tag == "kv" {
+                let ev_ok = try {
+                    let _ = decode_kv_msgpack(pt.view_of())?
+                    true
+                } catch {
+                    CryptoError { message } => {
+                        std.sys.Stdio.eprintln("DECODE FAIL [${r.id}]: ${message}")
+                        fail_count += 1u64
+                        false
+                    },
+                }
+                if ev_ok { ok_count += 1u64 }
+            } else if r.tag == "script" {
+                let ev_ok = try {
+                    let _ = decode_script_event_msgpack(pt.view_of())?
+                    true
+                } catch {
+                    CryptoError { message } => {
+                        std.sys.Stdio.eprintln("DECODE FAIL [${r.id}]: ${message}")
+                        fail_count += 1u64
+                        false
+                    },
+                }
+                if ev_ok { ok_count += 1u64 }
+            } else if r.tag == "config-shell-alias" || r.tag == "dotfiles-alias" {
+                let ev_ok = try {
+                    let _ = decode_dotfiles_alias_msgpack(pt.view_of())?
+                    true
+                } catch {
+                    CryptoError { message } => {
+                        std.sys.Stdio.eprintln("DECODE FAIL [${r.id}]: ${message}")
+                        fail_count += 1u64
+                        false
+                    },
+                }
+                if ev_ok { ok_count += 1u64 }
+            } else if r.tag == "dotfiles-var" {
+                let ev_ok = try {
+                    let _ = decode_dotfiles_var_msgpack(pt.view_of())?
+                    true
+                } catch {
+                    CryptoError { message } => {
+                        std.sys.Stdio.eprintln("DECODE FAIL [${r.id}]: ${message}")
+                        fail_count += 1u64
+                        false
+                    },
+                }
+                if ev_ok { ok_count += 1u64 }
             } else {
                 ok_count += 1u64
             }
@@ -741,11 +789,266 @@ pub fn run_store_verify(cfg: Config) -> u8 needs { SqliteNative, SodiumNative, S
     if fail_count > 0u64 { 1u8 } else { 0u8 }
 }
 
+/// Re-encrypts every record in `records.db` under `new_key_input` (or a freshly generated 32-byte key if empty),
+/// verifies every re-encrypted record decrypts identically BEFORE committing, commits the SQLite transaction,
+/// and atomically replaces the `key` file (0600).
+pub fn store_rekey(cfg: Config, new_key_input: str) -> u64
+    needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs }
+    fails { SyncError }
+{
+    let old_key = try { load_or_create_key(cfg.key_path)? } catch {
+        CryptoError { message } => fail SyncError { message },
+    }
+    let new_key: [u8; 32] = if new_key_input.trim().len() > 0u64 {
+        try { key_decode_any(new_key_input)? } catch {
+            CryptoError { message } => fail SyncError { message: "invalid new key: ${message}" },
+        }
+    } else {
+        try { sodium_random_32()? } catch {
+            CryptoError { message } => fail SyncError { message },
+        }
+    }
+
+    let rdb = try { open_records_db(cfg.record_store_path, false)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    defer rdb.close()
+
+    let recs = try { store_load_all(rdb, .None)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+
+    // Phase 1: Decrypt every record with old_key, re-encrypt with new_key, and verify decryption with new_key
+    // before touching the database or key file.
+    let reencrypted: Vec<StoreRecord> = Vec.with_capacity(recs.len())
+    for r in recs {
+        let pt = try { decrypt_store_record(r, old_key[0..32])? } catch {
+            CryptoError { message } => fail SyncError { message: "cannot decrypt record ${r.id} with current key: ${message}" },
+        }
+        let nr = try {
+            encrypt_store_record(r.id, r.idx, r.host, r.tag, r.timestamp, r.version, pt.view_of(), new_key[0..32])?
+        } catch {
+            CryptoError { message } => fail SyncError { message: "re-encrypt failed for ${r.id}: ${message}" },
+        }
+        // Verify before commit
+        let verify_pt = try { decrypt_store_record(nr, new_key[0..32])? } catch {
+            CryptoError { message } => fail SyncError { message: "verification decrypt failed for ${r.id}: ${message}" },
+        }
+        if !std.bytes.eq(pt.view_of(), verify_pt.view_of()) {
+            fail SyncError { message: "verification plaintext mismatch for ${r.id}" }
+        }
+        reencrypted.push(nr)
+    }
+
+    let encoded_new_key = try { key_to_atuin_base64(new_key[0..32])? } catch {
+        CryptoError { message } => fail SyncError { message },
+    }
+
+    // Phase 2: Update all blobs in a single atomic SQLite transaction
+    try { rdb.exec("BEGIN IMMEDIATE")? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    for i in 0u64..reencrypted.len() {
+        let ok = try {
+            store_update_blobs(rdb, reencrypted[i].id, reencrypted[i].data.view_of(), reencrypted[i].cek.view_of())?
+            true
+        } catch { _ => false }
+        if !ok {
+            let _ = try { rdb.exec("ROLLBACK")? } catch { _ => () }
+            fail SyncError { message: "failed updating re-encrypted record ${reencrypted[i].id}" }
+        }
+    }
+    try { rdb.exec("COMMIT")? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+
+    // Phase 3: Atomically write new key file with 0600 permissions
+    ensure_parent_dir(cfg.key_path)
+    let key_bytes: [u8] = encoded_new_key
+    try { std.sys.Fs.write_atomic(cfg.key_path, key_bytes)? } catch {
+        std.sys.IoError { .. } => fail SyncError { message: "failed to atomically write new key file" },
+    }
+    sys_chmod_0600(cfg.key_path)
+    reencrypted.len()
+}
+
+pub fn run_store_rekey(cfg: Config, new_key_input: str) -> u8
+    needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs, std.sys.Stdio }
+{
+    let count = try { store_rekey(cfg, new_key_input)? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin store rekey: ${message}")
+            return 1u8
+        },
+    }
+    io_println("Re-encrypted ${count} records and saved new key")
+    0u8
+}
+
+/// Rewrites any legacy JSON `cek` / ASCII `"v4.local."` `data` records in `records.db`
+/// to Atuin 18.24.5's 129-byte binary `cek` + raw binary `data` format, then runs `VACUUM`.
+/// Returns number of rewritten records.
+pub fn store_compact(cfg: Config) -> u64
+    needs { SqliteNative, std.sys.Fs }
+    fails { SyncError }
+{
+    let rdb = try { open_records_db(cfg.record_store_path, false)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    defer rdb.close()
+
+    let recs = try { store_load_all(rdb, .None)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+
+    let rewritten: Vec<StoreRecord> = []
+    for r in recs {
+        if !is_record_compact(r) {
+            let cr = try { compact_store_record(r)? } catch {
+                CryptoError { message } => fail SyncError { message: "compact failed on record ${r.id}: ${message}" },
+            }
+            rewritten.push(cr)
+        }
+    }
+
+    if rewritten.len() > 0u64 {
+        try { rdb.exec("BEGIN IMMEDIATE")? } catch {
+            SqliteError { message, .. } => fail SyncError { message },
+        }
+        for i in 0u64..rewritten.len() {
+            let ok = try {
+                store_update_blobs(rdb, rewritten[i].id, rewritten[i].data.view_of(), rewritten[i].cek.view_of())?
+                true
+            } catch { _ => false }
+            if !ok {
+                let _ = try { rdb.exec("ROLLBACK")? } catch { _ => () }
+                fail SyncError { message: "failed writing compacted record ${rewritten[i].id}" }
+            }
+        }
+        try { rdb.exec("COMMIT")? } catch {
+            SqliteError { message, .. } => fail SyncError { message },
+        }
+    }
+
+    // Reclaim free pages
+    let _ = try { rdb.exec("VACUUM")? } catch { _ => () }
+    rewritten.len()
+}
+
+pub fn run_store_compact(cfg: Config) -> u8
+    needs { SqliteNative, std.sys.Fs, std.sys.Stdio }
+{
+    let n = try { store_compact(cfg)? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin store compact: ${message}")
+            return 1u8
+        },
+    }
+    io_println("Rewrote ${n} records")
+    0u8
+}
+
+/// Deletes all records in `records.db` that cannot be decrypted with the current encryption key.
+/// Returns `(purged_count, kept_count)`.
+pub fn store_purge(cfg: Config) -> (u64, u64)
+    needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs }
+    fails { SyncError }
+{
+    let key = try { load_or_create_key(cfg.key_path)? } catch {
+        CryptoError { message } => fail SyncError { message },
+    }
+    let rdb = try { open_records_db(cfg.record_store_path, false)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    defer rdb.close()
+
+    let recs = try { store_load_all(rdb, .None)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+
+    let bad_ids: Vec<str> = []
+    let kept: u64 = 0u64
+    for r in recs {
+        let ok = try {
+            let _ = decrypt_store_record(r, key[0..32])?
+            true
+        } catch { _ => false }
+        if ok {
+            kept += 1u64
+        } else {
+            bad_ids.push(r.id.clone())
+        }
+    }
+
+    if bad_ids.len() > 0u64 {
+        try { rdb.exec("BEGIN IMMEDIATE")? } catch {
+            SqliteError { message, .. } => fail SyncError { message },
+        }
+        let dstmt_opt: Option<SqliteStmt> = try { .Some(rdb.prepare("DELETE FROM store WHERE id = ?1")?) } catch { _ => .None }
+        let .Some(dstmt) = dstmt_opt else {
+            let _ = try { rdb.exec("ROLLBACK")? } catch { _ => () }
+            fail SyncError { message: "failed to prepare delete statement for store purge" }
+        }
+        defer dstmt.finalize()
+        for i in 0u64..bad_ids.len() {
+            let ok = try {
+                dstmt.reset()?
+                dstmt.clear_bindings()?
+                dstmt.bind_text(1i32, bad_ids[i])?
+                let _ = dstmt.step()?
+                true
+            } catch { _ => false }
+            if !ok {
+                let _ = try { rdb.exec("ROLLBACK")? } catch { _ => () }
+                fail SyncError { message: "failed deleting undecryptable record ${bad_ids[i]}" }
+            }
+        }
+        try { rdb.exec("COMMIT")? } catch {
+            SqliteError { message, .. } => fail SyncError { message },
+        }
+    }
+
+    (bad_ids.len(), kept)
+}
+
+pub fn run_store_purge(cfg: Config) -> u8
+    needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs, std.sys.Stdio }
+{
+    let res = try { store_purge(cfg)? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin store purge: ${message}")
+            return 1u8
+        },
+    }
+    let (purged, kept) = res
+    io_println("Purged ${purged} undecryptable records (${kept} kept)")
+    0u8
+}
+
 pub fn run_store_rebuild(cfg: Config, tag_filter: str) -> u8 needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs, std.sys.Stdio } {
     let want_tag = if tag_filter.len() == 0u64 { "history" } else { tag_filter }
+    if want_tag == "kv" {
+        return run_kv_rebuild(cfg)
+    }
+    if want_tag == "dotfiles" || want_tag == "dotfiles-alias" || want_tag == "config-shell-alias" || want_tag == "dotfiles-var" {
+        return run_dotfiles_rebuild(cfg)
+    }
+    if want_tag == "scripts" || want_tag == "script" {
+        return run_scripts_rebuild(cfg)
+    }
+    if want_tag == "all" {
+        let rc_h = run_store_rebuild(cfg, "history")
+        let rc_k = run_kv_rebuild(cfg)
+        let rc_d = run_dotfiles_rebuild(cfg)
+        let rc_s = run_scripts_rebuild(cfg)
+        if rc_h != 0u8 { return rc_h }
+        if rc_k != 0u8 { return rc_k }
+        if rc_d != 0u8 { return rc_d }
+        return rc_s
+    }
     if want_tag != "history" {
-        io_println("Rebuilt 0 entries for tag '${want_tag}'")
-        return 0u8
+        std.sys.Stdio.eprintln("batuin store rebuild: unknown tag '${want_tag}' (expected history|kv|dotfiles|scripts|all)")
+        return 1u8
     }
     let key = try { load_or_create_key(cfg.key_path)? } catch {
         CryptoError { message } => {
@@ -820,10 +1123,18 @@ priv fn find_local_max(local: [StoreHostTagStatus], host: str, tag: str) -> i64 
     -1i64
 }
 
-pub fn sync_push_records(cfg: Config, token: str) -> u64
+pub fn sync_push_records_filtered(
+    cfg: Config,
+    token: str,
+    tag_filter: Option<str>,
+    host_filter: Option<str>,
+    force: bool,
+    page_size: i64,
+) -> u64
     needs { OpenSslNative, SqliteNative, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
     fails { SyncError }
 {
+    let eff_page = if page_size <= 0i64 { 100i64 } else { page_size }
     let base = trim_trailing_slash(cfg.sync_address)
     let status_rep = sync_http_request(http.Method.Get, "${base}/api/v0/record", .Some(token.clone()), .None)?
     if status_rep.status < 200u16 || status_rep.status >= 300u16 {
@@ -843,11 +1154,17 @@ pub fn sync_push_records(cfg: Config, token: str) -> u64
 
     let total_pushed: u64 = 0u64
     for l in local {
-        let rmax = find_remote_max(remote.view_of(), l.host, l.tag)
+        if tag_filter is .Some(tf) {
+            if tf.len() > 0u64 && l.tag != tf { continue }
+        }
+        if host_filter is .Some(hf) {
+            if hf.len() > 0u64 && l.host != hf { continue }
+        }
+        let rmax = if force { -1i64 } else { find_remote_max(remote.view_of(), l.host, l.tag) }
         if l.max_idx <= rmax { continue }
         let cursor = rmax + 1i64
         while cursor <= l.max_idx {
-            let chunk = try { store_load_range(rdb, l.host, l.tag, cursor, 100i64)? } catch {
+            let chunk = try { store_load_range(rdb, l.host, l.tag, cursor, eff_page)? } catch {
                 SqliteError { message, .. } => fail SyncError { message },
             }
             if chunk.len() == 0u64 { break }
@@ -872,10 +1189,24 @@ pub fn sync_push_records(cfg: Config, token: str) -> u64
     total_pushed
 }
 
-pub fn sync_pull_records(cfg: Config, token: str, force: bool) -> u64
+pub fn sync_push_records(cfg: Config, token: str) -> u64
     needs { OpenSslNative, SqliteNative, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
     fails { SyncError }
 {
+    sync_push_records_filtered(cfg, token, .None, .None, false, 100i64)?
+}
+
+pub fn sync_pull_records_filtered(
+    cfg: Config,
+    token: str,
+    tag_filter: Option<str>,
+    force: bool,
+    page_size: i64,
+) -> u64
+    needs { OpenSslNative, SqliteNative, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    fails { SyncError }
+{
+    let eff_page = if page_size <= 0i64 { 100i64 } else { page_size }
     let base = trim_trailing_slash(cfg.sync_address)
     let status_rep = sync_http_request(http.Method.Get, "${base}/api/v0/record", .Some(token.clone()), .None)?
     if status_rep.status < 200u16 || status_rep.status >= 300u16 {
@@ -895,11 +1226,14 @@ pub fn sync_pull_records(cfg: Config, token: str, force: bool) -> u64
 
     let total_pulled: u64 = 0u64
     for r in remote {
+        if tag_filter is .Some(tf) {
+            if tf.len() > 0u64 && r.tag != tf { continue }
+        }
         let lmax = if force { -1i64 } else { find_local_max(local.view_of(), r.host, r.tag) }
         if r.max_idx <= lmax { continue }
         let start = lmax + 1i64
         while start <= r.max_idx {
-            let url = "${base}/api/v0/record/next?host=${url_encode_component(r.host)}&tag=${url_encode_component(r.tag)}&start=${start}&count=100"
+            let url = "${base}/api/v0/record/next?host=${url_encode_component(r.host)}&tag=${url_encode_component(r.tag)}&start=${start}&count=${eff_page}"
             let rep = sync_http_request(http.Method.Get, url, .Some(token.clone()), .None)?
             if rep.status < 200u16 || rep.status >= 300u16 {
                 fail SyncError { message: "GET /api/v0/record/next returned HTTP ${rep.status}" }
@@ -925,14 +1259,21 @@ pub fn sync_pull_records(cfg: Config, token: str, force: bool) -> u64
     total_pulled
 }
 
-pub fn run_store_push(cfg: Config) -> u8
+pub fn sync_pull_records(cfg: Config, token: str, force: bool) -> u64
+    needs { OpenSslNative, SqliteNative, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    fails { SyncError }
+{
+    sync_pull_records_filtered(cfg, token, .None, force, 100i64)?
+}
+
+pub fn run_store_push_opts(cfg: Config, tag_filter: Option<str>, host_filter: Option<str>, force: bool, page_size: i64) -> u8
     needs { OpenSslNative, SqliteNative, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
 {
     let .Some(tok) = read_session_token(cfg) else {
         std.sys.Stdio.eprintln("batuin store push: not logged in")
         return 1u8
     }
-    let pushed = try { sync_push_records(cfg, tok)? } catch {
+    let pushed = try { sync_push_records_filtered(cfg, tok, tag_filter, host_filter, force, page_size)? } catch {
         SyncError { message } => {
             std.sys.Stdio.eprintln("batuin store push: ${message}")
             return 1u8
@@ -942,14 +1283,20 @@ pub fn run_store_push(cfg: Config) -> u8
     0u8
 }
 
-pub fn run_store_pull(cfg: Config, force: bool) -> u8
+pub fn run_store_push(cfg: Config) -> u8
+    needs { OpenSslNative, SqliteNative, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+{
+    run_store_push_opts(cfg, .None, .None, false, 100i64)
+}
+
+pub fn run_store_pull_opts(cfg: Config, tag_filter: Option<str>, force: bool, page_size: i64) -> u8
     needs { OpenSslNative, SqliteNative, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
 {
     let .Some(tok) = read_session_token(cfg) else {
         std.sys.Stdio.eprintln("batuin store pull: not logged in")
         return 1u8
     }
-    let pulled = try { sync_pull_records(cfg, tok, force)? } catch {
+    let pulled = try { sync_pull_records_filtered(cfg, tok, tag_filter, force, page_size)? } catch {
         SyncError { message } => {
             std.sys.Stdio.eprintln("batuin store pull: ${message}")
             return 1u8
@@ -957,6 +1304,12 @@ pub fn run_store_pull(cfg: Config, force: bool) -> u8
     }
     io_println("Pulled ${pulled} records")
     0u8
+}
+
+pub fn run_store_pull(cfg: Config, force: bool) -> u8
+    needs { OpenSslNative, SqliteNative, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+{
+    run_store_pull_opts(cfg, .None, force, 100i64)
 }
 
 pub fn run_sync(cfg: Config, force: bool) -> u8
@@ -979,9 +1332,635 @@ pub fn run_sync(cfg: Config, force: bool) -> u8
         },
     }
     if pulled > 0u64 || force {
-        let rc = run_store_rebuild(cfg, "history")
+        let rc = run_store_rebuild(cfg, "all")
         if rc != 0u8 { return rc }
     }
+    record_last_sync_time(cfg)
     io_println("Sync complete: ${pushed} uploaded, ${pulled} downloaded")
     0u8
+}
+
+// ---------- Interactive hidden password/key prompt (POSIX termios via std.sys.Tty) ----------
+
+/// Reads a secret line (password or encryption key):
+/// - If `flag_val == "-"`, reads one line from stdin.
+/// - If `flag_val` is non-empty, returns it directly.
+/// - Else checks `env_var` if provided.
+/// - Else if stdin is a TTY, prompts with POSIX termios no-echo (`std.sys.Tty.prompt_no_echo`).
+/// - Else falls back to reading a single line from stdin.
+pub fn resolve_secret_input(flag_val: str, env_var: str, prompt_text: str) -> str
+    needs { SysNative, std.sys.Env, std.sys.Stdio, std.sys.Tty }
+    fails { SyncError }
+{
+    if flag_val.len() > 0u64 && flag_val != "-" {
+        return flag_val.clone()
+    }
+    if flag_val != "-" && env_var.len() > 0u64 {
+        if std.sys.Env.var(env_var) is .Some(ev) {
+            if ev.len() > 0u64 { return ev }
+        }
+    }
+    if flag_val != "-" && sys_isatty_stdin() {
+        let bs = try { std.sys.Tty.prompt_no_echo(prompt_text, 4096u64)? } catch {
+            std.sys.IoError { .. } => fail SyncError { message: "failed reading hidden input from TTY" },
+        }
+        let s = try { bs.to_str()? } catch {
+            std.Malformed { .. } => fail SyncError { message: "hidden input is not valid UTF-8" },
+        }
+        return s.trim()
+    }
+    let reader = std.io.StdinLineReader.new(std.io.Options.default())
+    let line_opt = try { reader.next_line()? } catch {
+        _ => fail SyncError { message: "failed reading secret from stdin" },
+    }
+    match line_opt {
+        .Some(line) => line.trim(),
+        .None => "",
+    }
+}
+
+/// Reads a non-secret interactive text field (e.g. username or email) when omitted on a TTY.
+pub fn resolve_text_input(flag_val: str, prompt_text: str) -> str
+    needs { SysNative, std.sys.Stdio }
+    fails { SyncError }
+{
+    if flag_val.len() > 0u64 { return flag_val.clone() }
+    if !sys_isatty_stdin() { return "" }
+    io_print(prompt_text)
+    let reader = std.io.StdinLineReader.new(std.io.Options.default())
+    let line_opt = try { reader.next_line()? } catch {
+        _ => fail SyncError { message: "failed reading input" },
+    }
+    match line_opt {
+        .Some(line) => line.trim(),
+        .None => "",
+    }
+}
+
+// ---------- Account parity (`account login|register|logout|delete|change-password|link`) ----------
+
+pub fn run_account_delete(cfg: Config, password: str, totp_code: str) -> u8
+    needs { OpenSslNative, SqliteNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+{
+    let .Some(tok) = read_session_token(cfg) else {
+        std.sys.Stdio.eprintln("batuin account delete: you are not logged in")
+        return 1u8
+    }
+    let eff_pass = try { resolve_secret_input(password, "ATUIN_PASSWORD", "Please enter your password to delete account: ")? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin account delete: ${message}")
+            return 1u8
+        },
+    }
+    let base = trim_trailing_slash(cfg.sync_address)
+    let payload = std.bytes.Bytes.with_capacity(128u64)
+    payload.push_str("{")
+    let has_field = false
+    if eff_pass.len() > 0u64 {
+        payload.push_str("\"password\":")
+        json_escape_into(mut payload, eff_pass)
+        has_field = true
+    }
+    if totp_code.len() > 0u64 {
+        if has_field { payload.push_byte(',') }
+        payload.push_str("\"totp_code\":")
+        json_escape_into(mut payload, totp_code)
+    }
+    payload.push_byte('}')
+    let body_str = try { payload.to_str()? } catch { std.Malformed { .. } => "{}" }
+
+    let reply = try {
+        sync_http_request(http.Method.Delete, "${base}/account", .Some(tok), .Some(body_str))?
+    } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin account delete: ${message}")
+            return 1u8
+        },
+    }
+    if reply.status < 200u16 || reply.status >= 300u16 {
+        std.sys.Stdio.eprintln("batuin account delete: server returned HTTP ${reply.status}: ${reply.body}")
+        return 1u8
+    }
+    clear_session_token(cfg)
+    io_println("Your account is deleted")
+    0u8
+}
+
+pub fn run_account_change_password(cfg: Config, current_password: str, new_password: str, totp_code: str) -> u8
+    needs { OpenSslNative, SqliteNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+{
+    let .Some(tok) = read_session_token(cfg) else {
+        std.sys.Stdio.eprintln("batuin account change-password: you are not logged in")
+        return 1u8
+    }
+    let cur_pw = try { resolve_secret_input(current_password, "", "Please enter current password: ")? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin account change-password: ${message}")
+            return 1u8
+        },
+    }
+    let new_pw = try { resolve_secret_input(new_password, "", "Please enter new password: ")? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin account change-password: ${message}")
+            return 1u8
+        },
+    }
+    if cur_pw.len() == 0u64 || new_pw.len() == 0u64 {
+        std.sys.Stdio.eprintln("usage: batuin account change-password -c <current-password> -n <new-password> [-t <totp>]")
+        return 2u8
+    }
+
+    let base = trim_trailing_slash(cfg.sync_address)
+    let payload = std.bytes.Bytes.with_capacity(160u64)
+    payload.push_str("{\"current_password\":")
+    json_escape_into(mut payload, cur_pw)
+    payload.push_str(",\"new_password\":")
+    json_escape_into(mut payload, new_pw)
+    if totp_code.len() > 0u64 {
+        payload.push_str(",\"totp_code\":")
+        json_escape_into(mut payload, totp_code)
+    }
+    payload.push_byte('}')
+    let body_str = try { payload.to_str()? } catch { std.Malformed { .. } => "{}" }
+
+    let reply = try {
+        sync_http_request(http.Method.Patch, "${base}/account/password", .Some(tok), .Some(body_str))?
+    } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin account change-password: ${message}")
+            return 1u8
+        },
+    }
+    if reply.status < 200u16 || reply.status >= 300u16 {
+        std.sys.Stdio.eprintln("batuin account change-password: server returned HTTP ${reply.status}: ${reply.body}")
+        return 1u8
+    }
+    io_println("Account password successfully changed!")
+    0u8
+}
+
+pub fn run_account_link(cfg: Config) -> u8
+    needs { OpenSslNative, SqliteNative, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+{
+    let .Some(tok) = read_session_token(cfg) else {
+        std.sys.Stdio.eprintln("batuin account link: you are not logged in")
+        return 1u8
+    }
+    let base = trim_trailing_slash(cfg.sync_address)
+    let reply = try {
+        sync_http_request(http.Method.Post, "${base}/api/v0/account/link", .Some(tok), .Some("{}"))?
+    } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin account link: ${message}")
+            return 1u8
+        },
+    }
+    if reply.status < 200u16 || reply.status >= 300u16 {
+        std.sys.Stdio.eprintln("batuin account link: server returned HTTP ${reply.status}: ${reply.body}")
+        return 1u8
+    }
+    let url_opt: Option<str> = try {
+        let v = std.json.Value.parse(reply.body)?
+        match v.get_view("url") {
+            .Some(uv) => uv.as_str(),
+            .None => match v.get_view("link_url") { .Some(lv) => lv.as_str(), .None => .None },
+        }
+    } catch { _ => .None }
+    match url_opt {
+        .Some(u) => io_println("Open this URL to link your account: ${u}"),
+        .None => io_println(reply.body),
+    }
+    0u8
+}
+
+pub fn run_login_interactive(cfg: Config, username: str, password: str, key_input: str, totp_code: str) -> u8
+    needs { OpenSslNative, SodiumNative, SqliteNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+{
+    let eff_user = try { resolve_text_input(username, "Please enter username: ")? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin login: ${message}")
+            return 1u8
+        },
+    }
+    let eff_pass = try { resolve_secret_input(password, "ATUIN_PASSWORD", "Please enter password: ")? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin login: ${message}")
+            return 1u8
+        },
+    }
+    let eff_key = key_input.clone()
+    if eff_key.len() == 0u64 {
+        if std.sys.Env.var("ATUIN_ENCRYPTION_KEY") is .Some(ek) {
+            if ek.len() > 0u64 { eff_key = ek }
+        }
+    }
+    if eff_key.len() == 0u64 && sys_isatty_stdin() {
+        let has_key_file = try { std.sys.Fs.exists(cfg.key_path)? } catch { std.sys.IoError { .. } => false }
+        if !has_key_file {
+            eff_key = try { resolve_secret_input("", "ATUIN_ENCRYPTION_KEY", "Please enter encryption key (leave blank to generate): ")? } catch {
+                _ => "",
+            }
+        }
+    }
+    if eff_user.len() == 0u64 || eff_pass.len() == 0u64 {
+        std.sys.Stdio.eprintln("usage: batuin account login -u <username> -p <password> [-k <key>] [-t <totp>]")
+        return 2u8
+    }
+    if eff_key.len() > 0u64 {
+        let decoded = try { key_decode_any(eff_key)? } catch {
+            CryptoError { message } => {
+                std.sys.Stdio.eprintln("batuin login: invalid key: ${message}")
+                return 1u8
+            },
+        }
+        let encoded = try { key_to_atuin_base64(decoded[0..32])? } catch {
+            CryptoError { message } => {
+                std.sys.Stdio.eprintln("batuin login: ${message}")
+                return 1u8
+            },
+        }
+        ensure_parent_dir(cfg.key_path)
+        let key_bytes: [u8] = encoded
+        try { std.sys.Fs.write_atomic(cfg.key_path, key_bytes)? } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("batuin login: failed to write key file")
+                return 1u8
+            },
+        }
+        sys_chmod_0600(cfg.key_path)
+    } else {
+        let _ = try { load_or_create_key(cfg.key_path)? } catch {
+            CryptoError { message } => {
+                std.sys.Stdio.eprintln("batuin login: ${message}")
+                return 1u8
+            },
+        }
+    }
+
+    let base = trim_trailing_slash(cfg.sync_address)
+    let payload = std.bytes.Bytes.with_capacity(160u64)
+    payload.push_str("{\"username\":")
+    json_escape_into(mut payload, eff_user)
+    payload.push_str(",\"password\":")
+    json_escape_into(mut payload, eff_pass)
+    if totp_code.len() > 0u64 {
+        payload.push_str(",\"totp_code\":")
+        json_escape_into(mut payload, totp_code)
+    }
+    payload.push_byte('}')
+    let body_str = try { payload.to_str()? } catch { std.Malformed { .. } => "{}" }
+
+    let reply = try {
+        sync_http_request(http.Method.Post, "${base}/login", .None, .Some(body_str))?
+    } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin login: ${message}")
+            return 1u8
+        },
+    }
+    if reply.status < 200u16 || reply.status >= 300u16 {
+        std.sys.Stdio.eprintln("batuin login: server returned HTTP ${reply.status}: ${reply.body}")
+        return 1u8
+    }
+    let tok_opt: Option<str> = try {
+        let v = std.json.Value.parse(reply.body)?
+        match v.get_view("session") { .Some(sv) => sv.as_str(), .None => .None }
+    } catch { _ => .None }
+    let .Some(tok) = tok_opt else {
+        std.sys.Stdio.eprintln("batuin login: missing session token in response")
+        return 1u8
+    }
+    try { write_session_token(cfg, tok)? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin login: ${message}")
+            return 1u8
+        },
+    }
+    io_println("Logged in as ${eff_user}")
+    0u8
+}
+
+pub fn run_register_interactive(cfg: Config, username: str, email: str, password: str) -> u8
+    needs { OpenSslNative, SodiumNative, SqliteNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+{
+    let eff_user = try { resolve_text_input(username, "Please enter username: ")? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin register: ${message}")
+            return 1u8
+        },
+    }
+    let eff_email = try { resolve_text_input(email, "Please enter email: ")? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin register: ${message}")
+            return 1u8
+        },
+    }
+    let eff_pass = try { resolve_secret_input(password, "ATUIN_PASSWORD", "Please enter password: ")? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin register: ${message}")
+            return 1u8
+        },
+    }
+    run_register(cfg, eff_user, eff_email, eff_pass)
+}
+
+priv fn print_account_help() needs { std.sys.Stdio } {
+    io_println("Manage your sync account\n")
+    io_println("Usage: batuin account <COMMAND>\n")
+    io_println("Commands:")
+    io_println("  login            Login to the configured server")
+    io_println("  register         Register a new account")
+    io_println("  logout           Log out")
+    io_println("  delete           Delete your account and all synced data")
+    io_println("  change-password  Change your password")
+    io_println("  link             Link your CLI sync account to your Hub account")
+}
+
+/// CLI dispatcher for `batuin account <subcmd>` (args[0] = prog, args[1] = "account", args[2] = subcmd).
+pub fn cmd_account(cfg: Config, args: [str]) -> u8
+    needs { OpenSslNative, SodiumNative, SqliteNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+{
+    if args.len() < 3u64 || args[2] == "-h" || args[2] == "--help" || args[2] == "help" {
+        print_account_help()
+        return if args.len() < 3u64 { 2u8 } else { 0u8 }
+    }
+    let sub = args[2]
+    if sub == "logout" {
+        return run_logout(cfg)
+    }
+    if sub == "link" {
+        return run_account_link(cfg)
+    }
+    if sub == "login" {
+        let user = ""
+        let pass = ""
+        let key = ""
+        let totp = ""
+        let i: u64 = 3u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "-h" || a == "--help" {
+                io_println("Usage: batuin account login [-u USERNAME] [-p PASSWORD] [-k KEY] [-t TOTP_CODE]")
+                return 0u8
+            }
+            if (a == "-u" || a == "--username") && i + 1u64 < args.len() { user = args[i + 1u64].clone(); i += 2u64; continue }
+            if (a == "-p" || a == "--password") && i + 1u64 < args.len() { pass = args[i + 1u64].clone(); i += 2u64; continue }
+            if (a == "-k" || a == "--key") && i + 1u64 < args.len() { key = args[i + 1u64].clone(); i += 2u64; continue }
+            if (a == "-t" || a == "--totp-code") && i + 1u64 < args.len() { totp = args[i + 1u64].clone(); i += 2u64; continue }
+            i += 1u64
+        }
+        return run_login_interactive(cfg, user, pass, key, totp)
+    }
+    if sub == "register" {
+        let user = ""
+        let email = ""
+        let pass = ""
+        let i: u64 = 3u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "-h" || a == "--help" {
+                io_println("Usage: batuin account register [-u USERNAME] [-e EMAIL] [-p PASSWORD]")
+                return 0u8
+            }
+            if (a == "-u" || a == "--username") && i + 1u64 < args.len() { user = args[i + 1u64].clone(); i += 2u64; continue }
+            if (a == "-e" || a == "--email") && i + 1u64 < args.len() { email = args[i + 1u64].clone(); i += 2u64; continue }
+            if (a == "-p" || a == "--password") && i + 1u64 < args.len() { pass = args[i + 1u64].clone(); i += 2u64; continue }
+            i += 1u64
+        }
+        return run_register_interactive(cfg, user, email, pass)
+    }
+    if sub == "delete" {
+        let pass = ""
+        let totp = ""
+        let i: u64 = 3u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "-h" || a == "--help" {
+                io_println("Usage: batuin account delete [-p PASSWORD] [-t TOTP_CODE]")
+                return 0u8
+            }
+            if (a == "-p" || a == "--password") && i + 1u64 < args.len() { pass = args[i + 1u64].clone(); i += 2u64; continue }
+            if (a == "-t" || a == "--totp-code") && i + 1u64 < args.len() { totp = args[i + 1u64].clone(); i += 2u64; continue }
+            i += 1u64
+        }
+        return run_account_delete(cfg, pass, totp)
+    }
+    if sub == "change-password" {
+        let cur_pw = ""
+        let new_pw = ""
+        let totp = ""
+        let i: u64 = 3u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "-h" || a == "--help" {
+                io_println("Usage: batuin account change-password [-c CURRENT_PASSWORD] [-n NEW_PASSWORD] [-t TOTP_CODE]")
+                return 0u8
+            }
+            if (a == "-c" || a == "--current-password") && i + 1u64 < args.len() { cur_pw = args[i + 1u64].clone(); i += 2u64; continue }
+            if (a == "-n" || a == "--new-password") && i + 1u64 < args.len() { new_pw = args[i + 1u64].clone(); i += 2u64; continue }
+            if (a == "-t" || a == "--totp-code") && i + 1u64 < args.len() { totp = args[i + 1u64].clone(); i += 2u64; continue }
+            i += 1u64
+        }
+        return run_account_change_password(cfg, cur_pw, new_pw, totp)
+    }
+    std.sys.Stdio.eprintln("batuin account: unknown subcommand '${sub}'")
+    2u8
+}
+
+/// Full CLI dispatcher for `batuin store <status|rebuild|rekey|compact|purge|verify|push|pull>`.
+pub fn cmd_store_full(cfg: Config, args: [str]) -> u8
+    needs { OpenSslNative, SodiumNative, SqliteNative, SysNative, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+{
+    if args.len() < 3u64 || args[2] == "-h" || args[2] == "--help" || args[2] == "help" {
+        io_println("Usage: batuin store <status|rebuild|rekey|compact|purge|verify|push|pull>")
+        return if args.len() < 3u64 { 2u8 } else { 0u8 }
+    }
+    let sub = args[2]
+    if sub == "status" { return run_store_status(cfg) }
+    if sub == "verify" { return run_store_verify(cfg) }
+    if sub == "compact" { return run_store_compact(cfg) }
+    if sub == "purge" { return run_store_purge(cfg) }
+    if sub == "rekey" {
+        let new_key = ""
+        if args.len() >= 4u64 {
+            let out = std.bytes.Bytes.with_capacity(64u64)
+            for i in 3u64..args.len() {
+                if i > 3u64 { out.push_byte(' ') }
+                out.push_str(args[i])
+            }
+            new_key = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+        }
+        return run_store_rekey(cfg, new_key)
+    }
+    if sub == "rebuild" {
+        let tag = if args.len() >= 4u64 { args[3].clone() } else { "history" }
+        return run_store_rebuild(cfg, tag)
+    }
+    if sub == "push" {
+        let tag_f: Option<str> = .None
+        let host_f: Option<str> = .None
+        let force = false
+        let page: i64 = 100i64
+        let i: u64 = 3u64
+        while i < args.len() {
+            let a = args[i]
+            if (a == "-t" || a == "--tag") && i + 1u64 < args.len() { tag_f = .Some(args[i + 1u64].clone()); i += 2u64; continue }
+            if a == "--host" && i + 1u64 < args.len() { host_f = .Some(args[i + 1u64].clone()); i += 2u64; continue }
+            if a == "--force" || a == "-f" { force = true; i += 1u64; continue }
+            if a == "--page" && i + 1u64 < args.len() {
+                page = try { std.num.parse_i64(args[i + 1u64])? } catch { _ => 100i64 }
+                i += 2u64
+                continue
+            }
+            i += 1u64
+        }
+        return run_store_push_opts(cfg, tag_f, host_f, force, page)
+    }
+    if sub == "pull" {
+        let tag_f: Option<str> = .None
+        let force = false
+        let page: i64 = 100i64
+        let i: u64 = 3u64
+        while i < args.len() {
+            let a = args[i]
+            if (a == "-t" || a == "--tag") && i + 1u64 < args.len() { tag_f = .Some(args[i + 1u64].clone()); i += 2u64; continue }
+            if a == "--force" || a == "-f" { force = true; i += 1u64; continue }
+            if a == "--page" && i + 1u64 < args.len() {
+                page = try { std.num.parse_i64(args[i + 1u64])? } catch { _ => 100i64 }
+                i += 2u64
+                continue
+            }
+            i += 1u64
+        }
+        return run_store_pull_opts(cfg, tag_f, force, page)
+    }
+    std.sys.Stdio.eprintln("batuin store: unknown subcommand '${sub}'")
+    2u8
+}
+
+// ---------- Auto-sync scheduling (`sync_frequency` vs `meta.db` `last_sync_time`) ----------
+
+/// Parses Atuin `sync_frequency` values (`"5m"`, `"1h"`, `"30s"`, `"1d"`, `"0"`, `"10m"`, or bare seconds) into seconds.
+/// Returns `0` for `"0"` (always sync).
+pub fn parse_sync_frequency_secs(spec: str) -> i64 {
+    let t = spec.trim()
+    if t.len() == 0u64 { return 300i64 }
+    let plain_opt: Option<i64> = try { .Some(std.num.parse_i64(t)?) } catch { _ => .None }
+    if plain_opt is .Some(v) {
+        return if v < 0i64 { 0i64 } else { v }
+    }
+    let last_b = t.byte(t.len() - 1u64)
+    let num_part = t[0..(t.len() - 1u64)].trim()
+    let n_opt: Option<i64> = try { .Some(std.num.parse_i64(num_part)?) } catch { _ => .None }
+    let .Some(n) = n_opt else { return 300i64 }
+    if n <= 0i64 { return 0i64 }
+    match last_b {
+        's' => n,
+        'm' => n * 60i64,
+        'h' => n * 3600i64,
+        'd' => n * 86400i64,
+        'w' => n * 604800i64,
+        _ => 300i64,
+    }
+}
+
+/// Resolves `sync_frequency` in seconds from `config.toml` (supports both string `"5m"` and integer `300`; default `300s`).
+pub fn resolve_sync_frequency_secs(cfg: Config) -> i64 needs { std.sys.Fs } {
+    let config_file = "${cfg.config_dir}/config.toml"
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(config_file)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if raw_opt is .Some(text) {
+        let parsed: Option<toml.Value> = try { .Some(toml.parse(text)?) } catch { toml.Error { .. } => .None }
+        if parsed is .Some(doc) {
+            if doc.get_str("sync_frequency") is .Some(s) {
+                return parse_sync_frequency_secs(s)
+            }
+            if doc.get_int("sync_frequency") is .Some(v) {
+                return if v < 0i64 { 0i64 } else { v }
+            }
+        }
+    }
+    300i64
+}
+
+pub fn read_last_sync_time_secs(cfg: Config) -> i64 needs { SqliteNative, std.sys.Fs } {
+    let ro_opt: Option<str> = try {
+        let mdb = SqliteDb.open(cfg.meta_store_path, true, false)?
+        defer mdb.close()
+        meta_get(mdb, "last_sync_time")?
+    } catch { _ => .None }
+    let .Some(s) = ro_opt else { return 0i64 }
+    let t = s.trim()
+    let raw_opt: Option<i64> = try { .Some(std.num.parse_i64(t)?) } catch { _ => .None }
+    if raw_opt is .Some(v) {
+        // Normalize ns / ms / s
+        if v > 10_000_000_000_000i64 { return v / 1_000_000_000i64 }
+        if v > 10_000_000_000i64 { return v / 1_000i64 }
+        return v
+    }
+    0i64
+}
+
+pub fn record_last_sync_time(cfg: Config) needs { SqliteNative, SysNative, std.sys.Fs } {
+    let now_s = sys_wall_time_ns() / 1_000_000_000i64
+    let mdb_opt: Option<SqliteDb> = try { .Some(open_meta_db(cfg.meta_store_path, false)?) } catch { _ => .None }
+    if mdb_opt is .Some(mdb) {
+        defer mdb.close()
+        let _ = try { meta_set(mdb, "last_sync_time", "${now_s}")? } catch { _ => () }
+    }
+}
+
+/// Returns `true` if `auto_sync` is enabled, a session token exists, and `now_secs - last_sync_time >= freq_secs`.
+pub fn should_auto_sync(cfg: Config, now_secs: i64) -> bool needs { SqliteNative, std.sys.Fs } {
+    if !cfg.auto_sync { return false }
+    if read_session_token(cfg).is_none() { return false }
+    let freq = resolve_sync_frequency_secs(cfg)
+    if freq <= 0i64 { return true }
+    let last = read_last_sync_time_secs(cfg)
+    (now_secs - last) >= freq
+}
+
+/// Checks `cfg.auto_sync` and `sync_frequency` against `meta.db` `last_sync_time`.
+/// When due, records the attempt timestamp and spawns a detached background `batuin sync`
+/// subprocess (non-blocking for shell hooks like `history end`). Returns `true` if triggered.
+pub fn maybe_auto_sync(cfg: Config) -> bool needs { SqliteNative, SysNative, std.sys.Fs, std.sys.Process } {
+    let now_secs = sys_wall_time_ns() / 1_000_000_000i64
+    if !should_auto_sync(cfg, now_secs) { return false }
+
+    // Claim slot in meta.db first to avoid concurrent storms from rapid shell prompts
+    record_last_sync_time(cfg)
+
+    let self_bin_opt: Option<str> = try { .Some(std.sys.Process.self_path()?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(self_bin) = self_bin_opt else { return false }
+
+    let cmd = std.sys.command(self_bin)
+    std.sys.arg(mut cmd, "sync")
+    cmd.stdout = std.sys.Stream.Null
+    cmd.stderr = std.sys.Stream.Null
+    let opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: std.sys.Stream.Null,
+        stderr: std.sys.Stream.Null,
+        own_group: true,
+        reset_sigpipe: true,
+        detached: true,
+    }
+    try {
+        let child = std.sys.spawn_io(cmd, opts)?
+        match std.sys.IoChild.detach(move child) {
+            .Ok(_) => true,
+            .Err(std.sys.IoDetachError { child: err_child, .. }) => {
+                std.sys.IoChild.abort(move err_child)
+                false
+            },
+        }
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
 }

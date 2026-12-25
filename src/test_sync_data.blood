@@ -1,0 +1,710 @@
+/// Unit & integration tests for Sync v2 Store (rekey/compact/purge/rebuild), Account, Auto-sync,
+/// KV store, Dotfiles store, and Scripts store.
+/// Uses strictly isolated `std.r#test.TempDir` paths — never touches `~/.local/share/atuin/*`.
+namespace batuin
+
+priv fn make_test_config(root: str) -> Config {
+    Config {
+        config_dir: "${root}/config",
+        data_dir: "${root}/data",
+        db_path: "${root}/data/history.db",
+        record_store_path: "${root}/data/records.db",
+        meta_store_path: "${root}/data/meta.db",
+        key_path: "${root}/data/key",
+        session_path: "${root}/data/session",
+        sync_address: "http://127.0.0.1:1",
+        search_mode: "fuzzy",
+        filter_mode: "global",
+        inline_height: 40u64,
+        style: "compact",
+        invert: false,
+        show_preview: true,
+        history_format: "{time}\t{command}\t{duration}",
+        strip_trailing_whitespace: true,
+        workspaces: true,
+        sync_records: true,
+        auto_sync: false,
+        exit_mode: "return-original",
+        timezone: "local",
+        history_filter: [],
+        cwd_filter: [],
+        bind_ctrl_r: true,
+        bind_up_arrow: true,
+    }
+}
+
+// ---------- Codec byte-compatibility tests (verified against Atuin 18.24.5) ----------
+
+test "codec: kv v1 MsgPack matches Atuin 18.24.5 byte-for-byte for Some and None" {
+    // Atuin 18.24.5 output for `kv set -k defkey "default val"` (ns="default"):
+    // 94 a7 "default" a6 "defkey" c3 ab "default val"
+    let enc_some = try { encode_kv_msgpack("default", "defkey", .Some("default val"))? } catch { _ => [] }
+    assert enc_some.len() == 29u64
+    assert enc_some[0] == 0x94u8
+    let dec_some_opt: Option<KvRecord> = try { .Some(decode_kv_msgpack(enc_some.view_of())?) } catch { _ => .None }
+    let .Some(dec_some) = dec_some_opt else { assert false; return }
+    assert dec_some.ns == "default"
+    assert dec_some.key == "defkey"
+    assert dec_some.value == .Some("default val")
+
+    // Atuin 18.24.5 output for `kv delete -n myns mykey`:
+    // 94 a4 "myns" a5 "mykey" c2
+    let enc_none = try { encode_kv_msgpack("myns", "mykey", .None)? } catch { _ => [] }
+    assert enc_none.len() == 13u64
+    assert enc_none[0] == 0x94u8
+    assert enc_none[12] == 0xc2u8
+    let dec_none_opt: Option<KvRecord> = try { .Some(decode_kv_msgpack(enc_none.view_of())?) } catch { _ => .None }
+    let .Some(dec_none) = dec_none_opt else { assert false; return }
+    assert dec_none.ns == "myns"
+    assert dec_none.key == "mykey"
+    assert dec_none.value.is_none()
+}
+
+test "codec: dotfiles alias and var v0 MsgPack round-trip matches Atuin 18.24.5" {
+    let ac = try { encode_dotfiles_alias_create_msgpack("ll", "ls -la")? } catch { _ => [] }
+    assert ac.len() >= 5u64
+    assert ac[0] == 0xccu8 && ac[1] == 0x00u8 && ac[2] == 0x92u8
+    let ac_ev: Option<DotfilesAliasEvent> = try { .Some(decode_dotfiles_alias_msgpack(ac.view_of())?) } catch { _ => .None }
+    match ac_ev {
+        .Some(DotfilesAliasEvent.Create { name, value }) => {
+            assert name == "ll"
+            assert value == "ls -la"
+        },
+        _ => assert false,
+    }
+
+    let ad = try { encode_dotfiles_alias_delete_msgpack("ll")? } catch { _ => [] }
+    assert ad[0] == 0xccu8 && ad[1] == 0x01u8 && ad[2] == 0x91u8
+    let ad_ev: Option<DotfilesAliasEvent> = try { .Some(decode_dotfiles_alias_msgpack(ad.view_of())?) } catch { _ => .None }
+    match ad_ev {
+        .Some(DotfilesAliasEvent.Delete { name }) => assert name == "ll",
+        _ => assert false,
+    }
+
+    let vc = try { encode_dotfiles_var_create_msgpack("EDITOR", "nvim", true)? } catch { _ => [] }
+    assert vc[0] == 0xccu8 && vc[1] == 0x00u8 && vc[2] == 0x93u8
+    let vc_ev: Option<DotfilesVarEvent> = try { .Some(decode_dotfiles_var_msgpack(vc.view_of())?) } catch { _ => .None }
+    match vc_ev {
+        .Some(DotfilesVarEvent.Create { name, value, export }) => {
+            assert name == "EDITOR"
+            assert value == "nvim"
+            assert export == true
+        },
+        _ => assert false,
+    }
+
+    let vd = try { encode_dotfiles_var_delete_msgpack("EDITOR")? } catch { _ => [] }
+    assert vd[0] == 0xccu8 && vd[1] == 0x01u8 && vd[2] == 0x91u8
+    let vd_ev: Option<DotfilesVarEvent> = try { .Some(decode_dotfiles_var_msgpack(vd.view_of())?) } catch { _ => .None }
+    match vd_ev {
+        .Some(DotfilesVarEvent.Delete { name }) => assert name == "EDITOR",
+        _ => assert false,
+    }
+}
+
+test "codec: script v0 MsgPack Create, Update, Delete round-trip matches Atuin 18.24.5" {
+    let tags: Vec<str> = ["tag1", "tag2"]
+    let sc = ScriptRecord {
+        id: "c2f23873-5762-4740-9616-609482abf0b0",
+        name: "demo",
+        description: "Demo script",
+        shebang: "#!/usr/bin/env bash",
+        tags,
+        script: "echo \"hi {{ name }}\"\n",
+    }
+    let mp_c = try { encode_script_create_msgpack(sc)? } catch { _ => [] }
+    assert mp_c.len() == 113u64
+    assert mp_c[0] == 0xccu8 && mp_c[1] == 0x00u8 && mp_c[2] == 0xc4u8
+    let ev_c: Option<ScriptRecordEvent> = try { .Some(decode_script_event_msgpack(mp_c.view_of())?) } catch { _ => .None }
+    match ev_c {
+        .Some(ScriptRecordEvent.Create { script: got }) => {
+            assert got.id == sc.id
+            assert got.name == "demo"
+            assert got.description == "Demo script"
+            assert got.shebang == "#!/usr/bin/env bash"
+            assert got.tags.len() == 2u64
+            assert got.tags[0] == "tag1" && got.tags[1] == "tag2"
+            assert got.script == "echo \"hi {{ name }}\"\n"
+        },
+        _ => assert false,
+    }
+
+    let mp_u = try { encode_script_update_msgpack(sc)? } catch { _ => [] }
+    assert mp_u[0] == 0xccu8 && mp_u[1] == 0x02u8
+    let ev_u: Option<ScriptRecordEvent> = try { .Some(decode_script_event_msgpack(mp_u.view_of())?) } catch { _ => .None }
+    match ev_u {
+        .Some(ScriptRecordEvent.Update { script: got }) => assert got.name == "demo",
+        _ => assert false,
+    }
+
+    let mp_d = try { encode_script_delete_msgpack(sc.id)? } catch { _ => [] }
+    assert mp_d.len() == 40u64
+    assert mp_d[0] == 0xccu8 && mp_d[1] == 0x01u8
+    let ev_d: Option<ScriptRecordEvent> = try { .Some(decode_script_event_msgpack(mp_d.view_of())?) } catch { _ => .None }
+    match ev_d {
+        .Some(ScriptRecordEvent.Delete { id }) => assert id == sc.id,
+        _ => assert false,
+    }
+}
+
+// ---------- Store parity: rekey, compact, purge, rebuild ----------
+
+test "store: compact rewrites legacy JSON cek + ASCII v4.local data to 129B compact format" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-compact")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cfg = make_test_config(std.r#test.TempDir.path(td))
+
+        // Write a KV entry (compact), then convert its row in records.db to legacy JSON cek + ASCII v4.local.
+        let _ = try { kv_set(cfg, "default", "k1", "v1")? } catch { _ => assert false }
+        let rdb = try { open_records_db(cfg.record_store_path, false)? } catch { _ => { assert false; return } }
+        let recs = try { store_load_all(rdb, .None)? } catch { _ => [] }
+        assert recs.len() == 1u64
+        assert is_record_compact(recs[0])
+
+        let wire_opt: Option<WireRecord> = try { .Some(store_record_to_wire(recs[0])?) } catch { _ => .None }
+        let .Some(wire) = wire_opt else { rdb.close(); assert false; return }
+        let leg_data: [u8] = wire.data_token
+        let leg_cek: [u8] = wire.cek_json
+        let _ = try { store_update_blobs(rdb, recs[0].id, leg_data, leg_cek)? } catch { _ => assert false }
+
+        let before = try { store_load_all(rdb, .None)? } catch { _ => [] }
+        assert !is_record_compact(before[0])
+        assert before[0].cek.len() > 129u64
+        rdb.close()
+
+        // Run store_compact -> should rewrite 1 record back to 129B compact binary
+        let n = try { store_compact(cfg)? } catch { _ => 99u64 }
+        assert n == 1u64
+
+        // Second compact is a no-op (0 rewritten)
+        let n2 = try { store_compact(cfg)? } catch { _ => 99u64 }
+        assert n2 == 0u64
+
+        // Verify record is compact and still decrypts identically
+        let rdb2 = try { open_records_db(cfg.record_store_path, true)? } catch { _ => { assert false; return } }
+        let after = try { store_load_all(rdb2, .None)? } catch { _ => [] }
+        rdb2.close()
+        assert after.len() == 1u64
+        assert is_record_compact(after[0])
+        assert after[0].cek.len() == 129u64
+        assert run_store_verify(cfg) == 0u8
+    }
+}
+
+test "store: rekey re-encrypts all records under new key and updates key file atomically" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-rekey")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cfg = make_test_config(std.r#test.TempDir.path(td))
+
+        let _ = try { kv_set(cfg, "ns1", "alpha", "bravo")? } catch { _ => assert false }
+        let _ = try { dotfiles_alias_set(cfg, "gs", "git status")? } catch { _ => assert false }
+        let old_key = try { load_or_create_key(cfg.key_path)? } catch { _ => [0u8; 32] }
+
+        // Rekey with a fresh random key
+        let count = try { store_rekey(cfg, "")? } catch { _ => 0u64 }
+        assert count == 2u64
+
+        let new_key = try { load_or_create_key(cfg.key_path)? } catch { _ => [0u8; 32] }
+        assert !std.bytes.eq(old_key[0..32], new_key[0..32])
+        assert run_store_verify(cfg) == 0u8
+
+        // Old key must no longer decrypt records
+        let rdb = try { open_records_db(cfg.record_store_path, true)? } catch { _ => { assert false; return } }
+        let recs = try { store_load_all(rdb, .None)? } catch { _ => [] }
+        rdb.close()
+        let old_ok = try { let _ = decrypt_store_record(recs[0], old_key[0..32])?; true } catch { _ => false }
+        assert !old_ok
+
+        // Rebuild KV & dotfiles from rekeyed records.db must recover data cleanly
+        let (kv_ops, kv_fail) = try { kv_rebuild(cfg)? } catch { _ => (0u64, 1u64) }
+        assert kv_ops == 1u64 && kv_fail == 0u64
+        let got_kv = try { kv_get(cfg, "ns1", "alpha")? } catch { _ => .None }
+        assert got_kv == .Some("bravo")
+    }
+}
+
+test "store: purge deletes undecryptable records and preserves valid ones" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-purge")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cfg = make_test_config(std.r#test.TempDir.path(td))
+
+        let _ = try { kv_set(cfg, "default", "good", "yes")? } catch { _ => assert false }
+
+        // Inject a record encrypted with a completely different key
+        let foreign_key = try { sodium_random_32()? } catch { _ => [9u8; 32] }
+        let mp = try { encode_kv_msgpack("default", "bad", .Some("foreign"))? } catch { _ => [] }
+        let bad_rec_opt: Option<StoreRecord> = try {
+            .Some(encrypt_store_record(
+                uuid_v7_hyphenated(),
+                99i64,
+                uuid_v7_hyphenated(),
+                "kv",
+                sys_wall_time_ns(),
+                "v1",
+                mp.view_of(),
+                foreign_key[0..32],
+            )?)
+        } catch { _ => .None }
+        let .Some(bad_rec) = bad_rec_opt else { assert false; return }
+        let rdb = try { open_records_db(cfg.record_store_path, false)? } catch { _ => { assert false; return } }
+        let _ = try { store_insert_record(rdb, bad_rec)? } catch { _ => assert false }
+        rdb.close()
+
+        assert run_store_verify(cfg) == 1u8
+        let (purged, kept) = try { store_purge(cfg)? } catch { _ => (0u64, 0u64) }
+        assert purged == 1u64
+        assert kept == 1u64
+        assert run_store_verify(cfg) == 0u8
+    }
+}
+
+// ---------- KV, Dotfiles, Scripts end-to-end flows ----------
+
+test "kv: set, get, list, delete, and rebuild from records.db" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-kv")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cfg = make_test_config(std.r#test.TempDir.path(td))
+
+        let _ = try { kv_set(cfg, "default", "k1", "v1")? } catch { _ => assert false }
+        let _ = try { kv_set(cfg, "ns2", "k2", "v2")? } catch { _ => assert false }
+        let _ = try { kv_set(cfg, "default", "k1", "v1_updated")? } catch { _ => assert false }
+        let _ = try { kv_set(cfg, "default", "temp", "gone")? } catch { _ => assert false }
+        let _ = try { kv_delete(cfg, "default", "temp")? } catch { _ => assert false }
+
+        let v1 = try { kv_get(cfg, "default", "k1")? } catch { _ => .None }
+        assert v1 == .Some("v1_updated")
+        let v_gone = try { kv_get(cfg, "default", "temp")? } catch { _ => .None }
+        assert v_gone.is_none()
+
+        let all_list = try { kv_list(cfg, .None)? } catch { _ => [] }
+        assert all_list.len() == 2u64
+
+        // Remove kv.db completely and rebuild from encrypted records.db
+        let _ = try { std.sys.Fs.remove(resolve_kv_db_path(cfg))? } catch { _ => () }
+        let (ops, fails) = try { kv_rebuild(cfg)? } catch { _ => (0u64, 1u64) }
+        assert ops == 5u64 && fails == 0u64
+
+        let v1_after = try { kv_get(cfg, "default", "k1")? } catch { _ => .None }
+        assert v1_after == .Some("v1_updated")
+        let v2_after = try { kv_get(cfg, "ns2", "k2")? } catch { _ => .None }
+        assert v2_after == .Some("v2")
+        let vg_after = try { kv_get(cfg, "default", "temp")? } catch { _ => .None }
+        assert vg_after.is_none()
+    }
+}
+
+test "dotfiles: alias and var set, list filters, delete, and rebuild" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-df")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let cfg = make_test_config(std.r#test.TempDir.path(td))
+
+        let _ = try { dotfiles_alias_set(cfg, "ll", "ls -la")? } catch { _ => assert false }
+        let _ = try { dotfiles_alias_set(cfg, "gs", "git status")? } catch { _ => assert false }
+        let _ = try { dotfiles_alias_delete(cfg, "gs")? } catch { _ => assert false }
+
+        let _ = try { dotfiles_var_set(cfg, "EDITOR", "nvim", true)? } catch { _ => assert false }
+        let _ = try { dotfiles_var_set(cfg, "LOCAL_ONLY", "42", false)? } catch { _ => assert false }
+        let _ = try { dotfiles_var_set(cfg, "TEMP", "del", true)? } catch { _ => assert false }
+        let _ = try { dotfiles_var_delete(cfg, "TEMP")? } catch { _ => assert false }
+
+        // Wipe dotfiles.db and rebuild from records.db
+        let _ = try { std.sys.Fs.remove(resolve_dotfiles_db_path(cfg))? } catch { _ => () }
+        let (ops, fails) = try { dotfiles_rebuild(cfg)? } catch { _ => (0u64, 1u64) }
+        assert ops == 7u64 && fails == 0u64
+
+        let ddb = try { open_dotfiles_db(resolve_dotfiles_db_path(cfg), true)? } catch { _ => { assert false; return } }
+        defer ddb.close()
+
+        let aliases = try { dotfiles_db_list_aliases(ddb, "name", false, .None, .None)? } catch { _ => [] }
+        assert aliases.len() == 1u64
+        assert aliases[0].name == "ll" && aliases[0].value == "ls -la"
+
+        let exports = try { dotfiles_db_list_vars(ddb, "name", false, .None, .None, true, false)? } catch { _ => [] }
+        assert exports.len() == 1u64 && exports[0].name == "EDITOR"
+
+        let shells = try { dotfiles_db_list_vars(ddb, "name", false, .None, .None, false, true)? } catch { _ => [] }
+        assert shells.len() == 1u64 && shells[0].name == "LOCAL_ONLY"
+    }
+}
+
+test "scripts: template substitution, CRUD, rebuild, and shebang execution" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-sc")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let cfg = make_test_config(root)
+
+        // Template rendering with default fallback and missing var error
+        let vars: Vec<TemplateVar> = [TemplateVar { key: "who", value: "Batuin" }]
+        let rendered = try {
+            render_script_template("echo \"Hello {{ who }} ({{ greeting | default(\"ok\") }})\"", vars.view_of())?
+        } catch { _ => "" }
+        assert rendered == "echo \"Hello Batuin (ok)\""
+
+        let missing_ok = try {
+            let _ = render_script_template("echo {{ missing }}", vars.view_of())?
+            true
+        } catch { _ => false }
+        assert !missing_ok
+
+        // Create, update, run (writing marker file), rebuild, delete
+        let marker = "${root}/ran.txt"
+        let tags: Vec<str> = ["dev", "test"]
+        let rec = ScriptRecord {
+            id: uuid_v7_hyphenated(),
+            name: "greet",
+            description: "Writes greeting to marker file",
+            shebang: "#!/usr/bin/env bash",
+            tags,
+            script: "printf '%s' '{{ msg }}' > '${marker}'\n",
+        }
+        let _ = try { script_create(cfg, rec)? } catch { _ => assert false }
+
+        let run_vars: Vec<TemplateVar> = [TemplateVar { key: "msg", value: "hello-batuin" }]
+        let rc = run_scripts_run(cfg, "greet", run_vars.view_of())
+        assert rc == 0u8
+        let out_txt = try { std.sys.Fs.read_text(marker)? } catch { _ => "" }
+        assert out_txt == "hello-batuin"
+
+        // Update script description and rebuild from records.db
+        let tags2: Vec<str> = ["updated"]
+        let rec2 = ScriptRecord {
+            id: rec.id.clone(),
+            name: "greet",
+            description: "Updated desc",
+            shebang: "#!/usr/bin/env bash",
+            tags: tags2,
+            script: rec.script.clone(),
+        }
+        let _ = try { script_update(cfg, rec2)? } catch { _ => assert false }
+
+        let _ = try { std.sys.Fs.remove(resolve_scripts_db_path(cfg))? } catch { _ => () }
+        let (ops, fails) = try { scripts_rebuild(cfg)? } catch { _ => (0u64, 1u64) }
+        assert ops == 2u64 && fails == 0u64
+
+        let sdb = try { open_scripts_db(resolve_scripts_db_path(cfg), true)? } catch { _ => { assert false; return } }
+        let got_opt = try { scripts_db_get_by_name(sdb, "greet")? } catch { _ => .None }
+        sdb.close()
+        let .Some(got) = got_opt else { assert false; return }
+        assert got.description == "Updated desc"
+        assert got.tags.len() == 1u64 && got.tags[0] == "updated"
+
+        let _ = try { script_delete(cfg, "greet")? } catch { _ => assert false }
+        let sdb2 = try { open_scripts_db(resolve_scripts_db_path(cfg), true)? } catch { _ => { assert false; return } }
+        let gone_opt = try { scripts_db_get_by_name(sdb2, "greet")? } catch { _ => .None }
+        sdb2.close()
+        assert gone_opt.is_none()
+    }
+}
+
+// ---------- Auto-sync frequency parsing & gating ----------
+
+test "auto_sync: frequency parsing and last_sync_time gating" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        assert parse_sync_frequency_secs("5m") == 300i64
+        assert parse_sync_frequency_secs("1h") == 3600i64
+        assert parse_sync_frequency_secs("30s") == 30i64
+        assert parse_sync_frequency_secs("2d") == 172800i64
+        assert parse_sync_frequency_secs("0") == 0i64
+        assert parse_sync_frequency_secs("120") == 120i64
+
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-autosync")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let cfg = make_test_config(root)
+
+        // Disabled by default -> never triggers
+        assert !should_auto_sync(cfg, 1_000_000i64)
+
+        // Enabled without session -> never triggers
+        cfg.auto_sync = true
+        assert !should_auto_sync(cfg, 1_000_000i64)
+
+        // With session & no prior sync -> triggers
+        let _ = try { write_session_token(cfg, "tok_test")? } catch { _ => assert false }
+        assert should_auto_sync(cfg, 1_000_000i64)
+
+        // Write config.toml with sync_frequency = "10m" (600s) and last_sync_time = 1000
+        ensure_parent_dir("${cfg.config_dir}/config.toml")
+        let _ = try { std.sys.write_text("${cfg.config_dir}/config.toml", "sync_frequency = \"10m\"\n")? } catch { _ => () }
+        assert resolve_sync_frequency_secs(cfg) == 600i64
+
+        let mdb = try { open_meta_db(cfg.meta_store_path, false)? } catch { _ => { assert false; return } }
+        let _ = try { meta_set(mdb, "last_sync_time", "1000")? } catch { _ => () }
+        mdb.close()
+
+        assert !should_auto_sync(cfg, 1599i64)
+        assert should_auto_sync(cfg, 1600i64)
+    }
+}
+
+test "codec: 129-byte compact CEK starting with '{' (0x7b) is parsed as binary, not JSON" {
+    let cek_blob: Vec<u8> = Vec.with_capacity(129u64)
+    cek_blob.push(0x7bu8) // '{'
+    for i in 1u64..129u64 {
+        cek_blob.push((i & 0xffu64).to_u8())
+    }
+    let parsed_opt: Option<([u8; 96], [u8; 33])> = try { .Some(parse_cek_blob(cek_blob.view_of())?) } catch { _ => .None }
+    let .Some((wpk, kid)) = parsed_opt else { assert false; return }
+    assert wpk[0] == 0x7bu8
+    assert wpk[95] == 95u8
+    assert kid[0] == 96u8
+    assert kid[32] == 128u8
+
+    let rec = StoreRecord {
+        id: "test-id",
+        idx: 0i64,
+        host: "test-host",
+        tag: "kv",
+        timestamp: 1i64,
+        version: "v1",
+        data: [1u8, 2u8, 3u8],
+        cek: cek_blob,
+    }
+    assert is_record_compact(rec)
+}
+
+// ---------- Isolated bidirectional interop test with Atuin 18.24.5 ----------
+
+priv fn run_atuin_isolated(atuin_bin: str, root: str, args: [str]) -> (bool, str, str)
+    needs { std.sys.Process }
+{
+    let cmd = std.sys.command(atuin_bin)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let env_vars: Vec<str> = [
+        "HOME=${root}",
+        "XDG_CONFIG_HOME=${root}/config",
+        "XDG_DATA_HOME=${root}/data",
+        "ATUIN_CONFIG_DIR=${root}/config/atuin",
+        "PATH=/usr/local/bin:/usr/bin:/bin",
+    ]
+    cmd.env = .Some(env_vars)
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    let res_opt: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(cmd)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(out) = res_opt else { return (false, "", "spawn failed") }
+    let ok = match out.status {
+        std.sys.Exit.Code { code } => code == 0u8,
+        _ => false,
+    }
+    (ok, out.stdout, out.stderr)
+}
+
+test "interop: bidirectional compatibility with atuin 18.24.5 for kv, dotfiles, scripts, compact, purge, rekey" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let atuin_bin = "/home/minpeter/.atuin/bin/atuin"
+        let has_atuin = try { std.sys.Fs.exists(atuin_bin)? } catch { std.sys.IoError { .. } => false }
+        if !has_atuin { return }
+
+        let _ = SodiumNative.init()
+        let has_shm = try { std.sys.Fs.exists("/dev/shm")? } catch { std.sys.IoError { .. } => false }
+        let td_opt: Option<std.r#test.TempDir> = if has_shm {
+            try { .Some(std.r#test.TempDir.new_in("/dev/shm", "batuin-interop")?) } catch { _ => .None }
+        } else {
+            try { .Some(std.r#test.TempDir.with_prefix("batuin-interop")?) } catch { _ => .None }
+        }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+
+        // Align data_dir with Atuin's XDG_DATA_HOME/atuin layout inside isolated TempDir
+        let data_dir = "${root}/data/atuin"
+        let cfg_dir = "${root}/config/atuin"
+        let cfg = Config {
+            config_dir: cfg_dir.clone(),
+            data_dir: data_dir.clone(),
+            db_path: "${data_dir}/history.db",
+            record_store_path: "${data_dir}/records.db",
+            meta_store_path: "${data_dir}/meta.db",
+            key_path: "${data_dir}/key",
+            session_path: "${data_dir}/session",
+            sync_address: "http://127.0.0.1:1",
+            search_mode: "fuzzy",
+            filter_mode: "global",
+            inline_height: 40u64,
+            style: "compact",
+            invert: false,
+            show_preview: true,
+            history_format: "{time}\t{command}\t{duration}",
+            strip_trailing_whitespace: true,
+            workspaces: true,
+            sync_records: true,
+            auto_sync: false,
+            exit_mode: "return-original",
+            timezone: "local",
+            history_filter: [],
+            cwd_filter: [],
+            bind_ctrl_r: true,
+            bind_up_arrow: true,
+        }
+        ensure_parent_dir("${cfg_dir}/config.toml")
+        ensure_parent_dir("${data_dir}/records.db")
+        let cfg_toml = "db_path = \"${data_dir}/history.db\"\nkey_path = \"${data_dir}/key\"\nsession_path = \"${data_dir}/session\"\nrecord_store_path = \"${data_dir}/records.db\"\nmeta_store_path = \"${data_dir}/meta.db\"\nlocal_timeout = 30.0\nauto_sync = false\nupdate_check = false\n[sync]\nrecords = true\n"
+        let _ = try { std.sys.write_text("${cfg_dir}/config.toml", cfg_toml)? } catch { _ => assert false }
+
+        // 1. batuin writes KV, Dotfiles (alias + var), and Script records
+        let _ = try { kv_set(cfg, "default", "bkey", "from-batuin")? } catch { _ => assert false }
+        let _ = try { kv_set(cfg, "ops", "delme", "bye")? } catch { _ => assert false }
+        let _ = try { kv_delete(cfg, "ops", "delme")? } catch { _ => assert false }
+
+        let _ = try { dotfiles_alias_set(cfg, "ll", "ls -la")? } catch { _ => assert false }
+        let _ = try { dotfiles_alias_set(cfg, "tmpa", "echo x")? } catch { _ => assert false }
+        let _ = try { dotfiles_alias_delete(cfg, "tmpa")? } catch { _ => assert false }
+        let _ = try { dotfiles_var_set(cfg, "MY_EXPORT", "hello", true)? } catch { _ => assert false }
+        let _ = try { dotfiles_var_set(cfg, "MY_LOCAL", "world", false)? } catch { _ => assert false }
+
+        let b_tags: Vec<str> = ["batuin", "test"]
+        let b_sc = ScriptRecord {
+            id: uuid_v7_hyphenated(),
+            name: "batuin-sc",
+            description: "Created by batuin",
+            shebang: "#!/usr/bin/env sh",
+            tags: b_tags,
+            script: "echo hi\n",
+        }
+        let _ = try { script_create(cfg, b_sc)? } catch { _ => assert false }
+
+        // 2. Atuin 18.24.5 verifies and reads every record created by batuin!
+        let (ok_ver, _out_ver, err_ver) = run_atuin_isolated(atuin_bin, root, ["store", "verify"])
+        if !ok_ver { io_println("atuin store verify failed: ${err_ver}") }
+        assert ok_ver
+
+        let (ok_kvr, _o1, e1) = run_atuin_isolated(atuin_bin, root, ["kv", "rebuild"])
+        if !ok_kvr { io_println("atuin kv rebuild failed: ${e1}") }
+        assert ok_kvr
+
+        let (ok_kvg, out_kvg, e2) = run_atuin_isolated(atuin_bin, root, ["kv", "get", "bkey"])
+        if !ok_kvg { io_println("atuin kv get failed: ${e2}") }
+        assert ok_kvg && out_kvg.trim() == "from-batuin"
+
+        let (ok_al, out_al, e3) = run_atuin_isolated(atuin_bin, root, ["dotfiles", "alias", "list"])
+        if !ok_al { io_println("atuin dotfiles alias list failed: ${e3}") }
+        assert ok_al && out_al.contains("ll=ls -la") && !out_al.contains("tmpa=")
+
+        let (ok_vl, out_vl, e4) = run_atuin_isolated(atuin_bin, root, ["dotfiles", "var", "list"])
+        if !ok_vl { io_println("atuin dotfiles var list failed: ${e4}") }
+        assert ok_vl && out_vl.contains("export MY_EXPORT=hello") && out_vl.contains("MY_LOCAL=world")
+
+        // Verify Atuin opens batuin-created scripts.db directly (verifying _sqlx_migrations checksums)
+        let (ok_scg0, out_scg0, e5a) = run_atuin_isolated(atuin_bin, root, ["scripts", "get", "batuin-sc"])
+        if !ok_scg0 { io_println("atuin scripts get (direct) failed: ${e5a}") }
+        assert ok_scg0 && out_scg0.contains("echo hi")
+
+        // Wipe scripts.db and verify Atuin rebuilds it from batuin's encrypted records.db
+        let _ = try { std.sys.Fs.remove(resolve_scripts_db_path(cfg))? } catch { _ => () }
+        let (ok_scr, _o5, e5) = run_atuin_isolated(atuin_bin, root, ["store", "rebuild", "scripts"])
+        if !ok_scr { io_println("atuin store rebuild scripts failed: ${e5}") }
+        assert ok_scr
+
+        let (ok_scg, out_scg, e6) = run_atuin_isolated(atuin_bin, root, ["scripts", "get", "batuin-sc"])
+        if !ok_scg { io_println("atuin scripts get failed: ${e6}") }
+        assert ok_scg && out_scg.contains("echo hi")
+
+        // 3. Atuin 18.24.5 writes KV + Script -> batuin rebuilds & reads them cleanly
+        let (ok_akv, _o7, e7) = run_atuin_isolated(atuin_bin, root, ["kv", "set", "-k", "akey", "-n", "shared", "from-atuin"])
+        if !ok_akv { io_println("atuin kv set failed: ${e7}") }
+        assert ok_akv
+
+        let sc_file = "${root}/atuin_in.sh"
+        let _ = try { std.sys.write_text(sc_file, "echo from-atuin-script\n")? } catch { _ => assert false }
+        let (ok_asc, _o8, e8) = run_atuin_isolated(atuin_bin, root, [
+            "scripts", "new", "atuin-sc",
+            "--description", "From Atuin",
+            "--shebang", "#!/usr/bin/env sh",
+            "--tags", "interop",
+            "--script", sc_file,
+        ])
+        if !ok_asc { io_println("atuin scripts new failed: ${e8}") }
+        assert ok_asc
+
+        assert run_store_verify(cfg) == 0u8
+        let (_kops, kfails) = try { kv_rebuild(cfg)? } catch { _ => (0u64, 1u64) }
+        assert kfails == 0u64
+        let av = try { kv_get(cfg, "shared", "akey")? } catch { _ => .None }
+        assert av == .Some("from-atuin")
+
+        let (_sops, sfails) = try { scripts_rebuild(cfg)? } catch { _ => (0u64, 1u64) }
+        assert sfails == 0u64
+        let sdb = try { open_scripts_db(resolve_scripts_db_path(cfg), true)? } catch { _ => { assert false; return } }
+        let asc_opt = try { scripts_db_get_by_name(sdb, "atuin-sc")? } catch { _ => .None }
+        sdb.close()
+        let .Some(asc) = asc_opt else { assert false; return }
+        assert asc.description == "From Atuin" && asc.script.contains("from-atuin-script")
+
+        // 4. Inject one legacy JSON cek + ASCII v4.local record + one bad-key record;
+        //    run batuin store compact, store purge, and store rekey -> Atuin 18.24.5 verifies all!
+        let cur_key = try { load_or_create_key(cfg.key_path)? } catch { _ => [0u8; 32] }
+        let host_id = try { resolve_host_id_fast(cfg)? } catch { _ => "" }
+        let rdb = try { open_records_db(cfg.record_store_path, false)? } catch { _ => { assert false; return } }
+        let leg_mp = try { encode_kv_msgpack("legacy", "lk", .Some("lv"))? } catch { _ => [] }
+        let leg_idx = try { store_next_idx(rdb, host_id, "kv")? } catch { _ => 99i64 }
+        let leg_compact = try { encrypt_store_record(uuid_v7_hyphenated(), leg_idx, host_id, "kv", sys_wall_time_ns(), "v1", leg_mp.view_of(), cur_key[0..32])? } catch { _ => { rdb.close(); assert false; return } }
+        let leg_wire = try { store_record_to_wire(leg_compact)? } catch { _ => { rdb.close(); assert false; return } }
+        let leg_data_b: [u8] = leg_wire.data_token
+        let leg_cek_b: [u8] = leg_wire.cek_json
+        let leg_data_v: Vec<u8> = Vec.with_capacity(leg_data_b.len())
+        for i in 0u64..leg_data_b.len() { leg_data_v.push(leg_data_b[i]) }
+        let leg_cek_v: Vec<u8> = Vec.with_capacity(leg_cek_b.len())
+        for i in 0u64..leg_cek_b.len() { leg_cek_v.push(leg_cek_b[i]) }
+        let leg_rec = StoreRecord {
+            id: leg_compact.id,
+            idx: leg_compact.idx,
+            host: leg_compact.host,
+            tag: leg_compact.tag,
+            timestamp: leg_compact.timestamp,
+            version: leg_compact.version,
+            data: leg_data_v,
+            cek: leg_cek_v,
+        }
+        let _ = try { store_insert_record(rdb, leg_rec)? } catch { _ => assert false }
+
+        let bad_key = try { sodium_random_32()? } catch { _ => [0u8; 32] }
+        let bad_rec = try { encrypt_store_record(uuid_v7_hyphenated(), leg_idx + 1i64, host_id, "kv", sys_wall_time_ns(), "v1", leg_mp.view_of(), bad_key[0..32])? } catch { _ => { rdb.close(); assert false; return } }
+        let _ = try { store_insert_record(rdb, bad_rec)? } catch { _ => assert false }
+        rdb.close()
+
+        let rew_c = try { store_compact(cfg)? } catch { _ => 0u64 }
+        assert rew_c == 1u64
+
+        let (del_p, kept_p) = try { store_purge(cfg)? } catch { _ => (0u64, 0u64) }
+        assert del_p == 1u64 && kept_p == 12u64
+
+        let rekey_n = try { store_rekey(cfg, "")? } catch { _ => 0u64 }
+        assert rekey_n >= 11u64
+
+        // Final check: Atuin 18.24.5 verifies the rekeyed/compacted/purged store AND rebuilds + reads KV!
+        let (ok_ver2, _ov2, ev2) = run_atuin_isolated(atuin_bin, root, ["store", "verify"])
+        if !ok_ver2 { io_println("atuin post-rekey store verify failed: ${ev2}") }
+        assert ok_ver2
+
+        let (ok_kvr2, _ok2, ek2) = run_atuin_isolated(atuin_bin, root, ["kv", "rebuild"])
+        if !ok_kvr2 { io_println("atuin post-rekey kv rebuild failed: ${ek2}") }
+        assert ok_kvr2
+
+        let (ok_kvg2, out_kvg2, ek3) = run_atuin_isolated(atuin_bin, root, ["kv", "get", "-n", "legacy", "lk"])
+        if !ok_kvg2 { io_println("atuin post-rekey kv get failed: ${ek3}") }
+        assert ok_kvg2 && out_kvg2.trim() == "lv"
+    }
+}

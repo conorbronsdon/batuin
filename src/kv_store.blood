@@ -1,0 +1,532 @@
+/// Atuin 18.24.5 100%-compatible KV store (`kv.db` + encrypted `records.db` `tag = "kv"`, `version = "v1"`).
+/// Pure MIT clean-room implementation.
+namespace batuin
+
+pub const KV_RECORD_TAG: str = "kv"
+pub const KV_RECORD_VERSION: str = "v1"
+
+pub struct KvEntry {
+    pub ns: str,
+    pub key: str,
+    pub value: str,
+}
+
+pub fn resolve_kv_db_path(cfg: Config) -> str needs { std.sys.Fs } {
+    let config_file = "${cfg.config_dir}/config.toml"
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(config_file)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    if raw_opt is .Some(text) {
+        let parsed: Option<toml.Value> = try { .Some(toml.parse(text)?) } catch { toml.Error { .. } => .None }
+        if parsed is .Some(doc) {
+            if doc.get_table("kv") is .Some(kt) {
+                if kt.get_str("db_path") is .Some(p) {
+                    if p.len() > 0u64 { return p }
+                }
+            }
+        }
+    }
+    "${cfg.data_dir}/kv.db"
+}
+
+pub fn init_kv_schema(db: SqliteDb) needs { SqliteNative } fails { SqliteError } {
+    let check = db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='kv' LIMIT 1")?
+    let exists = check.step()?
+    check.finalize()
+    if exists { return }
+    db.exec(
+        "PRAGMA journal_mode = WAL;
+        PRAGMA journal_size_limit = 4194304;
+        CREATE TABLE IF NOT EXISTS kv (
+            namespace TEXT NOT NULL,
+            key TEXT NOT NULL,
+            value TEXT NOT NULL,
+            inserted_at INTEGER NOT NULL DEFAULT (strftime ('%s', 'now'))
+        );
+        CREATE INDEX IF NOT EXISTS idx_kv_namespace ON kv (namespace);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_kv ON kv (namespace, key);
+        CREATE TABLE IF NOT EXISTS _sqlx_migrations (
+            version BIGINT PRIMARY KEY,
+            description TEXT NOT NULL,
+            installed_on TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            success BOOLEAN NOT NULL,
+            checksum BLOB NOT NULL,
+            execution_time BIGINT NOT NULL
+        );
+        INSERT OR IGNORE INTO _sqlx_migrations(version, description, success, checksum, execution_time) VALUES
+            (20250501160746, 'create kv db', 1, X'43D89EA0DA29C09F3041A953D265B2F99D2A2D54A2FAE171C3F494BBDE0E4FD53BDE7D1A1E5469E164263EE1129D4872', 0);"
+    )?
+}
+
+pub fn open_kv_db(path: str, readonly: bool) -> SqliteDb needs { SqliteNative, std.sys.Fs } fails { SqliteError } {
+    if !readonly { ensure_parent_dir(path) }
+    let db = SqliteDb.open(path, readonly, !readonly)?
+    if !readonly { init_kv_schema(db)? }
+    db
+}
+
+pub fn kv_db_set(db: SqliteDb, ns: str, key: str, value: str) needs { SqliteNative } fails { SqliteError } {
+    let stmt = db.prepare(
+        "INSERT INTO kv(namespace, key, value, inserted_at)
+         VALUES(?1, ?2, ?3, strftime('%s', 'now'))
+         ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value, inserted_at = excluded.inserted_at"
+    )?
+    defer stmt.finalize()
+    stmt.bind_text(1i32, ns)?
+    stmt.bind_text(2i32, key)?
+    stmt.bind_text(3i32, value)?
+    let _ = stmt.step()?
+}
+
+pub fn kv_db_get(db: SqliteDb, ns: str, key: str) -> Option<str> needs { SqliteNative } fails { SqliteError } {
+    let stmt = db.prepare("SELECT value FROM kv WHERE namespace = ?1 AND key = ?2 LIMIT 1")?
+    defer stmt.finalize()
+    stmt.bind_text(1i32, ns)?
+    stmt.bind_text(2i32, key)?
+    if stmt.step()? { .Some(stmt.col_text(0i32)) } else { .None }
+}
+
+pub fn kv_db_delete(db: SqliteDb, ns: str, key: str) needs { SqliteNative } fails { SqliteError } {
+    let stmt = db.prepare("DELETE FROM kv WHERE namespace = ?1 AND key = ?2")?
+    defer stmt.finalize()
+    stmt.bind_text(1i32, ns)?
+    stmt.bind_text(2i32, key)?
+    let _ = stmt.step()?
+}
+
+pub fn kv_db_list(db: SqliteDb, ns_opt: Option<str>) -> Vec<KvEntry> needs { SqliteNative } fails { SqliteError } {
+    let sql = if ns_opt.is_some() {
+        "SELECT namespace, key, value FROM kv WHERE namespace = ?1 ORDER BY key ASC"
+    } else {
+        "SELECT namespace, key, value FROM kv ORDER BY namespace ASC, key ASC"
+    }
+    let stmt = db.prepare(sql)?
+    defer stmt.finalize()
+    if ns_opt is .Some(ns) {
+        stmt.bind_text(1i32, ns)?
+    }
+    let out: Vec<KvEntry> = []
+    while stmt.step()? {
+        out.push(KvEntry {
+            ns: stmt.col_text(0i32),
+            key: stmt.col_text(1i32),
+            value: stmt.col_text(2i32),
+        })
+    }
+    out
+}
+
+pub fn kv_db_clear(db: SqliteDb) needs { SqliteNative } fails { SqliteError } {
+    db.exec("DELETE FROM kv")?
+}
+
+priv fn store_append_kv_record(cfg: Config, ns: str, key: str, value: Option<str>) needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs } fails { SyncError } {
+    let master_key = try { load_or_create_key(cfg.key_path)? } catch {
+        CryptoError { message } => fail SyncError { message },
+    }
+    let host_id = try { resolve_host_id_fast(cfg)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    ensure_parent_dir(cfg.record_store_path)
+    let rdb = try { open_records_db(cfg.record_store_path, false)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    defer rdb.close()
+
+    let next_idx = try { store_next_idx(rdb, host_id, KV_RECORD_TAG)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    let mp = try { encode_kv_msgpack(ns, key, value)? } catch {
+        CryptoError { message } => fail SyncError { message },
+    }
+    let rec_id = uuid_v7_hyphenated()
+    let ts_ns = sys_wall_time_ns()
+    let rec = try {
+        encrypt_store_record(rec_id, next_idx, host_id, KV_RECORD_TAG, ts_ns, KV_RECORD_VERSION, mp.view_of(), master_key[0..32])?
+    } catch {
+        CryptoError { message } => fail SyncError { message },
+    }
+    try { store_insert_record(rdb, rec)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+}
+
+pub fn kv_set(cfg: Config, ns: str, key: str, value: str) needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs } fails { SyncError } {
+    store_append_kv_record(cfg, ns, key, .Some(value.clone()))?
+    let kv_path = resolve_kv_db_path(cfg)
+    let kdb = try { open_kv_db(kv_path, false)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    defer kdb.close()
+    try { kv_db_set(kdb, ns, key, value)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+}
+
+pub fn kv_get(cfg: Config, ns: str, key: str) -> Option<str> needs { SqliteNative, std.sys.Fs } fails { SyncError } {
+    let kv_path = resolve_kv_db_path(cfg)
+    let exists = try { std.sys.Fs.exists(kv_path)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return .None }
+    let kdb = try { open_kv_db(kv_path, true)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    defer kdb.close()
+    try { kv_db_get(kdb, ns, key)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+}
+
+pub fn kv_delete(cfg: Config, ns: str, key: str) needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs } fails { SyncError } {
+    store_append_kv_record(cfg, ns, key, .None)?
+    let kv_path = resolve_kv_db_path(cfg)
+    let kdb = try { open_kv_db(kv_path, false)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    defer kdb.close()
+    try { kv_db_delete(kdb, ns, key)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+}
+
+pub fn kv_list(cfg: Config, ns_opt: Option<str>) -> Vec<KvEntry> needs { SqliteNative, std.sys.Fs } fails { SyncError } {
+    let kv_path = resolve_kv_db_path(cfg)
+    let exists = try { std.sys.Fs.exists(kv_path)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return [] }
+    let kdb = try { open_kv_db(kv_path, true)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    defer kdb.close()
+    try { kv_db_list(kdb, ns_opt)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+}
+
+/// Replays all encrypted `tag = "kv"` records in `records.db` into a freshly rebuilt `kv.db`.
+/// Returns `(applied_ops, failed_records)`.
+pub fn kv_rebuild(cfg: Config) -> (u64, u64) needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs } fails { SyncError } {
+    let master_key = try { load_or_create_key(cfg.key_path)? } catch {
+        CryptoError { message } => fail SyncError { message },
+    }
+    let rdb = try { open_records_db(cfg.record_store_path, false)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    defer rdb.close()
+
+    let kv_path = resolve_kv_db_path(cfg)
+    let kdb = try { open_kv_db(kv_path, false)? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    defer kdb.close()
+
+    let recs = try { store_load_all(rdb, .Some(KV_RECORD_TAG))? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+
+    let applied: u64 = 0u64
+    let failed: u64 = 0u64
+    try { kdb.exec("BEGIN IMMEDIATE")? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    let clr_ok = try { kv_db_clear(kdb)?; true } catch { _ => false }
+    if !clr_ok {
+        let _ = try { kdb.exec("ROLLBACK")? } catch { _ => () }
+        fail SyncError { message: "failed to clear kv.db during rebuild" }
+    }
+    for r in recs {
+        let pt_opt: Option<Vec<u8>> = try { .Some(decrypt_store_record(r, master_key[0..32])?) } catch {
+            _ => { failed += 1u64; .None },
+        }
+        let .Some(pt) = pt_opt else { continue }
+        let kv_opt: Option<KvRecord> = try { .Some(decode_kv_msgpack(pt.view_of())?) } catch {
+            _ => { failed += 1u64; .None },
+        }
+        let .Some(kv_rec) = kv_opt else { continue }
+        match kv_rec.value {
+            .Some(v) => {
+                let ok = try { kv_db_set(kdb, kv_rec.ns, kv_rec.key, v)?; true } catch { _ => false }
+                if ok { applied += 1u64 } else { failed += 1u64 }
+            },
+            .None => {
+                let ok = try { kv_db_delete(kdb, kv_rec.ns, kv_rec.key)?; true } catch { _ => false }
+                if ok { applied += 1u64 } else { failed += 1u64 }
+            },
+        }
+    }
+    try { kdb.exec("COMMIT")? } catch {
+        SqliteError { message, .. } => fail SyncError { message },
+    }
+    (applied, failed)
+}
+
+// ---------- CLI entry points ----------
+
+pub fn run_kv_set(cfg: Config, ns_in: str, key: str, value_opt: Option<str>) -> u8
+    needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs, std.sys.Stdio }
+{
+    if key.len() == 0u64 {
+        std.sys.Stdio.eprintln("usage: batuin kv set -k <key> [-n <namespace>] [value]")
+        return 2u8
+    }
+    let ns = if ns_in.len() == 0u64 { "default" } else { ns_in }
+    let value: str = match value_opt {
+        .Some(v) => v,
+        .None => {
+            let bs = try { std.sys.Stdio.read_all_bytes(4096u64)? } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("batuin kv set: failed to read value from stdin")
+                    return 1u8
+                },
+            }
+            try { bs.to_str()? } catch {
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("batuin kv set: stdin is not valid UTF-8")
+                    return 1u8
+                },
+            }
+        },
+    }
+    try { kv_set(cfg, ns, key, value)? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin kv set: ${message}")
+            return 1u8
+        },
+    }
+    0u8
+}
+
+pub fn run_kv_get(cfg: Config, ns_in: str, key: str) -> u8
+    needs { SqliteNative, std.sys.Fs, std.sys.Stdio }
+{
+    if key.len() == 0u64 {
+        std.sys.Stdio.eprintln("usage: batuin kv get [-n <namespace>] <key>")
+        return 2u8
+    }
+    let ns = if ns_in.len() == 0u64 { "default" } else { ns_in }
+    let val_opt = try { kv_get(cfg, ns, key)? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin kv get: ${message}")
+            return 1u8
+        },
+    }
+    match val_opt {
+        .Some(v) => {
+            io_println(v)
+            0u8
+        },
+        .None => 1u8,
+    }
+}
+
+pub fn run_kv_delete(cfg: Config, ns_in: str, keys: [str]) -> u8
+    needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs, std.sys.Stdio }
+{
+    if keys.len() == 0u64 {
+        std.sys.Stdio.eprintln("usage: batuin kv delete [-n <namespace>] <keys...>")
+        return 2u8
+    }
+    let ns = if ns_in.len() == 0u64 { "default" } else { ns_in }
+    for i in 0u64..keys.len() {
+        try { kv_delete(cfg, ns, keys[i])? } catch {
+            SyncError { message } => {
+                std.sys.Stdio.eprintln("batuin kv delete: ${message}")
+                return 1u8
+            },
+        }
+    }
+    0u8
+}
+
+pub fn run_kv_list(cfg: Config, ns_in: str, all_namespaces: bool) -> u8
+    needs { SqliteNative, std.sys.Fs, std.sys.Stdio }
+{
+    let ns_opt: Option<str> = if all_namespaces {
+        .None
+    } else {
+        .Some(if ns_in.len() == 0u64 { "default" } else { ns_in.clone() })
+    }
+    let entries = try { kv_list(cfg, ns_opt)? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin kv list: ${message}")
+            return 1u8
+        },
+    }
+    for e in entries {
+        if all_namespaces {
+            io_println("${e.ns}.${e.key}")
+        } else {
+            io_println(e.key)
+        }
+    }
+    0u8
+}
+
+pub fn run_kv_rebuild(cfg: Config) -> u8
+    needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs, std.sys.Stdio }
+{
+    let res = try { kv_rebuild(cfg)? } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("batuin kv rebuild: ${message}")
+            return 1u8
+        },
+    }
+    let (applied, failed) = res
+    io_println("Rebuilt kv store: ${applied} operations applied (${failed} failed)")
+    if failed > 0u64 { 1u8 } else { 0u8 }
+}
+
+priv fn print_kv_help() needs { std.sys.Stdio } {
+    io_println("Get or set small key-value pairs\n")
+    io_println("Usage: batuin kv <COMMAND>\n")
+    io_println("Commands:")
+    io_println("  set      Set a key-value pair (-k <key> [-n <namespace>] [value])")
+    io_println("  get      Retrieve a saved value ([-n <namespace>] <key>)")
+    io_println("  delete   Delete one or more key-value pairs ([-n <namespace>] <keys...>)")
+    io_println("  list     List all keys in a namespace, or in all namespaces ([-n <namespace>] [-a])")
+    io_println("  rebuild  Rebuild the KV store from records.db")
+}
+
+/// CLI dispatcher for `batuin kv ...` (args[0] = program, args[1] = "kv", args[2] = subcmd).
+pub fn cmd_kv(cfg: Config, args: [str]) -> u8
+    needs { SqliteNative, SodiumNative, SysNative, std.sys.Fs, std.sys.Stdio }
+{
+    if args.len() < 3u64 || args[2] == "-h" || args[2] == "--help" || args[2] == "help" {
+        print_kv_help()
+        return if args.len() < 3u64 { 2u8 } else { 0u8 }
+    }
+    let sub = args[2]
+    if sub == "set" {
+        let key = ""
+        let ns = "default"
+        let val_opt: Option<str> = .None
+        let after_dd = false
+        let i: u64 = 3u64
+        while i < args.len() {
+            let a = args[i]
+            if !after_dd && a == "--" { after_dd = true; i += 1u64; continue }
+            if !after_dd {
+                if a == "-h" || a == "--help" {
+                    io_println("Usage: batuin kv set -k <KEY> [-n <NAMESPACE>] [VALUE]")
+                    return 0u8
+                }
+                if (a == "-k" || a == "--key") && i + 1u64 < args.len() {
+                    key = args[i + 1u64].clone()
+                    i += 2u64
+                    continue
+                }
+                if a.starts_with("--key=") {
+                    key = a[6..a.len()].clone()
+                    i += 1u64
+                    continue
+                }
+                if (a == "-n" || a == "--namespace") && i + 1u64 < args.len() {
+                    ns = args[i + 1u64].clone()
+                    i += 2u64
+                    continue
+                }
+                if a.starts_with("--namespace=") {
+                    ns = a[12..a.len()].clone()
+                    i += 1u64
+                    continue
+                }
+            }
+            if val_opt.is_none() { val_opt = .Some(a.clone()) }
+            i += 1u64
+        }
+        return run_kv_set(cfg, ns, key, val_opt)
+    }
+    if sub == "get" {
+        let ns = "default"
+        let key = ""
+        let after_dd = false
+        let i: u64 = 3u64
+        while i < args.len() {
+            let a = args[i]
+            if !after_dd && a == "--" { after_dd = true; i += 1u64; continue }
+            if !after_dd {
+                if a == "-h" || a == "--help" {
+                    io_println("Usage: batuin kv get [-n <NAMESPACE>] <KEY>")
+                    return 0u8
+                }
+                if (a == "-n" || a == "--namespace") && i + 1u64 < args.len() {
+                    ns = args[i + 1u64].clone()
+                    i += 2u64
+                    continue
+                }
+                if a.starts_with("--namespace=") {
+                    ns = a[12..a.len()].clone()
+                    i += 1u64
+                    continue
+                }
+            }
+            if key.len() == 0u64 { key = a.clone() }
+            i += 1u64
+        }
+        return run_kv_get(cfg, ns, key)
+    }
+    if sub == "delete" {
+        let ns = "default"
+        let keys: Vec<str> = []
+        let after_dd = false
+        let i: u64 = 3u64
+        while i < args.len() {
+            let a = args[i]
+            if !after_dd && a == "--" { after_dd = true; i += 1u64; continue }
+            if !after_dd {
+                if a == "-h" || a == "--help" {
+                    io_println("Usage: batuin kv delete [-n <NAMESPACE>] <KEYS...>")
+                    return 0u8
+                }
+                if (a == "-n" || a == "--namespace") && i + 1u64 < args.len() {
+                    ns = args[i + 1u64].clone()
+                    i += 2u64
+                    continue
+                }
+                if a.starts_with("--namespace=") {
+                    ns = a[12..a.len()].clone()
+                    i += 1u64
+                    continue
+                }
+            }
+            keys.push(a.clone())
+            i += 1u64
+        }
+        return run_kv_delete(cfg, ns, keys.view_of())
+    }
+    if sub == "list" {
+        let ns = "default"
+        let all_ns = false
+        let i: u64 = 3u64
+        while i < args.len() {
+            let a = args[i]
+            if a == "-h" || a == "--help" {
+                io_println("Usage: batuin kv list [-n <NAMESPACE>] [-a|--all-namespaces]")
+                return 0u8
+            }
+            if a == "-a" || a == "--all-namespaces" {
+                all_ns = true
+                i += 1u64
+                continue
+            }
+            if (a == "-n" || a == "--namespace") && i + 1u64 < args.len() {
+                ns = args[i + 1u64].clone()
+                i += 2u64
+                continue
+            }
+            if a.starts_with("--namespace=") {
+                ns = a[12..a.len()].clone()
+                i += 1u64
+                continue
+            }
+            i += 1u64
+        }
+        return run_kv_list(cfg, ns, all_ns)
+    }
+    if sub == "rebuild" {
+        return run_kv_rebuild(cfg)
+    }
+    std.sys.Stdio.eprintln("batuin kv: unknown subcommand '${sub}'")
+    2u8
+}
