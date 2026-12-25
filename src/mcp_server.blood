@@ -184,6 +184,7 @@ priv fn mcp_row_matches_filter(
         FilterMode.Global => true,
         FilterMode.Host => cur_host.len() == 0u64 || table.host_str(row) == cur_host,
         FilterMode.Session => cur_sess.len() == 0u64 || table.session_str(row) == cur_sess,
+        FilterMode.SessionPreload => cur_sess.len() == 0u64 || table.session_str(row) == cur_sess || table.timestamp(row) < compute_session_start_ts(table, cur_sess),
         FilterMode.Directory => cur_cwd.len() == 0u64 || table.cwd_str(row) == cur_cwd,
         FilterMode.Workspace => {
             if ws.len() == 0u64 { return true }

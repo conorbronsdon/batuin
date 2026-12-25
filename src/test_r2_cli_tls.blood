@@ -1,0 +1,397 @@
+/// Round 2 Track B verification suite (pure MIT clean-room, isolated `TempDir` only):
+/// - P0 #2: OpenSSL shim security hardening (fail-closed empty/NUL host, mutex-safe slots)
+/// - P1 #3: `history list --reverse` default & flag parsing parity with Atuin 18.24.5
+/// - P1 #4: `FilterMode.SessionPreload` semantics & TUI `[    SESSION+    ]` badge
+/// - P1 #5: Real `batuin update` release selection, asset matching, SHA-256 verification, atomic replace
+/// - P1 #6: Real `batuin setup` interactive prompts, toggles, idempotent RC insertion, hook & MCP install
+namespace batuin
+
+// ---------- P0 #2: OpenSSL Shim Security Hardening ----------
+
+test "r2_cli_tls: OpenSSL shim fails closed on empty host and embedded NUL host" {
+    provide { OpenSslNative } {
+        // 1. Empty host MUST fail closed immediately with negative rc and clear error message
+        let empty_host: [u8; 0] = []
+        let slot: u32 = 0u32
+        let gen: u32 = 0u32
+        let rc_empty = OpenSslNative.connect_start(3i32, empty_host[0..0], 0i32, 5000u64, mut slot, mut gen)
+        assert rc_empty < 0i32
+        assert rc_empty == -8i32
+
+        let err_buf: [u8; 256] = [0u8; 256]
+        let err_len: u64 = 0u64
+        OpenSslNative.last_error(slot, gen, mut err_buf[0..256], mut err_len)
+        let err_msg = try { std.text.from_utf8_slice(err_buf[0..err_len])? } catch { _ => "" }
+        assert err_msg.contains("empty host")
+
+        // 2. Host with embedded NUL byte MUST fail closed immediately
+        let nul_host: [u8; 12] = ['e', 'x', 'a', 'm', 'p', 'l', 'e', 0u8, '.', 'c', 'o', 'm']
+        let slot2: u32 = 0u32
+        let gen2: u32 = 0u32
+        let rc_nul = OpenSslNative.connect_start(3i32, nul_host[0..12], 0i32, 5000u64, mut slot2, mut gen2)
+        assert rc_nul < 0i32
+        assert rc_nul == -9i32
+
+        // 3. Invalid fd with non-empty host fails closed cleanly
+        let ok_host: [u8] = "api.atuin.sh"
+        let slot3: u32 = 0u32
+        let gen3: u32 = 0u32
+        let rc_badfd = OpenSslNative.connect_start(-1i32, ok_host, 0i32, 5000u64, mut slot3, mut gen3)
+        assert rc_badfd == -1i32
+
+        // 4. Closing stale/unallocated slot under mutex is a safe no-op
+        OpenSslNative.close(99u32, 0u32)
+        OpenSslNative.close(0u32, 999999u32)
+    }
+}
+
+// ---------- P1 #3: `history list --reverse` Default & Parsing Parity ----------
+
+test "r2_cli_tls: history list --reverse default and flag parsing parity with Atuin 18.24.5" {
+    provide { std.sys.Host, SqliteNative, SysNative } {
+        let cfg = Config.default()
+
+        let a_default: [str; 3] = ["batuin", "history", "list"]
+        assert parse_history_list_args(cfg, a_default[0..3]).reverse
+
+        let a_r_bare: [str; 4] = ["batuin", "history", "list", "-r"]
+        assert parse_history_list_args(cfg, a_r_bare[0..4]).reverse
+
+        let a_r_flag_next: [str; 5] = ["batuin", "history", "list", "-r", "--cmd-only"]
+        let o_flag_next = parse_history_list_args(cfg, a_r_flag_next[0..5])
+        assert o_flag_next.reverse
+        assert o_flag_next.cmd_only
+
+        let a_r_true: [str; 5] = ["batuin", "history", "list", "-r", "true"]
+        assert parse_history_list_args(cfg, a_r_true[0..5]).reverse
+
+        let a_r_false: [str; 5] = ["batuin", "history", "list", "-r", "false"]
+        assert !parse_history_list_args(cfg, a_r_false[0..5]).reverse
+
+        let a_long_false: [str; 5] = ["batuin", "history", "list", "--reverse", "false"]
+        assert !parse_history_list_args(cfg, a_long_false[0..5]).reverse
+
+        let a_long_true: [str; 5] = ["batuin", "history", "list", "--reverse", "true"]
+        assert parse_history_list_args(cfg, a_long_true[0..5]).reverse
+
+        let a_eq_false: [str; 4] = ["batuin", "history", "list", "--reverse=false"]
+        assert !parse_history_list_args(cfg, a_eq_false[0..4]).reverse
+
+        let a_eq_true: [str; 4] = ["batuin", "history", "list", "--reverse=true"]
+        assert parse_history_list_args(cfg, a_eq_true[0..4]).reverse
+
+        // End-to-end ordering test in isolated TempDir
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-hlist")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let tcfg = load_config_from_dirs(root, "${root}/config", "${root}/data")
+        ensure_parent_dir(tcfg.db_path)
+
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db(tcfg.db_path, false)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { assert false; return }
+        let cmds: [str; 3] = ["cmd_first", "cmd_second", "cmd_third"]
+        for i in 0u64..3u64 {
+            let e = HistoryEntry {
+                id: "hl_${i}",
+                timestamp: 1_750_000_000_000_000_000i64 + (i.to_i64() * 1_000_000_000i64),
+                duration: 5_000_000i64,
+                exit: 0i64,
+                command: cmds[i].clone(),
+                cwd: "/tmp",
+                session: "s1",
+                hostname: "box:u",
+                deleted_at: .None,
+                author: .Some("u"),
+                intent: .None,
+                shell: .Some("bash"),
+                author_kind: .None,
+            }
+            let _ = try { history_save(db, e)? } catch { _ => assert false }
+        }
+        db.close()
+
+        // Default (`reverse = true`): oldest-first matching Atuin 18.24.5
+        provide { std.sys.Stdio.Capture } {
+            let args_def: [str; 4] = ["batuin", "history", "list", "--cmd-only"]
+            assert cmd_history_list(tcfg, args_def[0..4]) == 0u8
+            let out_def = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => "" }
+            assert out_def == "cmd_first\ncmd_second\ncmd_third\n"
+
+            std.sys.Stdio.CaptureControl.clear_stdout()
+            let args_rf: [str; 6] = ["batuin", "history", "list", "--cmd-only", "-r", "false"]
+            assert cmd_history_list(tcfg, args_rf[0..6]) == 0u8
+            let out_rf = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => "" }
+            assert out_rf == "cmd_third\ncmd_second\ncmd_first\n"
+
+            std.sys.Stdio.CaptureControl.clear_stdout()
+            let args_eqf: [str; 5] = ["batuin", "history", "list", "--cmd-only", "--reverse=false"]
+            assert cmd_history_list(tcfg, args_eqf[0..5]) == 0u8
+            let out_eqf = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => "" }
+            assert out_eqf == "cmd_third\ncmd_second\ncmd_first\n"
+
+            std.sys.Stdio.CaptureControl.clear_stdout()
+            let args_eqt: [str; 5] = ["batuin", "history", "list", "--cmd-only", "--reverse=true"]
+            assert cmd_history_list(tcfg, args_eqt[0..5]) == 0u8
+            let out_eqt = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => "" }
+            assert out_eqt == "cmd_first\ncmd_second\ncmd_third\n"
+        }
+    }
+}
+
+// ---------- P1 #4: `FilterMode.SessionPreload` Semantics & TUI Badge ----------
+
+test "r2_cli_tls: FilterMode.SessionPreload filtering semantics and TUI badge" {
+    provide { std.sys.Host, SqliteNative, SysNative } {
+        assert parse_filter_mode("session-preload") == FilterMode.SessionPreload
+        assert parse_filter_mode("session-preload") != FilterMode.Session
+        assert parse_filter_mode("SESSION+") == FilterMode.SessionPreload
+        assert filter_mode_name(FilterMode.SessionPreload) == "SESSION+"
+        assert next_filter_mode(FilterMode.Session, true) == FilterMode.SessionPreload
+        assert next_filter_mode(FilterMode.SessionPreload, true) == FilterMode.Directory
+
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-sp")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = "${std.r#test.TempDir.path(td)}/history.db"
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db(db_path, false)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { assert false; return }
+        defer db.close()
+
+        let base: i64 = 1_750_000_000_000_000_000i64
+        let sec: i64 = 1_000_000_000i64
+        let rows: [(str, i64, str, str); 6] = [
+            ("sp1", base + 100i64 * sec, "pre_global_a", "s1"),
+            ("sp2", base + 200i64 * sec, "pre_global_b", "s1"),
+            ("sp3", base + 300i64 * sec, "cur_s2_first", "s2"),
+            ("sp4", base + 400i64 * sec, "concurrent_s1", "s1"),
+            ("sp5", base + 500i64 * sec, "cur_s2_second", "s2"),
+            ("sp6", base + 600i64 * sec, "concurrent_s3", "s3"),
+        ]
+        for i in 0u64..6u64 {
+            let (id, ts, cmd, sess) = rows[i]
+            let e = HistoryEntry {
+                id: id.clone(), timestamp: ts, duration: 10_000_000i64, exit: 0i64,
+                command: cmd.clone(), cwd: "/proj", session: sess.clone(), hostname: "box:u",
+                deleted_at: .None, author: .Some("u"), intent: .None, shell: .Some("zsh"), author_kind: .None,
+            }
+            let _ = try { history_save(db, e)? } catch { _ => assert false }
+        }
+
+        let table = try {
+            history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, false, 0u64)?
+        } catch { _ => HistoryTable.empty() }
+        assert table.rows == 6u64
+
+        // Session s2 started at t = base + 300s
+        assert compute_session_start_ts(table, "s2") == base + 300i64 * sec
+
+        let eng = SearchEngine.new()
+        // SessionPreload for s2: cur_s2_second, cur_s2_first, pre_global_b, pre_global_a (excludes concurrent_s1 & concurrent_s3!)
+        let sp_hits = eng.search_table(table, "", SearchMode.Fuzzy, FilterMode.SessionPreload, "box:u", "s2", "/proj", "", 0u64)
+        assert sp_hits.len() == 4u64
+        assert table.cmd_str(sp_hits[0].row) == "cur_s2_second"
+        assert table.cmd_str(sp_hits[1].row) == "cur_s2_first"
+        assert table.cmd_str(sp_hits[2].row) == "pre_global_b"
+        assert table.cmd_str(sp_hits[3].row) == "pre_global_a"
+
+        // Plain Session for s2: ONLY cur_s2_second and cur_s2_first
+        let sess_hits = eng.search_table(table, "", SearchMode.Fuzzy, FilterMode.Session, "box:u", "s2", "/proj", "", 0u64)
+        assert sess_hits.len() == 2u64
+
+        // Brand-new session with no entries yet preloads all 6 prior commands
+        let empty_sess_hits = eng.search_table(table, "", SearchMode.Fuzzy, FilterMode.SessionPreload, "box:u", "s_new", "/proj", "", 0u64)
+        assert empty_sess_hits.len() == 6u64
+
+        // Verify TUI renders `[    SESSION+    ]` badge for FilterMode.SessionPreload
+        let st = BatuinTuiState.new(
+            move table, "", FilterMode.SessionPreload, SearchMode.Fuzzy,
+            "box:u", "s2", "/proj", "", false, base + 700i64 * sec, 0i64, true, "return-original",
+        )
+        assert st.hits.len() == 4u64
+        let app = tui.TestApp.new<TuiMsg>(80u16, 20u16)
+        app.rt.set_theme(tui.Theme {})
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert app.contains("[    SESSION+    ]")
+    }
+}
+
+// ---------- P1 #5: Real `batuin update` Selection, SHA-256 & Atomic Replace ----------
+
+test "r2_cli_tls: update release selection, asset matching, SHA-256 verification, and atomic binary replace" {
+    provide { std.sys.Host, SodiumNative } {
+        let _ = SodiumNative.init()
+
+        // 1. API URL routing for default, --prerelease, --version, and --repo
+        assert build_update_api_url("minpeter/batuin", false, .None) == "https://api.github.com/repos/minpeter/batuin/releases/latest"
+        assert build_update_api_url("minpeter/batuin", true, .None) == "https://api.github.com/repos/minpeter/batuin/releases?per_page=30"
+        assert build_update_api_url("acme/fork", false, .Some("0.4.2")) == "https://api.github.com/repos/acme/fork/releases/tags/v0.4.2"
+        assert build_update_api_url("acme/fork", false, .Some("v0.4.2-rc.1")) == "https://api.github.com/repos/acme/fork/releases/tags/v0.4.2-rc.1"
+
+        // 2. Release JSON selection (--prerelease vs stable vs --version, skipping drafts)
+        let rj = std.bytes.Bytes.with_capacity(1024u64)
+        rj.push_str("[")
+        rj.push_str("{\"tag_name\":\"v0.9.0-draft\",\"html_url\":\"https://example.com/draft\",\"prerelease\":false,\"draft\":true,\"assets\":[]},")
+        rj.push_str("{\"tag_name\":\"v0.3.0-rc.1\",\"html_url\":\"https://example.com/rc1\",\"prerelease\":true,\"draft\":false,\"assets\":[")
+        rj.push_str("{\"name\":\"batuin-v0.3.0-rc.1-x86_64-unknown-linux-gnu.tar.gz\",\"browser_download_url\":\"https://example.com/rc1-linux.tar.gz\"}")
+        rj.push_str("]},")
+        rj.push_str("{\"tag_name\":\"v0.2.0\",\"html_url\":\"https://example.com/v0.2.0\",\"prerelease\":false,\"draft\":false,\"assets\":[")
+        rj.push_str("{\"name\":\"SHA256SUMS\",\"browser_download_url\":\"https://example.com/SHA256SUMS\"},")
+        rj.push_str("{\"name\":\"batuin-v0.2.0-aarch64-apple-darwin.tar.gz\",\"browser_download_url\":\"https://example.com/mac-arm64.tar.gz\"},")
+        rj.push_str("{\"name\":\"batuin-v0.2.0-x86_64-unknown-linux-gnu.tar.gz\",\"browser_download_url\":\"https://example.com/linux-x86_64.tar.gz\"}")
+        rj.push_str("]},")
+        rj.push_str("{\"tag_name\":\"v0.1.5\",\"html_url\":\"https://example.com/v0.1.5\",\"prerelease\":false,\"draft\":false,\"assets\":[]}")
+        rj.push_str("]")
+        let releases_json = try { rj.to_str()? } catch { _ => "[]" }
+
+        let stable_opt = select_release_for_update(releases_json, false, .None)
+        assert stable_opt.is_some()
+        if stable_opt is .Some(rel) {
+            assert rel.tag_name == "v0.2.0"
+            assert !rel.prerelease
+            let asset_opt = select_release_asset(rel.assets.view_of(), "Linux", "x86_64")
+            assert asset_opt.is_some()
+            if asset_opt is .Some(a) {
+                assert a.name == "batuin-v0.2.0-x86_64-unknown-linux-gnu.tar.gz"
+                assert a.download_url == "https://example.com/linux-x86_64.tar.gz"
+                let cs_opt = select_checksum_asset(rel.assets.view_of(), a.name)
+                assert cs_opt.is_some()
+                if cs_opt is .Some(cs) { assert cs.name == "SHA256SUMS" }
+            }
+            let mac_opt = select_release_asset(rel.assets.view_of(), "Darwin", "arm64")
+            assert mac_opt.is_some()
+            if mac_opt is .Some(ma) { assert ma.name == "batuin-v0.2.0-aarch64-apple-darwin.tar.gz" }
+        }
+
+        let pre_opt = select_release_for_update(releases_json, true, .None)
+        assert pre_opt.is_some()
+        if pre_opt is .Some(rel) {
+            assert rel.tag_name == "v0.3.0-rc.1"
+            assert rel.prerelease
+        }
+
+        let ver_opt = select_release_for_update(releases_json, false, .Some("0.1.5"))
+        assert ver_opt.is_some()
+        if ver_opt is .Some(rel) { assert rel.tag_name == "v0.1.5" }
+
+        // Draft releases must never be selected even if explicitly named
+        assert select_release_for_update(releases_json, true, .Some("0.9.0-draft")).is_none()
+
+        // 3. SHA-256 checksum parsing and verification (pass + tamper fail)
+        let payload: [u8] = "#!/bin/sh\necho batuin-v0.2.0\n"
+        let expected_hex = try { sha256_hex(payload)? } catch { _ => "" }
+        assert expected_hex.len() == 64u64
+        assert verify_sha256_hex(payload, expected_hex)
+
+        let sums_txt = "0000000000000000000000000000000000000000000000000000000000000000  other.tar.gz\n${expected_hex}  batuin-v0.2.0-x86_64-unknown-linux-gnu.tar.gz\n"
+        let parsed_sha = parse_sha256sums_for_asset(sums_txt, "batuin-v0.2.0-x86_64-unknown-linux-gnu.tar.gz")
+        assert parsed_sha == .Some(expected_hex.clone())
+
+        // Tampered payload MUST fail SHA-256 verification
+        let tampered: [u8] = "#!/bin/sh\necho batuin-v0.2.X\n"
+        assert !verify_sha256_hex(tampered, expected_hex)
+        assert !verify_sha256_hex(payload, "not-a-valid-sha256")
+
+        // 4. Atomic binary replacement in isolated TempDir
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-upd")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let dir = std.r#test.TempDir.path(td)
+        let bin_path = "${dir}/batuin"
+
+        let old_payload: [u8] = "#!/bin/sh\necho batuin-v0.1.0\n"
+        assert atomic_replace_binary(bin_path, old_payload)
+        assert atomic_replace_binary(bin_path, payload)
+
+        let read_back = try { std.sys.Fs.read_text(bin_path)? } catch { _ => "" }
+        assert read_back == "#!/bin/sh\necho batuin-v0.2.0\n"
+
+        // Verify executable permission bit (0755 -> owner exec 0o100 = 64u16)
+        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(bin_path)?) } catch { _ => .None }
+        assert st_opt.is_some()
+        if st_opt is .Some(st) {
+            assert (st.mode & 64u16) != 0u16
+        }
+
+        // Verify no leftover temporary files in dir
+        let entries = try { std.sys.Fs.list(dir)? } catch { _ => [] }
+        assert entries.len() == 1u64
+        assert entries[0].name == "batuin"
+    }
+}
+
+// ---------- P1 #6: Real `batuin setup` Toggles, Idempotent RC, Hooks & Interactive Prompt ----------
+
+test "r2_cli_tls: setup --yes toggles, idempotent rc-file insertion, hooks/mcp install, and interactive prompts" {
+    provide { std.sys.Host, DaemonNative, SqliteNative, SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-r2setup")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+
+        // Case 1: `--yes` with `--rc-file`, `--no-agent-history`, `--no-mcp`, `--no-import`
+        let cfg1 = load_config_from_dirs("${root}/h1", "${root}/h1/config", "${root}/h1/data")
+        let rc_path = "${root}/h1/.bashrc"
+        let _ = try { ensure_parent_dir(rc_path); std.sys.write_text(rc_path, "# existing bashrc\n")? } catch { _ => () }
+
+        let args1: [str; 10] = [
+            "batuin", "setup", "--yes", "--shell", "bash",
+            "--rc-file", rc_path.clone(),
+            "--no-agent-history", "--no-mcp", "--no-import",
+        ]
+        assert cmd_setup_full(cfg1, args1[0..10]) == 0u8
+        let rc_after_1 = try { std.sys.Fs.read_text(rc_path)? } catch { _ => "" }
+        assert rc_after_1.contains("# existing bashrc")
+        assert rc_after_1.contains("eval \"$$(batuin init bash)\"")
+
+        // Run a second time: MUST be idempotent (no duplicate init line!)
+        assert cmd_setup_full(cfg1, args1[0..10]) == 0u8
+        let rc_after_2 = try { std.sys.Fs.read_text(rc_path)? } catch { _ => "" }
+        assert rc_after_2 == rc_after_1
+
+        // Disabled toggles must NOT create claude hook or mcp config
+        let h1_hook_exists = try { std.sys.Fs.exists("${root}/h1/.claude/settings.json")? } catch { _ => false }
+        let h1_mcp_exists = try { std.sys.Fs.exists("${root}/h1/.claude.json")? } catch { _ => false }
+        assert !h1_hook_exists
+        assert !h1_mcp_exists
+
+        // Case 2: `--yes` with `--no-shell-history`, `--no-import`, enabling agent-history & MCP inside isolated h2
+        let cfg2 = load_config_from_dirs("${root}/h2", "${root}/h2/config", "${root}/h2/data")
+        let rc2_path = "${root}/h2/.zshrc"
+        let args2_full: [str; 9] = [
+            "batuin", "setup", "--yes", "--shell", "zsh",
+            "--rc-file", rc2_path.clone(),
+            "--no-shell-history", "--no-import",
+        ]
+        assert cmd_setup_full(cfg2, args2_full[0..9]) == 0u8
+        let rc2_exists = try { std.sys.Fs.exists(rc2_path)? } catch { _ => false }
+        assert !rc2_exists
+
+        let hook_txt = try { std.sys.Fs.read_text("${root}/h2/.claude/settings.json")? } catch { _ => "" }
+        assert hook_txt.contains("PreToolUse")
+        assert hook_txt.contains("PostToolUse")
+
+        let mcp_txt = try { std.sys.Fs.read_text("${root}/h2/.claude.json")? } catch { _ => "" }
+        assert mcp_txt.contains("\"mcpServers\"")
+        assert mcp_txt.contains("\"atuin\"")
+
+        // Case 3: Interactive TTY prompt declining all 4 choices (`n\nn\nn\nn\n`)
+        let cfg3 = load_config_from_dirs("${root}/h3", "${root}/h3/config", "${root}/h3/data")
+        let rc3_path = "${root}/h3/.bashrc"
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.set_tty(true)
+            std.sys.Stdio.Capture.feed_text("n\nn\nn\nn\n")
+            let args3: [str; 6] = ["batuin", "setup", "--shell", "bash", "--rc-file", rc3_path.clone()]
+            assert cmd_setup_full(cfg3, args3[0..6]) == 0u8
+            let prompt_out = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => "" }
+            assert prompt_out.contains("Enable shell history capture")
+        }
+        let rc3_exists = try { std.sys.Fs.exists(rc3_path)? } catch { _ => false }
+        let h3_hook_exists = try { std.sys.Fs.exists("${root}/h3/.claude/settings.json")? } catch { _ => false }
+        let h3_mcp_exists = try { std.sys.Fs.exists("${root}/h3/.claude.json")? } catch { _ => false }
+        assert !rc3_exists
+        assert !h3_hook_exists
+        assert !h3_mcp_exists
+    }
+}

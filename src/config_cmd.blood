@@ -1141,10 +1141,114 @@ priv fn shell_rc_hint(sh_name: str, bin: str) -> (str, str) {
     ("~/.zshrc", "eval \"$$(${bin} init zsh)\"")
 }
 
-pub fn cmd_setup(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+/// Resolves the concrete RC file path for `sh_name` under `home`.
+pub fn setup_rc_path_for_shell(sh_name: str, home: str) -> str {
+    if sh_name == "bash" { return "${home}/.bashrc" }
+    if sh_name == "fish" { return "${home}/.config/fish/config.fish" }
+    if sh_name == "nu" { return "${home}/.config/nushell/config.nu" }
+    if sh_name == "xonsh" { return "${home}/.xonshrc" }
+    if sh_name == "powershell" { return "${home}/.config/powershell/Microsoft.PowerShell_profile.ps1" }
+    "${home}/.zshrc"
+}
+
+/// Resolves the effective home directory for `setup` actions.
+/// When `cfg.config_dir` points to an isolated directory outside `HOME` (e.g. a `TempDir` test)
+/// and `ATUIN_CONFIG_DIR` is not explicitly set, derives the isolated parent directory so tests
+/// never mutate real `~/.bashrc` or `~/.claude/*`.
+pub fn setup_resolve_effective_home(cfg: Config) -> str needs { std.sys.Env } {
+    let env_home = std.sys.Env.var("HOME") ?? "/tmp"
+    let has_cfg_env = match std.sys.Env.var("ATUIN_CONFIG_DIR") {
+        .Some(v) => v.len() > 0u64,
+        .None => false,
+    }
+    if !has_cfg_env && cfg.config_dir.len() > 0u64 && !cfg.config_dir.starts_with(env_home) {
+        let p_opt: Option<str> = try { .Some(std.path.parent(cfg.config_dir)?) } catch { _ => .None }
+        if p_opt is .Some(p) {
+            if p.len() > 0u64 && p != "/" { return p }
+        }
+    }
+    env_home
+}
+
+/// Idempotently appends `init_line` to `rc_path` if not already present.
+/// Returns `true` if the line was added, `false` if already present or write failed.
+pub fn setup_append_rc_idempotent(rc_path: str, init_line: str) -> bool needs { std.sys.Fs } {
+    if rc_path.len() == 0u64 || init_line.len() == 0u64 { return false }
+    let existing = try { std.sys.Fs.read_text(rc_path)? } catch { _ => "" }
+    if existing.contains(init_line) { return false }
+    ensure_parent_dir(rc_path)
+    let out = std.bytes.Bytes.with_capacity(existing.len() + init_line.len() + 32u64)
+    out.push_str(existing)
+    if existing.len() > 0u64 && !existing.ends_with("\n") {
+        out.push_byte('\n')
+    }
+    out.push_str("${init_line}\n")
+    let updated = try { out.to_str()? } catch { std.Malformed { .. } => return false }
+    try {
+        std.sys.write_text(rc_path, updated)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+priv fn setup_read_stdin_line_stdio(max_bytes: u64) -> Option<str> needs { std.sys.Stdio } {
+    let cap = if max_bytes > 0u64 { max_bytes } else { 256u64 }
+    let line = std.bytes.Bytes.with_capacity(64u64)
+    let got_any = false
+    let one = std.bytes.Bytes.with_capacity(4u64)
+    while line.len() < cap {
+        one.clear()
+        let n = try { std.sys.Stdio.read_in_max(mut one, 1u64)? } catch { _ => 0u64 }
+        if n == 0u64 { break }
+        got_any = true
+        let bv = one.view_of()
+        if bv.len() == 0u64 { break }
+        let b = bv[0]
+        if b == '\n' { break }
+        if b != '\r' { line.push_byte(b) }
+    }
+    if !got_any { return .None }
+    let s = try { line.to_str()? } catch { std.Malformed { .. } => "" }
+    .Some(s)
+}
+
+/// Interactive `[Y/n]` / `[y/N]` prompt over `std.sys.Stdio`.
+pub fn setup_prompt_yes_no(prompt: str, default_yes: bool) -> bool needs { std.sys.Stdio } {
+    let hint = if default_yes { "[Y/n]" } else { "[y/N]" }
+    io_print("${prompt} ${hint} ")
+    let ans_opt = setup_read_stdin_line_stdio(128u64)
+    let .Some(raw) = ans_opt else { return default_yes }
+    let t = ascii_lower_str(raw.trim())
+    if t.len() == 0u64 { return default_yes }
+    if t == "y" || t == "yes" { return true }
+    if t == "n" || t == "no" { return false }
+    default_yes
+}
+
+pub struct SetupOptions {
+    pub bin: str,
+    pub show_help: bool,
+    pub non_interactive: bool,
+    pub shell_override: Option<str>,
+    pub rc_file_override: Option<str>,
+    pub no_shell_history: bool,
+    pub no_threads: bool,
+    pub no_agent_history: bool,
+    pub no_ctrl_r: bool,
+    pub no_up_arrow: bool,
+    pub no_mcp: bool,
+    pub no_import: bool,
+    pub sync_opt: Option<str>,
+    pub sync_addr_opt: Option<str>,
+}
+
+pub fn parse_setup_args(args: [str]) -> SetupOptions {
     let bin = if args.len() > 0u64 { resolve_cli_bin_name(args[0]) } else { "batuin" }
+    let show_help = false
     let non_interactive = false
     let shell_override: Option<str> = .None
+    let rc_file_override: Option<str> = .None
     let no_shell_history = false
     let no_threads = false
     let no_agent_history = false
@@ -1158,10 +1262,7 @@ pub fn cmd_setup(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SysNative
     let i: u64 = 2u64
     while i < args.len() {
         let a = args[i]
-        if a == "-h" || a == "--help" {
-            io_println("Usage: ${bin} setup [--shell <zsh|bash|fish|nu|xonsh|powershell>] [--non-interactive] [--sync-address <URL>] [--sync <off|cloud|URL>] [--no-ctrl-r] [--no-up-arrow] [--no-shell-history] [--no-import]")
-            return 0u8
-        }
+        if a == "-h" || a == "--help" { show_help = true; i += 1u64; continue }
         if a == "--yes" || a == "-y" || a == "--non-interactive" { non_interactive = true; i += 1u64; continue }
         if a == "--no-shell-history" { no_shell_history = true; i += 1u64; continue }
         if a == "--no-threads" { no_threads = true; i += 1u64; continue }
@@ -1177,6 +1278,16 @@ pub fn cmd_setup(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SysNative
         }
         if a.starts_with("--shell=") {
             shell_override = .Some(a[8..a.len()].clone())
+            i += 1u64
+            continue
+        }
+        if a == "--rc-file" && i + 1u64 < args.len() {
+            rc_file_override = .Some(args[i + 1u64].clone())
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--rc-file=") {
+            rc_file_override = .Some(a[10..a.len()].clone())
             i += 1u64
             continue
         }
@@ -1203,6 +1314,88 @@ pub fn cmd_setup(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SysNative
         i += 1u64
     }
 
+    SetupOptions {
+        bin,
+        show_help,
+        non_interactive,
+        shell_override,
+        rc_file_override,
+        no_shell_history,
+        no_threads,
+        no_agent_history,
+        no_ctrl_r,
+        no_up_arrow,
+        no_mcp,
+        no_import,
+        sync_opt,
+        sync_addr_opt,
+    }
+}
+
+priv fn print_setup_help(bin: str) needs { std.sys.Stdio } {
+    io_println("Usage: ${bin} setup [--yes|-y|--non-interactive] [--shell <zsh|bash|fish|nu|xonsh|powershell>] [--rc-file <PATH>] [--sync-address <URL>] [--sync <off|cloud|URL>] [--no-ctrl-r] [--no-up-arrow] [--no-shell-history] [--no-agent-history] [--no-threads] [--no-mcp] [--no-import]")
+}
+
+priv struct SetupCoreResult {
+    pub rc_code: u8,
+    pub detected_shell: str,
+    pub eff_home: str,
+    pub target_rc: str,
+    pub init_line: str,
+    pub rc_updated: bool,
+    pub no_shell_history: bool,
+    pub no_threads: bool,
+    pub no_agent_history: bool,
+    pub no_mcp: bool,
+    pub no_import: bool,
+    pub non_interactive: bool,
+    pub config_file: str,
+    pub cfg_state: str,
+    pub db_count: i64,
+    pub key_exists: bool,
+    pub eff_sync_addr: str,
+    pub no_ctrl_r: bool,
+    pub no_up_arrow: bool,
+}
+
+priv fn setup_run_core(cfg: Config, opts: SetupOptions) -> SetupCoreResult
+    needs { SqliteNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+{
+    let no_shell_history = opts.no_shell_history
+    let no_threads = opts.no_threads
+    let no_agent_history = opts.no_agent_history
+    let no_mcp = opts.no_mcp
+    let no_import = opts.no_import
+
+    let detected_shell = match opts.shell_override {
+        .Some(s) => normalize_setup_shell(s),
+        .None => normalize_setup_shell(std.sys.Env.var("SHELL") ?? "zsh"),
+    }
+
+    // Interactive prompts when neither `--yes`/`-y`/`--non-interactive` is set and stdin is a TTY
+    if !opts.non_interactive && std.sys.Stdio.is_tty(0i32) {
+        if !no_shell_history {
+            if !setup_prompt_yes_no("Enable shell history capture (${detected_shell})?", true) {
+                no_shell_history = true
+            }
+        }
+        if !no_agent_history {
+            if !setup_prompt_yes_no("Enable agent history & hook capture?", true) {
+                no_agent_history = true
+            }
+        }
+        if !no_mcp {
+            if !setup_prompt_yes_no("Install MCP server for AI agents?", true) {
+                no_mcp = true
+            }
+        }
+        if !no_import {
+            if !setup_prompt_yes_no("Import existing shell history?", true) {
+                no_import = true
+            }
+        }
+    }
+
     // 1. Initialize config.toml with default_config_toml() if missing (never overwriting existing comments/settings)
     let config_file = "${cfg.config_dir}/config.toml"
     ensure_parent_dir(config_file)
@@ -1211,18 +1404,24 @@ pub fn cmd_setup(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SysNative
     if !cfg_existed {
         let wrote = try { std.sys.write_text(config_file, default_config_toml())?; true } catch { _ => false }
         if !wrote {
-            std.sys.Stdio.eprintln("${bin} setup: failed to initialize ${config_file}")
-            return 1u8
+            std.sys.Stdio.eprintln("${opts.bin} setup: failed to initialize ${config_file}")
+            return SetupCoreResult {
+                rc_code: 1u8, detected_shell, eff_home: "", target_rc: "", init_line: "",
+                rc_updated: false, no_shell_history, no_threads, no_agent_history, no_mcp, no_import,
+                non_interactive: opts.non_interactive, config_file, cfg_state, db_count: 0i64,
+                key_exists: false, eff_sync_addr: cfg.sync_address.clone(),
+                no_ctrl_r: opts.no_ctrl_r, no_up_arrow: opts.no_up_arrow,
+            }
         }
     }
 
-    if no_ctrl_r { let _ = config_file_set_raw(config_file, "bind_ctrl_r", "false") }
-    if no_up_arrow { let _ = config_file_set_raw(config_file, "bind_up_arrow", "false") }
-    if no_threads { let _ = config_file_set_raw(config_file, "threads.enabled", "false") }
-    if sync_addr_opt is .Some(url) {
+    if opts.no_ctrl_r { let _ = config_file_set_raw(config_file, "bind_ctrl_r", "false") }
+    if opts.no_up_arrow { let _ = config_file_set_raw(config_file, "bind_up_arrow", "false") }
+    if no_threads { let _ = config_file_set_raw(config_file, "threads.capture", "false") }
+    if opts.sync_addr_opt is .Some(url) {
         let _ = config_file_set_raw(config_file, "sync_address", escape_toml_string(url))
     }
-    if sync_opt is .Some(st) {
+    if opts.sync_opt is .Some(st) {
         if st == "off" {
             let _ = config_file_set_raw(config_file, "auto_sync", "false")
         } else if st == "cloud" {
@@ -1236,7 +1435,6 @@ pub fn cmd_setup(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SysNative
 
     // 2. Verify/initialize history.db & enforce 0600 permissions on key/session files
     ensure_parent_dir(cfg.db_path)
-    let db_status = "ready"
     let db_count: i64 = 0i64
     let db_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, false)?) } catch { _ => .None }
     match db_opt {
@@ -1245,8 +1443,14 @@ pub fn cmd_setup(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SysNative
             db.close()
         },
         .None => {
-            std.sys.Stdio.eprintln("${bin} setup: failed to open/initialize ${cfg.db_path}")
-            return 1u8
+            std.sys.Stdio.eprintln("${opts.bin} setup: failed to open/initialize ${cfg.db_path}")
+            return SetupCoreResult {
+                rc_code: 1u8, detected_shell, eff_home: "", target_rc: "", init_line: "",
+                rc_updated: false, no_shell_history, no_threads, no_agent_history, no_mcp, no_import,
+                non_interactive: opts.non_interactive, config_file, cfg_state, db_count: 0i64,
+                key_exists: false, eff_sync_addr: cfg.sync_address.clone(),
+                no_ctrl_r: opts.no_ctrl_r, no_up_arrow: opts.no_up_arrow,
+            }
         },
     }
 
@@ -1255,56 +1459,218 @@ pub fn cmd_setup(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SysNative
     let sess_exists = try { std.sys.Fs.exists(cfg.session_path)? } catch { _ => false }
     if sess_exists { sys_chmod_0600(cfg.session_path) }
 
-    // 3. Detect target shell and print exact setup guidance
-    let detected_shell = match shell_override {
-        .Some(s) => normalize_setup_shell(s),
-        .None => normalize_setup_shell(std.sys.Env.var("SHELL") ?? "zsh"),
+    // 3. Shell history RC idempotent insertion
+    let eff_home = setup_resolve_effective_home(cfg)
+    let (_hint_rc, init_line) = shell_rc_hint(detected_shell, opts.bin)
+    let target_rc = match opts.rc_file_override {
+        .Some(p) => p.clone(),
+        .None => setup_rc_path_for_shell(detected_shell, eff_home),
     }
-    let (rc_file, init_line) = shell_rc_hint(detected_shell, bin)
-    let eff_sync_addr = sync_addr_opt ?? cfg.sync_address
-
-    let sh_status = if no_shell_history { "disabled" } else { "enabled (${detected_shell})" }
-    let kr_status = if no_ctrl_r { "off" } else { "on" }
-    let ua_status = if no_up_arrow { "off" } else { "on" }
-    let th_status = if no_threads { "off" } else { "available" }
-    let ah_status = if no_agent_history { "off" } else { "available" }
-    let mcp_status = if no_mcp { "off" } else { "available" }
-    let key_status = if key_exists { "present (0600 verified)" } else { "not created yet (created on register/login/key)" }
-
-    io_println("${bin} setup complete (${if non_interactive { "non-interactive" } else { "guided" }}).")
-    io_println("  Config file:   ${config_file} (${cfg_state})")
-    io_println("  History DB:    ${cfg.db_path} (${db_status}, ${db_count} entries)")
-    io_println("  Key hygiene:   ${cfg.key_path} (${key_status})")
-    io_println("  Sync server:   ${eff_sync_addr}")
-    io_println("  Shell history: ${sh_status}")
-    io_println("  Keybindings:   ctrl-r=${kr_status}, up-arrow=${ua_status}")
-    io_println("  Threads/MCP:   threads=${th_status}, agent-history=${ah_status}, mcp=${mcp_status}")
+    let rc_updated = false
     if !no_shell_history {
-        io_println("\n1. Enable shell hooks in ${rc_file}:")
-        io_println("   ${init_line}")
+        rc_updated = setup_append_rc_idempotent(target_rc, init_line)
     }
-    if !no_import {
-        io_println("\n2. Import existing shell history:")
-        io_println("   ${bin} import auto")
+
+    let eff_sync_addr = match opts.sync_addr_opt {
+        .Some(u) => u.clone(),
+        .None => cfg.sync_address.clone(),
     }
-    io_println("\n3. Optional Sync v2 account setup (${eff_sync_addr}):")
-    io_println("   ${bin} account register -u <USERNAME> -e <EMAIL>")
-    io_println("   ${bin} account login -u <USERNAME>")
+    SetupCoreResult {
+        rc_code: 0u8,
+        detected_shell,
+        eff_home,
+        target_rc,
+        init_line,
+        rc_updated,
+        no_shell_history,
+        no_threads,
+        no_agent_history,
+        no_mcp,
+        no_import,
+        non_interactive: opts.non_interactive,
+        config_file,
+        cfg_state,
+        db_count,
+        key_exists,
+        eff_sync_addr,
+        no_ctrl_r: opts.no_ctrl_r,
+        no_up_arrow: opts.no_up_arrow,
+    }
+}
+
+priv fn setup_print_summary(
+    cfg: Config,
+    bin: str,
+    res: SetupCoreResult,
+    import_note: str,
+    agent_note: str,
+    mcp_note: str,
+) needs { std.sys.Stdio } {
+    let sh_status = if res.no_shell_history {
+        "disabled"
+    } else if res.rc_updated {
+        "installed (${res.detected_shell} -> ${res.target_rc})"
+    } else {
+        "already configured (${res.detected_shell} -> ${res.target_rc})"
+    }
+    let kr_status = if res.no_ctrl_r { "off" } else { "on" }
+    let ua_status = if res.no_up_arrow { "off" } else { "on" }
+    let th_status = if res.no_threads { "off" } else { "enabled" }
+    let key_status = if res.key_exists { "present (0600 verified)" } else { "not created yet (created on register/login/key)" }
+
+    io_println("${bin} setup complete (${if res.non_interactive { "non-interactive" } else { "guided" }}).")
+    io_println("  Config file:   ${res.config_file} (${res.cfg_state})")
+    io_println("  History DB:    ${cfg.db_path} (ready, ${res.db_count} entries)")
+    io_println("  Key hygiene:   ${cfg.key_path} (${key_status})")
+    io_println("  Sync server:   ${res.eff_sync_addr}")
+    io_println("  Shell history: ${sh_status}")
+    io_println("  Import:        ${import_note}")
+    io_println("  Keybindings:   ctrl-r=${kr_status}, up-arrow=${ua_status}")
+    io_println("  Threads/MCP:   threads=${th_status}, agent-history=${agent_note}, mcp=${mcp_note}")
+    if !res.no_shell_history {
+        io_println("\nShell hook line in ${res.target_rc}:")
+        io_println("  ${res.init_line}")
+    }
+    io_println("\nOptional Sync v2 account setup (${res.eff_sync_addr}):")
+    io_println("  ${bin} account register -u <USERNAME> -e <EMAIL>")
+    io_println("  ${bin} account login -u <USERNAME>")
+}
+
+/// Core setup entry point (compatible with minimal service capability sets).
+/// Initializes config.toml, history.db, key hygiene, interactive prompts, and idempotent shell RC hook.
+pub fn cmd_setup(cfg: Config, args: [str]) -> u8 needs { SqliteNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let opts = parse_setup_args(args)
+    if opts.show_help {
+        print_setup_help(opts.bin)
+        return 0u8
+    }
+    let res = setup_run_core(cfg, opts)
+    if res.rc_code != 0u8 { return res.rc_code }
+    let imp_note = if res.no_import { "disabled" } else { "available (${opts.bin} import auto)" }
+    let ah_note = if res.no_agent_history { "disabled" } else { "available (${opts.bin} hook install claude-code)" }
+    let mcp_note = if res.no_mcp { "disabled" } else { "available (${opts.bin} mcp install)" }
+    setup_print_summary(cfg, opts.bin, res, imp_note, ah_note, mcp_note)
     0u8
 }
 
-// ---------- `batuin update` (Real OpenSSL HTTPS GitHub Releases check) ----------
+/// Full CLI `batuin setup` implementation: performs config/DB init, idempotent shell RC insertion,
+/// shell history import (`cmd_import_entry`), agent hook install + thread import (`cmd_hook` + `threads_import_from_home`),
+/// and MCP server installation (`cmd_mcp`).
+pub fn cmd_setup_full(cfg: Config, args: [str]) -> u8
+    needs { DaemonNative, SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio }
+{
+    let opts = parse_setup_args(args)
+    if opts.show_help {
+        print_setup_help(opts.bin)
+        return 0u8
+    }
+    let res = setup_run_core(cfg, opts)
+    if res.rc_code != 0u8 { return res.rc_code }
+
+    let import_note = "disabled"
+    let agent_note = "disabled"
+    let mcp_note = "disabled"
+
+    // Pin HOME to `res.eff_home` so isolated TempDir runs never touch real user dotfiles
+    let base_patch = std.sys.EnvPatch.new()
+    let home_patch = try { base_patch.set("HOME", res.eff_home)? } catch { _ => std.sys.EnvPatch.new() }
+    provide { std.sys.Env.Overlay(move home_patch) } {
+        // 4. Import existing shell history
+        if !res.no_import {
+            let imp_args: [str; 3] = [opts.bin.clone(), "import", "auto"]
+            let irc = cmd_import_entry(cfg, imp_args[0..3])
+            import_note = if irc == 0u8 { "imported (auto)" } else { "skipped (no source history found)" }
+        }
+
+        // 5. Agent history: install Claude Code hook + import agent threads
+        if !res.no_agent_history {
+            let hook_args: [str; 4] = [opts.bin.clone(), "hook", "install", "claude-code"]
+            let hrc = cmd_hook(cfg, hook_args[0..4])
+            let t_imported: u64 = 0u64
+            if !res.no_threads {
+                let tdb_path = resolve_threads_db_path(cfg)
+                let tdb_opt: Option<SqliteDb> = try { .Some(open_threads_db(tdb_path, false)?) } catch { _ => .None }
+                if tdb_opt is .Some(tdb) {
+                    let rep_opt: Option<ThreadImportReport> = try {
+                        .Some(threads_import_from_home(tdb, res.eff_home, .None, sys_host_user())?)
+                    } catch { _ => .None }
+                    if rep_opt is .Some(rep) { t_imported = rep.threads_touched }
+                    tdb.close()
+                }
+            }
+            agent_note = if hrc == 0u8 {
+                "installed (claude-code hook, ${t_imported} threads imported)"
+            } else {
+                "hook install failed"
+            }
+        }
+
+        // 6. MCP server installation
+        if !res.no_mcp {
+            let mcp_args: [str; 3] = [opts.bin.clone(), "mcp", "install"]
+            let mrc = cmd_mcp(cfg, mcp_args[0..3])
+            mcp_note = if mrc == 0u8 { "installed (claude-code)" } else { "install failed" }
+        }
+    }
+
+    // Refresh history count after potential import
+    let db_opt2: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, true)?) } catch { _ => .None }
+    if db_opt2 is .Some(db2) {
+        res.db_count = try { history_count(db2)? } catch { _ => res.db_count }
+        db2.close()
+    }
+
+    setup_print_summary(cfg, opts.bin, res, import_note, agent_note, mcp_note)
+    0u8
+}
+
+// ---------- `batuin update` (Real OpenSSL HTTPS GitHub Releases updater) ----------
+
+priv fn ascii_lower_str(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32u8) } else { out.push_byte(c) }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub struct ReleaseAsset {
+    pub name: str,
+    pub download_url: str,
+}
 
 pub struct ReleaseInfo {
     pub tag_name: str,
     pub html_url: str,
+    pub prerelease: bool = false,
+    pub draft: bool = false,
+    pub assets: Vec<ReleaseAsset> = [],
 }
 
-/// Parses GitHub Releases API JSON (`/repos/<owner>/<repo>/releases/latest`)
-/// extracting `tag_name` and `html_url`.
-pub fn parse_github_release_json(body: str) -> Option<ReleaseInfo> {
-    let val_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(body)?) } catch { _ => .None }
-    let .Some(v) = val_opt else { return .None }
+priv fn clone_release_asset(a: ReleaseAsset) -> ReleaseAsset {
+    ReleaseAsset {
+        name: a.name.clone(),
+        download_url: a.download_url.clone(),
+    }
+}
+
+priv fn clone_release_info(r: ReleaseInfo) -> ReleaseInfo {
+    let assets_copy: Vec<ReleaseAsset> = []
+    for i in 0u64..r.assets.len() {
+        assets_copy.push(clone_release_asset(r.assets[i]))
+    }
+    ReleaseInfo {
+        tag_name: r.tag_name.clone(),
+        html_url: r.html_url.clone(),
+        prerelease: r.prerelease,
+        draft: r.draft,
+        assets: assets_copy,
+    }
+}
+
+priv fn parse_github_release_value(v: std.json.Value) -> Option<ReleaseInfo> {
     let tag_opt: Option<str> = match v.get_view("tag_name") {
         .Some(tv) => tv.as_str(),
         .None => .None,
@@ -1316,7 +1682,291 @@ pub fn parse_github_release_json(body: str) -> Option<ReleaseInfo> {
         .Some(uv) => uv.as_str() ?? "https://github.com/minpeter/batuin/releases",
         .None => "https://github.com/minpeter/batuin/releases",
     }
-    .Some(ReleaseInfo { tag_name: tag_t.clone(), html_url: url.clone() })
+    let prerelease = match v.get_view("prerelease") {
+        .Some(pv) => pv.as_bool() ?? false,
+        .None => false,
+    }
+    let draft = match v.get_view("draft") {
+        .Some(dv) => dv.as_bool() ?? false,
+        .None => false,
+    }
+    let assets: Vec<ReleaseAsset> = []
+    if v.get_view("assets") is .Some(av) {
+        if av is std.json.Value.List { items } {
+            for i in 0u64..items.len() {
+                let item = items.get(i)
+                let aname = match item.get_view("name") { .Some(nv) => nv.as_str() ?? "", .None => "" }
+                let aurl = match item.get_view("browser_download_url") { .Some(dv) => dv.as_str() ?? "", .None => "" }
+                if aname.len() > 0u64 && aurl.len() > 0u64 {
+                    assets.push(ReleaseAsset { name: aname, download_url: aurl })
+                }
+            }
+        }
+    }
+    .Some(ReleaseInfo {
+        tag_name: tag_t.clone(),
+        html_url: url.clone(),
+        prerelease,
+        draft,
+        assets,
+    })
+}
+
+/// Parses GitHub Releases API JSON (`/repos/<owner>/<repo>/releases/latest` or `/tags/<tag>`)
+/// extracting `tag_name`, `html_url`, `prerelease`, `draft`, and `assets`.
+pub fn parse_github_release_json(body: str) -> Option<ReleaseInfo> {
+    let val_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(body)?) } catch { _ => .None }
+    let .Some(v) = val_opt else { return .None }
+    parse_github_release_value(v)
+}
+
+/// Parses GitHub Releases list JSON (`/repos/<owner>/<repo>/releases`).
+pub fn parse_github_releases_list_json(body: str) -> Vec<ReleaseInfo> {
+    let out: Vec<ReleaseInfo> = []
+    let val_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(body)?) } catch { _ => .None }
+    let .Some(v) = val_opt else { return out }
+    if v is std.json.Value.List { items } {
+        for i in 0u64..items.len() {
+            if parse_github_release_value(items.get(i)) is .Some(rel) {
+                out.push(rel)
+            }
+        }
+    } else if parse_github_release_value(v) is .Some(single) {
+        out.push(single)
+    }
+    out
+}
+
+priv fn strip_leading_v(ver: str) -> str {
+    let t = ver.trim()
+    if t.starts_with("v") || t.starts_with("V") { return t[1..t.len()].clone() }
+    t.clone()
+}
+
+/// Selects the target release from GitHub Releases API JSON (single object or array)
+/// honoring `--prerelease` and `--version <VER>`, always skipping draft releases.
+pub fn select_release_for_update(releases_json: str, prerelease: bool, target_ver: Option<str>) -> Option<ReleaseInfo> {
+    let list = parse_github_releases_list_json(releases_json)
+    if list.len() == 0u64 { return .None }
+
+    if target_ver is .Some(want_raw) {
+        let want_norm = ascii_lower_str(strip_leading_v(want_raw))
+        for i in 0u64..list.len() {
+            let r = list[i]
+            if r.draft { continue }
+            if ascii_lower_str(strip_leading_v(r.tag_name)) == want_norm {
+                return .Some(clone_release_info(r))
+            }
+        }
+        return .None
+    }
+
+    let best: Option<ReleaseInfo> = .None
+    for i in 0u64..list.len() {
+        let r = list[i]
+        if r.draft { continue }
+        if !prerelease && r.prerelease { continue }
+        match best {
+            .None => { best = .Some(clone_release_info(r)) },
+            .Some(cur) => {
+                if compare_semver(r.tag_name, cur.tag_name) > 0i32 {
+                    best = .Some(clone_release_info(r))
+                }
+            },
+        }
+    }
+    best
+}
+
+/// Builds the GitHub Releases API URL for `repo`, `prerelease`, and optional `target_ver`.
+pub fn build_update_api_url(repo: str, prerelease: bool, target_ver: Option<str>) -> str {
+    if target_ver is .Some(ver) {
+        let v = ver.trim()
+        let tag = if v.starts_with("v") || v.starts_with("V") { v.clone() } else { "v${v}" }
+        return "https://api.github.com/repos/${repo}/releases/tags/${tag}"
+    }
+    if prerelease {
+        return "https://api.github.com/repos/${repo}/releases?per_page=30"
+    }
+    "https://api.github.com/repos/${repo}/releases/latest"
+}
+
+priv fn is_checksum_or_sig_name(lower: str) -> bool {
+    lower.contains("sha256") || lower.contains("checksum")
+        || lower.ends_with(".sig") || lower.ends_with(".asc")
+        || lower.ends_with(".txt") || lower.ends_with(".json")
+        || lower.ends_with(".sbom") || lower.ends_with(".minisig")
+}
+
+/// Selects the best matching release asset for `(os_name, arch)` (e.g., `linux`, `x86_64`).
+pub fn select_release_asset(assets: [ReleaseAsset], os_name: str, arch: str) -> Option<ReleaseAsset> {
+    let os_l = ascii_lower_str(os_name)
+    let arch_l = ascii_lower_str(arch)
+    let want_linux = os_l.contains("linux")
+    let want_macos = os_l.contains("darwin") || os_l.contains("macos")
+    let want_x86_64 = arch_l == "x86_64" || arch_l == "amd64"
+    let want_arm64 = arch_l == "aarch64" || arch_l == "arm64"
+
+    let best: Option<ReleaseAsset> = .None
+    let best_score: i64 = -1i64
+    for i in 0u64..assets.len() {
+        let a = assets[i]
+        let n = ascii_lower_str(a.name)
+        if is_checksum_or_sig_name(n) { continue }
+
+        let os_ok = if want_linux {
+            n.contains("linux")
+        } else if want_macos {
+            n.contains("darwin") || n.contains("macos") || n.contains("apple")
+        } else {
+            n.contains(os_l)
+        }
+        if !os_ok { continue }
+
+        let arch_ok = if want_x86_64 {
+            n.contains("x86_64") || n.contains("amd64")
+        } else if want_arm64 {
+            n.contains("aarch64") || n.contains("arm64")
+        } else {
+            n.contains(arch_l)
+        }
+        if !arch_ok { continue }
+
+        let score: i64 = 10i64
+        if n.starts_with("batuin") { score += 5i64 }
+        if n.ends_with(".tar.gz") || n.ends_with(".tgz") {
+            score += 4i64
+        } else if !n.ends_with(".zip") && !n.ends_with(".deb") && !n.ends_with(".rpm") {
+            // Raw executable binary
+            score += 6i64
+        }
+        if n.contains("gnu") || n.contains("musl") { score += 2i64 }
+        if score > best_score {
+            best_score = score
+            best = .Some(clone_release_asset(a))
+        }
+    }
+    best
+}
+
+/// Finds a matching checksum asset (`<asset>.sha256`, `SHA256SUMS`, `checksums.txt`, etc.).
+pub fn select_checksum_asset(assets: [ReleaseAsset], asset_name: str) -> Option<ReleaseAsset> {
+    let target_l = ascii_lower_str(asset_name)
+    let fallback: Option<ReleaseAsset> = .None
+    for i in 0u64..assets.len() {
+        let a = assets[i]
+        let n = ascii_lower_str(a.name)
+        if n == "${target_l}.sha256" || n == "${target_l}.sha256sum" {
+            return .Some(clone_release_asset(a))
+        }
+        if fallback.is_none() && (n == "sha256sums" || n == "sha256sums.txt" || n == "checksums.txt" || n.contains("sha256")) {
+            fallback = .Some(clone_release_asset(a))
+        }
+    }
+    fallback
+}
+
+priv fn is_valid_hex64(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() != 64u64 { return false }
+    for i in 0u64..64u64 {
+        let c = b[i]
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !ok { return false }
+    }
+    true
+}
+
+/// Extracts the expected 64-char hex SHA-256 digest for `asset_name` from a `SHA256SUMS` or `.sha256` file.
+pub fn parse_sha256sums_for_asset(sums_text: str, asset_name: str) -> Option<str> {
+    let lines = sums_text.split("\n")
+    let bare_hash: Option<str> = .None
+    let non_empty_lines: u64 = 0u64
+    for i in 0u64..lines.len() {
+        let line = lines[i].trim()
+        if line.len() == 0u64 || line.starts_with("#") { continue }
+        non_empty_lines += 1u64
+        if is_valid_hex64(line) {
+            bare_hash = .Some(ascii_lower_str(line.clone()))
+            continue
+        }
+        if line.len() > 64u64 {
+            let hash_part = line[0..64].clone()
+            if is_valid_hex64(hash_part) {
+                let rest = line[64..line.len()].trim()
+                if rest.starts_with("*") { rest = rest[1..rest.len()].trim() }
+                let fname = doctor_basename(rest)
+                if rest == asset_name || fname == asset_name {
+                    return .Some(ascii_lower_str(hash_part))
+                }
+            }
+        }
+    }
+    if non_empty_lines == 1u64 { return bare_hash }
+    .None
+}
+
+priv fn hex_nibble(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+/// Computes lowercase hex SHA-256 of `data` using `libsodium` C FFI (`batuin_sodium_sha256`).
+pub fn sha256_hex(data: [u8]) -> str needs { SodiumNative } fails { CryptoError } {
+    let digest = sodium_sha256(data)?
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0u64..32u64 {
+        let b = digest[i]
+        out.push_byte(hex_nibble((b >> 4u8) & 0x0fu8))
+        out.push_byte(hex_nibble(b & 0x0fu8))
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+/// Verifies that `data`'s SHA-256 (computed via `libsodium`) matches `expected_hex` in constant time.
+pub fn verify_sha256_hex(data: [u8], expected_hex: str) -> bool needs { SodiumNative } {
+    let exp = ascii_lower_str(expected_hex.trim())
+    if !is_valid_hex64(exp) { return false }
+    let actual_opt: Option<str> = try { .Some(sha256_hex(data)?) } catch { _ => .None }
+    let .Some(actual) = actual_opt else { return false }
+    let ab: [u8] = actual
+    let eb: [u8] = exp
+    if ab.len() != 64u64 || eb.len() != 64u64 { return false }
+    sodium_eq_ct(ab, eb)
+}
+
+/// Atomically replaces `target_path` with `payload`:
+/// creates a temp file in `target_path`'s directory, writes all bytes, applies `chmod 0755`,
+/// fsyncs, closes, and atomically `rename()`s onto `target_path`.
+pub fn atomic_replace_binary(target_path: str, payload: [u8]) -> bool needs { std.sys.Fs } {
+    if target_path.len() == 0u64 || payload.len() == 0u64 { return false }
+    ensure_parent_dir(target_path)
+    let af_opt: Option<std.sys.AtomicFile> = try {
+        .Some(std.sys.AtomicFile.create(target_path, 493u32)?)
+    } catch { _ => .None }
+    let .Some(af) = af_opt else { return false }
+    let wrote = try {
+        af.write_all(payload)?
+        true
+    } catch { _ => false }
+    if !wrote {
+        std.sys.AtomicFile.abort(move af)
+        return false
+    }
+    let (tmp_os, fd) = std.sys.AtomicFile.into_parts(move af)
+    let _ = try { std.sys.set_file_mode(fd, 493u32)? } catch { _ => () }
+    let _ = try { std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)? } catch { _ => () }
+    let closed = try { std.sys.Fs.close(move fd)?; true } catch { _ => false }
+    if !closed {
+        let _ = try { std.sys.Fs.remove_os(tmp_os)? } catch { _ => () }
+        return false
+    }
+    let target_os = std.path.OsPath.from_str(target_path)
+    let renamed = try { std.sys.Fs.rename_os(tmp_os, target_os)?; true } catch { _ => false }
+    if !renamed {
+        let _ = try { std.sys.Fs.remove_os(tmp_os)? } catch { _ => () }
+        return false
+    }
+    true
 }
 
 priv fn parse_semver_parts(ver: str) -> (u64, u64, u64, bool) {
@@ -1353,55 +2003,165 @@ pub fn compare_semver(a: str, b: str) -> i32 {
     0i32
 }
 
-priv fn fetch_github_latest_release(url: str) -> HttpReply
+priv struct HttpBytesReply {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+priv fn fetch_https_bytes_follow_redirects(
+    start_url: str,
+    accept: str,
+    max_body_bytes: u64,
+    max_redirects: u64,
+) -> HttpBytesReply
     needs { OpenSslNative, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
     fails { SyncError }
 {
-    let req = http.ClientRequest.new(http.Method.Get, url)
-    req = try { req.with_header("User-Agent", "batuin/${BATUIN_VERSION}")? } catch {
-        _ => fail SyncError { message: "failed to set User-Agent header" },
-    }
-    req = try { req.with_header("Accept", "application/vnd.github+json")? } catch {
-        _ => fail SyncError { message: "failed to set Accept header" },
-    }
-    let scfg = http.StreamConfig {
-        allow_http: false,
-        allow_private_ips: false,
-        max_body_bytes: Option.Some(2_097_152u64),
-    }
-    let cap = http.TlsIssuer.next()
-    provide {
-        OpenSslTls(cap),
-        http.DnsLookup,
-    } {
-        let stream = try {
-            http.HttpStream.open(req, scfg)?
-        } catch {
-            e => fail SyncError { message: "HTTPS request failed: ${e}" },
+    let cur_url = start_url.clone()
+    let cur_accept = accept.clone()
+    let hop: u64 = 0u64
+    while hop <= max_redirects {
+        if !cur_url.starts_with("https://") {
+            fail SyncError { message: "refusing non-HTTPS URL: ${cur_url}" }
         }
-        defer http.HttpStream.close(move stream)
-        let status = stream.status()
-        let body = try {
-            stream.read_all_text()?
-        } catch {
-            e => fail SyncError { message: "failed to read response body: ${e}" },
+        let req = http.ClientRequest.new(http.Method.Get, cur_url)
+        req = try { req.with_header("User-Agent", "batuin/${BATUIN_VERSION}")? } catch {
+            _ => fail SyncError { message: "failed to set User-Agent header" },
         }
-        HttpReply { status, body }
+        req = try { req.with_header("Accept", cur_accept)? } catch {
+            _ => fail SyncError { message: "failed to set Accept header" },
+        }
+        let scfg = http.StreamConfig {
+            allow_http: false,
+            allow_private_ips: false,
+            max_body_bytes: Option.Some(max_body_bytes),
+        }
+        let cap = http.TlsIssuer.next()
+        let next_loc: Option<str> = .None
+        let reply_opt: Option<HttpBytesReply> = .None
+        provide {
+            OpenSslTls(cap),
+            http.DnsLookup,
+        } {
+            let stream = try {
+                http.HttpStream.open(req, scfg)?
+            } catch {
+                e => fail SyncError { message: "HTTPS request failed: ${e}" },
+            }
+            defer http.HttpStream.close(move stream)
+            let status = stream.status()
+            if status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16 {
+                let loc_opt: Option<str> = match stream.header("location") {
+                    .Some(v) => .Some(v),
+                    .None => stream.header("Location"),
+                }
+                let .Some(loc) = loc_opt else {
+                    fail SyncError { message: "HTTP ${status} redirect missing Location header" }
+                }
+                next_loc = .Some(loc)
+            } else {
+                let body = try {
+                    stream.read_all_bytes()?
+                } catch {
+                    e => fail SyncError { message: "failed to read response body: ${e}" },
+                }
+                reply_opt = .Some(HttpBytesReply { status, body })
+            }
+        }
+        if reply_opt is .Some(r) { return r }
+        if next_loc is .Some(loc) {
+            cur_url = loc
+            cur_accept = "*/*"
+            hop += 1u64
+            continue
+        }
+        break
     }
+    fail SyncError { message: "too many HTTPS redirects" }
+}
+
+priv fn fetch_github_release_text(url: str) -> HttpReply
+    needs { OpenSslNative, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns }
+    fails { SyncError }
+{
+    let rep = fetch_https_bytes_follow_redirects(url, "application/vnd.github+json", 4_194_304u64, 5u64)?
+    let text = try { std.text.from_utf8(rep.body)? } catch { std.Malformed { .. } => "" }
+    HttpReply { status: rep.status, body: text }
+}
+
+priv fn find_binary_in_dir(dir: str, bin_name: str, depth: u64) -> Option<str> needs { std.sys.Fs } {
+    if depth > 4u64 { return .None }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch { _ => .None }
+    let .Some(entries) = entries_opt else { return .None }
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        let full = "${dir}/${e.name}"
+        if e.kind == std.sys.FileKind.File && (e.name == bin_name || e.name == "batuin") {
+            return .Some(full)
+        }
+    }
+    for i in 0u64..entries.len() {
+        let e = entries[i]
+        if e.kind == std.sys.FileKind.Dir {
+            let sub = find_binary_in_dir("${dir}/${e.name}", bin_name, depth + 1u64)
+            if sub.is_some() { return sub }
+        }
+    }
+    .None
+}
+
+priv fn extract_binary_from_tar_gz(archive_bytes: [u8], target_dir: str, bin_name: str) -> Option<Vec<u8>>
+    needs { std.sys.Fs, std.sys.Process, SysNative }
+{
+    let stamp = sys_wall_time_ns()
+    let stage = "${target_dir}/.batuin-update-${stamp}"
+    let ok_dir = try { std.sys.Fs.make_dir_all(stage)?; true } catch { _ => false }
+    if !ok_dir { return .None }
+    let archive_path = "${stage}/release.tar.gz"
+    let buf: Vec<u8> = Vec.with_capacity(archive_bytes.len())
+    for i in 0u64..archive_bytes.len() { buf.push(archive_bytes[i]) }
+    let wrote = try { std.sys.Fs.write(archive_path, buf)?; true } catch { _ => false }
+    if !wrote {
+        let _ = try { std.sys.Fs.remove_tree(stage)? } catch { _ => () }
+        return .None
+    }
+    let cmd = std.sys.command("tar")
+    std.sys.arg(mut cmd, "-xzf")
+    std.sys.arg(mut cmd, archive_path)
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, stage)
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Capture
+    let res_opt: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(cmd)?) } catch { _ => .None }
+    let out_bytes: Option<Vec<u8>> = .None
+    if res_opt is .Some(res) {
+        let tar_ok = match res.status {
+            std.sys.Exit.Code { code } => code == 0u8,
+            _ => false,
+        }
+        if tar_ok {
+            if find_binary_in_dir(stage, bin_name, 0u64) is .Some(bin_path) {
+                out_bytes = try { .Some(std.sys.Fs.read(bin_path)?) } catch { _ => .None }
+            }
+        }
+    }
+    let _ = try { std.sys.Fs.remove_tree(stage)? } catch { _ => () }
+    out_bytes
 }
 
 pub fn cmd_update(args: [str]) -> u8
-    needs { OpenSslNative, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Stdio }
+    needs { DaemonNative, OpenSslNative, SodiumNative, SysNative, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Stdio }
 {
     let bin = if args.len() > 0u64 { resolve_cli_bin_name(args[0]) } else { "batuin" }
     let check_only = false
     let prerelease = false
     let target_ver: Option<str> = .None
+    let repo = "minpeter/batuin"
     let i: u64 = 2u64
     while i < args.len() {
         let a = args[i]
         if a == "-h" || a == "--help" {
-            io_println("Usage: ${bin} update [--check|--dry-run] [--prerelease] [--version <VER>]")
+            io_println("Usage: ${bin} update [--check|--dry-run] [--prerelease] [--version <VER>] [--repo <OWNER/REPO>]")
             return 0u8
         }
         if a == "--check" || a == "--dry-run" { check_only = true; i += 1u64; continue }
@@ -1416,18 +2176,28 @@ pub fn cmd_update(args: [str]) -> u8
             i += 1u64
             continue
         }
+        if a == "--repo" && i + 1u64 < args.len() {
+            repo = args[i + 1u64].clone()
+            i += 2u64
+            continue
+        }
+        if a.starts_with("--repo=") {
+            repo = a[7..a.len()].clone()
+            i += 1u64
+            continue
+        }
         i += 1u64
     }
 
     let channel = if prerelease { "prerelease" } else { "stable" }
-    let release_api = "https://api.github.com/repos/minpeter/batuin/releases/latest"
-    io_println("batuin ${BATUIN_VERSION} (channel: ${channel})")
+    let release_api = build_update_api_url(repo, prerelease, target_ver)
+    io_println("batuin ${BATUIN_VERSION} (channel: ${channel}, repo: ${repo})")
     if target_ver is .Some(v) {
         io_println("Requested version: ${v}")
     }
 
     let reply = try {
-        fetch_github_latest_release(release_api)?
+        fetch_github_release_text(release_api)?
     } catch {
         SyncError { message } => {
             std.sys.Stdio.eprintln("${bin} update: unable to reach GitHub releases (${message})")
@@ -1435,8 +2205,15 @@ pub fn cmd_update(args: [str]) -> u8
         },
     }
 
+    // If `--version` tag lookup returned 404 (e.g. tag without leading `v`), fall back to scanning releases list
+    if reply.status == 404u16 && target_ver.is_some() {
+        let list_url = "https://api.github.com/repos/${repo}/releases?per_page=30"
+        let fallback_opt: Option<HttpReply> = try { .Some(fetch_github_release_text(list_url)?) } catch { _ => .None }
+        if fallback_opt is .Some(fr) { reply = fr }
+    }
+
     if reply.status == 404u16 {
-        io_println("No published releases found at https://github.com/minpeter/batuin/releases (HTTP 404).")
+        io_println("No published releases found at https://github.com/${repo}/releases (HTTP 404).")
         io_println("Current build: batuin ${BATUIN_VERSION} (up to date for source build; rebuild with `blood build`).")
         return 0u8
     }
@@ -1445,25 +2222,100 @@ pub fn cmd_update(args: [str]) -> u8
         return 1u8
     }
 
-    let .Some(rel) = parse_github_release_json(reply.body) else {
-        std.sys.Stdio.eprintln("${bin} update: unexpected response payload from GitHub releases API")
+    let .Some(rel) = select_release_for_update(reply.body, prerelease, target_ver) else {
+        if target_ver is .Some(v) {
+            std.sys.Stdio.eprintln("${bin} update: release version '${v}' not found in ${repo}")
+        } else {
+            std.sys.Stdio.eprintln("${bin} update: no eligible release found in ${repo}")
+        }
         return 1u8
     }
 
     let cmp = compare_semver(BATUIN_VERSION, rel.tag_name)
-    if cmp < 0i32 {
-        io_println("Update available: ${BATUIN_VERSION} -> ${rel.tag_name}")
-        io_println("Release URL: ${rel.html_url}")
-        if check_only {
-            io_println("Run `${bin} update` or download the release from ${rel.html_url} to upgrade.")
-        } else {
-            io_println("To upgrade:")
-            io_println("  1. Download release ${rel.tag_name} from ${rel.html_url}")
-            io_println("  2. Or update from source: git pull && blood build --release")
-        }
+    if target_ver.is_none() && cmp >= 0i32 {
+        io_println("Up to date: batuin ${BATUIN_VERSION} (latest release: ${rel.tag_name}, ${rel.html_url})")
         return 0u8
     }
 
-    io_println("Up to date: batuin ${BATUIN_VERSION} (latest release: ${rel.tag_name}, ${rel.html_url})")
+    io_println("Update available: ${BATUIN_VERSION} -> ${rel.tag_name}")
+    io_println("Release URL: ${rel.html_url}")
+
+    let os_name = doctor_run_uname("-s")
+    let arch = doctor_run_uname("-m")
+    let asset_opt = select_release_asset(rel.assets.view_of(), os_name, arch)
+
+    if check_only {
+        if asset_opt is .Some(asset) {
+            io_println("Matched asset (${os_name}/${arch}): ${asset.name}")
+            io_println("Download URL: ${asset.download_url}")
+        }
+        io_println("Check-only mode (--check): no files were downloaded or modified.")
+        return 0u8
+    }
+
+    let .Some(asset) = asset_opt else {
+        std.sys.Stdio.eprintln("${bin} update: release ${rel.tag_name} has no matching asset for ${os_name}/${arch}")
+        return 1u8
+    }
+
+    io_println("Downloading ${asset.name} ...")
+    let dl = try {
+        fetch_https_bytes_follow_redirects(asset.download_url, "application/octet-stream", 134_217_728u64, 5u64)?
+    } catch {
+        SyncError { message } => {
+            std.sys.Stdio.eprintln("${bin} update: download failed (${message})")
+            return 1u8
+        },
+    }
+    if dl.status < 200u16 || dl.status >= 300u16 || dl.body.len() == 0u64 {
+        std.sys.Stdio.eprintln("${bin} update: asset download returned HTTP ${dl.status} (${dl.body.len()} bytes)")
+        return 1u8
+    }
+
+    // Verify SHA-256 checksum if a checksum asset is published alongside the release
+    if select_checksum_asset(rel.assets.view_of(), asset.name) is .Some(cs_asset) {
+        let cs_dl = try {
+            fetch_https_bytes_follow_redirects(cs_asset.download_url, "text/plain", 1_048_576u64, 5u64)?
+        } catch {
+            SyncError { message } => {
+                std.sys.Stdio.eprintln("${bin} update: failed to download checksum asset ${cs_asset.name} (${message})")
+                return 1u8
+            },
+        }
+        if cs_dl.status < 200u16 || cs_dl.status >= 300u16 {
+            std.sys.Stdio.eprintln("${bin} update: checksum asset download returned HTTP ${cs_dl.status}")
+            return 1u8
+        }
+        let sums_txt = try { std.text.from_utf8(cs_dl.body)? } catch { std.Malformed { .. } => "" }
+        let .Some(expected_sha) = parse_sha256sums_for_asset(sums_txt, asset.name) else {
+            std.sys.Stdio.eprintln("${bin} update: checksum asset ${cs_asset.name} missing entry for ${asset.name}")
+            return 1u8
+        }
+        if !verify_sha256_hex(dl.body.view_of(), expected_sha) {
+            std.sys.Stdio.eprintln("${bin} update: SHA-256 checksum mismatch for ${asset.name} (aborting!)")
+            return 1u8
+        }
+        io_println("Verified SHA-256 (${expected_sha})")
+    }
+
+    let target_exe = daemon_self_exe_path()
+    let target_dir = try { std.path.parent(target_exe)? } catch { _ => "." }
+    let asset_lower = ascii_lower_str(asset.name)
+    let bin_bytes: Vec<u8> = if asset_lower.ends_with(".tar.gz") || asset_lower.ends_with(".tgz") {
+        let .Some(extracted) = extract_binary_from_tar_gz(dl.body.view_of(), target_dir, bin) else {
+            std.sys.Stdio.eprintln("${bin} update: failed to extract binary from ${asset.name}")
+            return 1u8
+        }
+        extracted
+    } else {
+        dl.body
+    }
+
+    if !atomic_replace_binary(target_exe, bin_bytes.view_of()) {
+        std.sys.Stdio.eprintln("${bin} update: failed to atomically replace ${target_exe}")
+        return 1u8
+    }
+
+    io_println("Updated ${target_exe} to ${rel.tag_name}")
     0u8
 }
