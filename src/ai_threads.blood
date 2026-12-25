@@ -151,8 +151,16 @@ priv fn ait_ascii_lower(s: str) -> str {
 
 pub fn normalize_harness_name(h: str) -> str {
     let l = ait_ascii_lower(h.trim())
-    if l == "claude" { return "claude-code" }
+    if l == "claude" || l == "claude_code" { return "claude-code" }
+    if l == "kiro-cli" || l == "kiro_cli" { return "kiro" }
+    if l == "github-copilot" || l == "gh-copilot" { return "copilot" }
+    if l == "oh-my-pi" { return "omp" }
     l
+}
+
+/// Canonical list of all 9 supported AI coding-agent harnesses for `batuin resume --in`.
+pub fn supported_resume_harnesses() -> Vec<str> {
+    ["claude-code", "codex", "opencode", "pi", "amp", "omp", "copilot", "grok", "kiro"]
 }
 
 priv fn ait_read_thread_row(s: SqliteStmt) -> ThreadSummary needs { SqliteNative } {
@@ -864,27 +872,94 @@ pub fn build_resume_argv(t: ThreadSummary, target_harness_opt: Option<str>, fork
         .Some(th) => normalize_harness_name(th),
         .None => normalize_harness_name(t.harness),
     }
+    let sid = t.session_id.trim()
     if h == "claude-code" {
-        let argv: Vec<str> = ["claude", "--resume", t.session_id.clone()]
+        let argv: Vec<str> = if sid.len() > 0u64 {
+            ["claude", "--resume", sid.clone()]
+        } else {
+            ["claude", "--continue"]
+        }
         if fork { argv.push("--fork-session") }
         return argv
     }
     if h == "codex" {
-        return ["codex", "resume", t.session_id.clone()]
+        if sid.len() == 0u64 {
+            return ["codex", "resume", "--last"]
+        }
+        if fork {
+            return ["codex", "fork", sid.clone()]
+        }
+        return ["codex", "resume", sid.clone()]
     }
     if h == "opencode" {
-        return ["opencode", "--session", t.session_id.clone()]
+        let argv: Vec<str> = if sid.len() > 0u64 {
+            ["opencode", "--session", sid.clone()]
+        } else {
+            ["opencode", "--continue"]
+        }
+        if fork { argv.push("--fork") }
+        return argv
     }
     if h == "pi" {
-        return ["pi", "--session", t.session_id.clone()]
-    }
-    if h == "grok" {
-        return ["grok", "--resume", t.session_id.clone()]
+        let argv: Vec<str> = if sid.len() > 0u64 {
+            ["pi", "--session", sid.clone()]
+        } else {
+            ["pi", "--continue"]
+        }
+        if fork { argv.push("--fork") }
+        return argv
     }
     if h == "amp" {
-        return ["amp", "threads", "continue", t.session_id.clone()]
+        if sid.len() == 0u64 {
+            return ["amp", "threads", "continue"]
+        }
+        if fork {
+            return ["amp", "threads", "fork", sid.clone()]
+        }
+        return ["amp", "threads", "continue", sid.clone()]
     }
-    [h, "--resume", t.session_id.clone()]
+    if h == "omp" {
+        let argv: Vec<str> = if sid.len() > 0u64 {
+            ["omp", "--session", sid.clone()]
+        } else {
+            ["omp", "--continue"]
+        }
+        if fork { argv.push("--fork") }
+        return argv
+    }
+    if h == "copilot" {
+        if sid.len() == 0u64 {
+            return ["copilot", "--continue"]
+        }
+        let argv: Vec<str> = ["copilot", "--resume", sid.clone()]
+        if fork { argv.push("--fork") }
+        return argv
+    }
+    if h == "grok" {
+        let argv: Vec<str> = if sid.len() > 0u64 {
+            ["grok", "--resume", sid.clone()]
+        } else {
+            ["grok", "--continue"]
+        }
+        if fork { argv.push("--fork") }
+        return argv
+    }
+    if h == "kiro" {
+        let argv: Vec<str> = if sid.len() > 0u64 {
+            ["kiro-cli", "chat", "--resume", sid.clone()]
+        } else {
+            ["kiro-cli", "chat", "--resume"]
+        }
+        if fork { argv.push("--fork") }
+        return argv
+    }
+    let fallback: Vec<str> = if sid.len() > 0u64 {
+        [h, "--resume", sid.clone()]
+    } else {
+        [h, "--continue"]
+    }
+    if fork { fallback.push("--fork") }
+    fallback
 }
 
 pub fn build_resume_command(t: ThreadSummary, target_harness_opt: Option<str>, fork: bool) -> str {
@@ -1071,10 +1146,22 @@ priv fn ait_extract_flexible_content(val: std.json.Value) -> (str, Vec<str>) {
                 continue
             }
             let btype = match blk.get_view("type") { .Some(v) => v.as_str() ?? "", .None => "" }
-            if btype == "tool_use" || btype == "function_call" || btype == "tool_call" {
+            if btype == "tool_use" || btype == "function_call" || btype == "tool_call" || btype == "toolCall" {
                 let tn = match blk.get_view("name") { .Some(v) => v.as_str() ?? "tool", .None => "tool" }
                 tools.push(tn)
-            } else if btype == "tool_result" || btype == "function_call_output" {
+            } else if btype == "tool" {
+                let tn = match blk.get_view("tool") { .Some(v) => v.as_str() ?? "tool", .None => "tool" }
+                tools.push(tn)
+                if blk.get_view("state") is .Some(stv) {
+                    if stv.get_view("output") is .Some(ov) {
+                        let out_s = ov.as_str() ?? ""
+                        if out_s.len() > 0u64 {
+                            if text_buf.len() > 0u64 { text_buf.push_byte('\n') }
+                            text_buf.push_str(out_s)
+                        }
+                    }
+                }
+            } else if btype == "tool_result" || btype == "function_call_output" || btype == "toolResult" {
                 let out_s = match blk.get_view("content") {
                     .Some(v) => v.as_str() ?? "",
                     .None => match blk.get_view("output") { .Some(v2) => v2.as_str() ?? "", .None => "" },
@@ -1413,11 +1500,12 @@ priv fn ait_import_generic_session_file(
         }
     }
 
-    // JSONL stream fallback
+    // JSONL stream fallback (handles generic JSONL, pi/omp v3 `type:"message"`, copilot `events.jsonl`, and grok `tool_calls`)
     let line_idx: u64 = 0u64
     let cur_cwd = ""
     let cur_branch = ""
     let cur_title = ""
+    let cur_model = ""
     for line in raw.split("\n") {
         line_idx += 1u64
         let tr = line.trim()
@@ -1440,23 +1528,125 @@ priv fn ait_import_generic_session_file(
             let t = v.as_str() ?? ""
             if t.len() > 0u64 { cur_title = t }
         }
-        let role = match root.get_view("role") { .Some(v) => v.as_str() ?? "", .None => "" }
-        if role.len() == 0u64 { continue }
+        if root.get_view("model") is .Some(v) {
+            let m = v.as_str() ?? ""
+            if m.len() > 0u64 { cur_model = m }
+        }
+
+        let rtype = match root.get_view("type") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if rtype == "session" || rtype == "session_meta" {
+            if root.get_view("id") is .Some(v) {
+                let s = v.as_str() ?? ""
+                if s.len() > 0u64 { cur_sid = s }
+            }
+            continue
+        }
+        if rtype == "session.start" {
+            if root.get_view("data") is .Some(dv) {
+                if dv.get_view("sessionId") is .Some(v) {
+                    let s = v.as_str() ?? ""
+                    if s.len() > 0u64 { cur_sid = s }
+                }
+                if dv.get_view("cwd") is .Some(v) {
+                    let c = v.as_str() ?? ""
+                    if c.len() > 0u64 { cur_cwd = c }
+                }
+                if dv.get_view("branch") is .Some(v) {
+                    let b = v.as_str() ?? ""
+                    if b.len() > 0u64 { cur_branch = b }
+                }
+                if dv.get_view("model") is .Some(v) {
+                    let m = v.as_str() ?? ""
+                    if m.len() > 0u64 { cur_model = m }
+                }
+                if dv.get_view("title") is .Some(v) {
+                    let t = v.as_str() ?? ""
+                    if t.len() > 0u64 { cur_title = t }
+                }
+            }
+            continue
+        }
+
+        let role = ""
         let ts_s = match root.get_view("timestamp") {
             .Some(v) => v.as_str() ?? "",
             .None => match root.get_view("time") { .Some(v2) => v2.as_str() ?? "", .None => "" },
         }
-        let model = match root.get_view("model") { .Some(v) => v.as_str() ?? "", .None => "" }
+        let model = cur_model.clone()
         let mid = match root.get_view("id") { .Some(v) => v.as_str() ?? "${harness}_l${line_idx}", .None => "${harness}_l${line_idx}" }
         let text = ""
         let tools: Vec<str> = []
-        if root.get_view("content") is .Some(cv) {
-            let (t, ts) = ait_extract_flexible_content(cv)
-            text = t
-            tools = ts
-        } else if root.get_view("text") is .Some(tv) {
-            text = tv.as_str() ?? ""
+
+        if rtype == "user.message" || rtype == "assistant.message" || rtype == "tool.execution_complete" {
+            if root.get_view("data") is .Some(dv) {
+                if rtype == "user.message" {
+                    role = "user"
+                    text = match dv.get_view("content") { .Some(v) => v.as_str() ?? "", .None => "" }
+                } else if rtype == "assistant.message" {
+                    role = "assistant"
+                    text = match dv.get_view("content") { .Some(v) => v.as_str() ?? "", .None => "" }
+                    if dv.get_view("model") is .Some(mv) {
+                        let ms = mv.as_str() ?? ""
+                        if ms.len() > 0u64 { model = ms }
+                    }
+                    if dv.get_view("toolRequests") is .Some(trv) {
+                        if trv is std.json.Value.List { items } {
+                            for k in 0u64..items.len() {
+                                let it = items.get(k)
+                                let tn = match it.get_view("name") { .Some(v) => v.as_str() ?? "tool", .None => "tool" }
+                                tools.push(tn)
+                            }
+                        }
+                    }
+                } else {
+                    role = "tool"
+                    if dv.get_view("result") is .Some(rv) {
+                        text = match rv.get_view("content") { .Some(v) => v.as_str() ?? "", .None => "" }
+                    }
+                }
+            }
+        } else if rtype == "message" && root.get_view("message").is_some() {
+            if root.get_view("message") is .Some(mv) {
+                let mrole = match mv.get_view("role") { .Some(v) => v.as_str() ?? "", .None => "" }
+                role = if mrole == "toolResult" { "tool" } else { mrole }
+                if mv.get_view("model") is .Some(modv) {
+                    let ms = modv.as_str() ?? ""
+                    if ms.len() > 0u64 { model = ms }
+                }
+                if mv.get_view("content") is .Some(cv) {
+                    let (t, ts) = ait_extract_flexible_content(cv)
+                    text = t
+                    tools = ts
+                }
+            }
+        } else {
+            role = match root.get_view("role") { .Some(v) => v.as_str() ?? "", .None => "" }
+            if root.get_view("model") is .Some(modv) {
+                let ms = modv.as_str() ?? ""
+                if ms.len() > 0u64 { model = ms }
+            }
+            if root.get_view("content") is .Some(cv) {
+                let (t, ts) = ait_extract_flexible_content(cv)
+                text = t
+                tools = ts
+            } else if root.get_view("text") is .Some(tv) {
+                text = tv.as_str() ?? ""
+            }
+            if root.get_view("tool_calls") is .Some(tcv) {
+                if tcv is std.json.Value.List { items } {
+                    for k in 0u64..items.len() {
+                        let it = items.get(k)
+                        let tn = match it.get_view("function") {
+                            .Some(fv) => match fv.get_view("name") { .Some(nv) => nv.as_str() ?? "tool", .None => "tool" },
+                            .None => match it.get_view("name") { .Some(nv) => nv.as_str() ?? "tool", .None => "tool" },
+                        }
+                        tools.push(tn)
+                    }
+                }
+            }
         }
+
+        if role.len() == 0u64 { continue }
         if text.len() == 0u64 && tools.len() == 0u64 { continue }
         let canon = ait_build_canonical_msg_json(
             mid, "", role, ts_s, cur_cwd, cur_branch, model, "", cur_title, text, tools.view_of(),
@@ -1677,6 +1867,398 @@ priv fn ait_sanitize_path_slug(s: str) -> str {
     if res.len() == 0u64 { "project" } else { res }
 }
 
+pub struct ExportBlock {
+    pub kind: str,
+    pub text: str,
+    pub tool_id: str,
+    pub tool_name: str,
+    pub input_json: str,
+    pub is_error: bool,
+}
+
+priv fn ait_format_iso_utc(ts_ns: i64) -> str {
+    let raw = format_timestamp_ns(ts_ns, 0i64)
+    let b: [u8] = raw
+    let out = std.bytes.Bytes.with_capacity(b.len() + 2u64)
+    for i in 0u64..b.len() {
+        if b[i] == ' ' { out.push_byte('T') } else { out.push_byte(b[i]) }
+    }
+    out.push_byte('Z')
+    try { out.to_str()? } catch { std.Malformed { .. } => "1970-01-01T00:00:00Z" }
+}
+
+priv fn ait_json_val_to_obj_str(v: std.json.Value) -> str {
+    match v {
+        std.json.Value.Str { value } => {
+            let tr = value.trim()
+            if tr.starts_with("{") && tr.ends_with("}") {
+                let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(tr)?) } catch { _ => .None }
+                if parsed.is_some() { return tr.clone() }
+            }
+            let out = std.bytes.Bytes.with_capacity(value.len() + 16u64)
+            out.push_str("{\"raw\":")
+            std.json.push_str(mut out, value)
+            out.push_byte('}')
+            try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+        },
+        std.json.Value.Object { .. } => {
+            let out = std.bytes.Bytes.with_capacity(128u64)
+            json_value_write(mut out, v)
+            try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+        },
+        _ => "{}",
+    }
+}
+
+priv fn ait_parse_message_blocks(m: ThreadMessage) -> Vec<ExportBlock> {
+    let blocks: Vec<ExportBlock> = []
+    let tool_idx: u64 = 0u64
+    let root_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(m.raw_json)?) } catch { _ => .None }
+    if root_opt is .Some(root) {
+        let content_opt = root.get_view("content")
+        if content_opt.is_none() {
+            if root.get_view("message") is .Some(mv) {
+                content_opt = mv.get_view("content")
+            }
+        }
+        if content_opt is .Some(cv) {
+            if cv.as_str() is .Some(plain) {
+                if plain.len() > 0u64 {
+                    blocks.push(ExportBlock {
+                        kind: if m.role == "tool" { "tool_result" } else { "text" },
+                        text: plain.clone(),
+                        tool_id: "call_${m.seq}_0",
+                        tool_name: "",
+                        input_json: "{}",
+                        is_error: false,
+                    })
+                }
+            } else if cv is std.json.Value.List { items } {
+                for i in 0u64..items.len() {
+                    let blk = items.get(i)
+                    let btype = match blk.get_view("type") { .Some(v) => v.as_str() ?? "", .None => "" }
+                    if btype == "text" || btype == "input_text" || btype == "output_text" || btype == "summary" || btype == "error" {
+                        let ts = match blk.get_view("text") { .Some(v) => v.as_str() ?? "", .None => "" }
+                        if ts.len() > 0u64 {
+                            blocks.push(ExportBlock {
+                                kind: "text",
+                                text: ts,
+                                tool_id: "",
+                                tool_name: "",
+                                input_json: "{}",
+                                is_error: btype == "error",
+                            })
+                        }
+                    } else if btype == "reasoning" || btype == "thinking" {
+                        let ts = match blk.get_view("text") {
+                            .Some(v) => v.as_str() ?? "",
+                            .None => match blk.get_view("thinking") { .Some(v2) => v2.as_str() ?? "", .None => "" },
+                        }
+                        if ts.len() > 0u64 {
+                            blocks.push(ExportBlock {
+                                kind: "reasoning",
+                                text: ts,
+                                tool_id: "",
+                                tool_name: "",
+                                input_json: "{}",
+                                is_error: false,
+                            })
+                        }
+                    } else if btype == "tool_use" || btype == "function_call" || btype == "tool_call" || btype == "toolCall" {
+                        let tid = match blk.get_view("id") {
+                            .Some(v) => v.as_str() ?? "",
+                            .None => match blk.get_view("call_id") {
+                                .Some(v2) => v2.as_str() ?? "",
+                                .None => match blk.get_view("toolUseId") { .Some(v3) => v3.as_str() ?? "", .None => "" },
+                            },
+                        }
+                        let eff_tid = if tid.len() > 0u64 { tid } else { "call_${m.seq}_${tool_idx}" }
+                        let tname = match blk.get_view("name") { .Some(v) => v.as_str() ?? "tool", .None => "tool" }
+                        let in_j = match blk.get_view("input") {
+                            .Some(iv) => ait_json_val_to_obj_str(iv),
+                            .None => match blk.get_view("arguments") {
+                                .Some(av) => ait_json_val_to_obj_str(av),
+                                .None => "{}",
+                            },
+                        }
+                        blocks.push(ExportBlock {
+                            kind: "tool_use",
+                            text: "",
+                            tool_id: eff_tid,
+                            tool_name: tname,
+                            input_json: in_j,
+                            is_error: false,
+                        })
+                        tool_idx += 1u64
+                    } else if btype == "tool_result" || btype == "function_call_output" || btype == "toolResult" {
+                        let tid = match blk.get_view("tool_use_id") {
+                            .Some(v) => v.as_str() ?? "",
+                            .None => match blk.get_view("call_id") {
+                                .Some(v2) => v2.as_str() ?? "",
+                                .None => match blk.get_view("toolUseId") {
+                                    .Some(v3) => v3.as_str() ?? "",
+                                    .None => match blk.get_view("id") { .Some(v4) => v4.as_str() ?? "", .None => "" },
+                                },
+                            },
+                        }
+                        let eff_tid = if tid.len() > 0u64 { tid } else { "call_${m.seq}_${tool_idx}" }
+                        let out_s = match blk.get_view("output") {
+                            .Some(v) => v.as_str() ?? "",
+                            .None => match blk.get_view("content") { .Some(v2) => v2.as_str() ?? "", .None => "" },
+                        }
+                        let is_err = match blk.get_view("is_error") {
+                            .Some(std.json.Value.Bool { value }) => value,
+                            _ => false,
+                        }
+                        blocks.push(ExportBlock {
+                            kind: "tool_result",
+                            text: out_s,
+                            tool_id: eff_tid,
+                            tool_name: "",
+                            input_json: "{}",
+                            is_error: is_err,
+                        })
+                        tool_idx += 1u64
+                    }
+                }
+            }
+        }
+    }
+
+    // Ensure tool_names from DB column are never lost even when raw_json lacked tool_use blocks
+    let has_tool_use = false
+    for blk in blocks {
+        if blk.kind == "tool_use" { has_tool_use = true; break }
+    }
+    if !has_tool_use && m.tool_names.len() > 0u64 {
+        for tn in m.tool_names.split(",") {
+            let tr = tn.trim()
+            if tr.len() > 0u64 {
+                blocks.push(ExportBlock {
+                    kind: "tool_use",
+                    text: "",
+                    tool_id: "call_${m.seq}_${tool_idx}",
+                    tool_name: tr.clone(),
+                    input_json: "{}",
+                    is_error: false,
+                })
+                tool_idx += 1u64
+            }
+        }
+    }
+
+    // Ensure text_content is never lost
+    if blocks.len() == 0u64 && m.text_content.len() > 0u64 {
+        blocks.push(ExportBlock {
+            kind: if m.role == "tool" { "tool_result" } else { "text" },
+            text: m.text_content.clone(),
+            tool_id: "call_${m.seq}_0",
+            tool_name: "",
+            input_json: "{}",
+            is_error: false,
+        })
+    }
+    blocks
+}
+
+priv fn ait_build_canonical_blocks_json(
+    msg_id: str,
+    parent_id: str,
+    role: str,
+    ts_str: str,
+    cwd: str,
+    branch: str,
+    model: str,
+    provider: str,
+    title: str,
+    blocks: [ExportBlock],
+) -> str {
+    let out = std.bytes.Bytes.with_capacity(512u64)
+    out.push_str("{\"v\":1")
+    if msg_id.len() > 0u64 {
+        out.push_str(",\"id\":")
+        std.json.push_str(mut out, msg_id)
+    }
+    if parent_id.len() > 0u64 {
+        out.push_str(",\"parent\":")
+        std.json.push_str(mut out, parent_id)
+    }
+    out.push_str(",\"role\":")
+    std.json.push_str(mut out, role)
+    if ts_str.len() > 0u64 {
+        out.push_str(",\"time\":")
+        std.json.push_str(mut out, ts_str)
+    }
+    if cwd.len() > 0u64 {
+        out.push_str(",\"cwd\":")
+        std.json.push_str(mut out, cwd)
+    }
+    if branch.len() > 0u64 {
+        out.push_str(",\"branch\":")
+        std.json.push_str(mut out, branch)
+    }
+    if model.len() > 0u64 {
+        out.push_str(",\"model\":")
+        std.json.push_str(mut out, model)
+    }
+    if provider.len() > 0u64 {
+        out.push_str(",\"provider\":")
+        std.json.push_str(mut out, provider)
+    }
+    if title.len() > 0u64 {
+        out.push_str(",\"title\":")
+        std.json.push_str(mut out, title)
+    }
+    out.push_str(",\"content\":[")
+    for i in 0u64..blocks.len() {
+        if i > 0u64 { out.push_byte(',') }
+        let b = blocks[i]
+        if b.kind == "tool_use" {
+            out.push_str("{\"type\":\"tool_use\",\"id\":")
+            std.json.push_str(mut out, b.tool_id)
+            out.push_str(",\"name\":")
+            std.json.push_str(mut out, b.tool_name)
+            out.push_str(",\"input\":")
+            out.push_str(b.input_json)
+            out.push_byte('}')
+        } else if b.kind == "tool_result" {
+            out.push_str("{\"type\":\"tool_result\",\"tool_use_id\":")
+            std.json.push_str(mut out, b.tool_id)
+            out.push_str(",\"output\":")
+            std.json.push_str(mut out, b.text)
+            out.push_str(",\"is_error\":")
+            out.push_str(if b.is_error { "true" } else { "false" })
+            out.push_byte('}')
+        } else if b.kind == "reasoning" {
+            out.push_str("{\"type\":\"reasoning\",\"text\":")
+            std.json.push_str(mut out, b.text)
+            out.push_byte('}')
+        } else {
+            out.push_str("{\"type\":\"text\",\"text\":")
+            std.json.push_str(mut out, b.text)
+            out.push_byte('}')
+        }
+    }
+    out.push_str("]}")
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn ait_join_text_blocks(blocks: [ExportBlock]) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    for b in blocks {
+        if (b.kind == "text" || b.kind == "reasoning") && b.text.len() > 0u64 {
+            if out.len() > 0u64 { out.push_byte('\n') }
+            out.push_str(b.text)
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn ait_write_pi_or_omp_jsonl(
+    mut buf: std.bytes.Bytes,
+    harness: str,
+    new_session_id: str,
+    source: ThreadSummary,
+    msgs: [ThreadMessage],
+) {
+    let created_iso = ait_format_iso_utc(source.created_at)
+    buf.push_str("{\"type\":\"session\",\"version\":3,\"harness\":")
+    std.json.push_str(mut buf, harness)
+    buf.push_str(",\"id\":")
+    std.json.push_str(mut buf, new_session_id)
+    buf.push_str(",\"timestamp\":")
+    std.json.push_str(mut buf, created_iso)
+    buf.push_str(",\"cwd\":")
+    std.json.push_str(mut buf, source.cwd)
+    buf.push_str(",\"branch\":")
+    std.json.push_str(mut buf, source.branch)
+    buf.push_str(",\"model\":")
+    std.json.push_str(mut buf, source.model)
+    buf.push_str(",\"title\":")
+    std.json.push_str(mut buf, source.title)
+    buf.push_str("}\n")
+
+    let prev_id = ""
+    for m in msgs {
+        let blocks = ait_parse_message_blocks(m.clone())
+        let ts_iso = ait_format_iso_utc(m.timestamp)
+        let eff_cwd = if m.cwd.len() > 0u64 { m.cwd } else { source.cwd }
+        let eff_branch = if m.branch.len() > 0u64 { m.branch } else { source.branch }
+        let eff_model = if m.model.len() > 0u64 { m.model } else { source.model }
+
+        let main_blocks: Vec<ExportBlock> = []
+        let result_blocks: Vec<ExportBlock> = []
+        for blk in blocks {
+            if blk.kind == "tool_result" { result_blocks.push(blk.clone()) } else { main_blocks.push(blk.clone()) }
+        }
+
+        if main_blocks.len() > 0u64 {
+            let entry_id = if m.id.len() > 0u64 { m.id.clone() } else { "m_${m.seq}" }
+            buf.push_str("{\"type\":\"message\",\"id\":")
+            std.json.push_str(mut buf, entry_id)
+            buf.push_str(",\"parentId\":")
+            if prev_id.len() > 0u64 { std.json.push_str(mut buf, prev_id) } else { buf.push_str("null") }
+            buf.push_str(",\"timestamp\":")
+            std.json.push_str(mut buf, ts_iso)
+            buf.push_str(",\"cwd\":")
+            std.json.push_str(mut buf, eff_cwd)
+            buf.push_str(",\"branch\":")
+            std.json.push_str(mut buf, eff_branch)
+            buf.push_str(",\"message\":{\"role\":")
+            std.json.push_str(mut buf, m.role)
+            buf.push_str(",\"model\":")
+            std.json.push_str(mut buf, eff_model)
+            buf.push_str(",\"content\":[")
+            for k in 0u64..main_blocks.len() {
+                if k > 0u64 { buf.push_byte(',') }
+                let b = main_blocks[k]
+                if b.kind == "tool_use" {
+                    buf.push_str("{\"type\":\"toolCall\",\"id\":")
+                    std.json.push_str(mut buf, b.tool_id)
+                    buf.push_str(",\"name\":")
+                    std.json.push_str(mut buf, b.tool_name)
+                    buf.push_str(",\"arguments\":")
+                    buf.push_str(b.input_json)
+                    buf.push_byte('}')
+                } else if b.kind == "reasoning" {
+                    buf.push_str("{\"type\":\"thinking\",\"thinking\":")
+                    std.json.push_str(mut buf, b.text)
+                    buf.push_byte('}')
+                } else {
+                    buf.push_str("{\"type\":\"text\",\"text\":")
+                    std.json.push_str(mut buf, b.text)
+                    buf.push_byte('}')
+                }
+            }
+            buf.push_str("]}}\n")
+            prev_id = entry_id
+        }
+
+        for ridx in 0u64..result_blocks.len() {
+            let rb = result_blocks[ridx]
+            let rid = "${m.id}_tr${ridx}"
+            buf.push_str("{\"type\":\"message\",\"id\":")
+            std.json.push_str(mut buf, rid)
+            buf.push_str(",\"parentId\":")
+            if prev_id.len() > 0u64 { std.json.push_str(mut buf, prev_id) } else { buf.push_str("null") }
+            buf.push_str(",\"timestamp\":")
+            std.json.push_str(mut buf, ts_iso)
+            buf.push_str(",\"cwd\":")
+            std.json.push_str(mut buf, eff_cwd)
+            buf.push_str(",\"branch\":")
+            std.json.push_str(mut buf, eff_branch)
+            buf.push_str(",\"message\":{\"role\":\"toolResult\",\"toolCallId\":")
+            std.json.push_str(mut buf, rb.tool_id)
+            buf.push_str(",\"isError\":")
+            buf.push_str(if rb.is_error { "true" } else { "false" })
+            buf.push_str(",\"content\":[{\"type\":\"text\",\"text\":")
+            std.json.push_str(mut buf, rb.text)
+            buf.push_str("}]}}\n")
+            prev_id = rid
+        }
+    }
+}
+
 priv fn ait_write_exported_session_file(
     export_home: str,
     target_harness: str,
@@ -1689,19 +2271,109 @@ priv fn ait_write_exported_session_file(
     while home.len() > 1u64 && home.ends_with("/") {
         home = home[0..(home.len() - 1u64)].clone()
     }
+    let slug = ait_sanitize_path_slug(if source.cwd.len() > 0u64 { source.cwd } else { "default" })
     let out_path = if h == "claude-code" {
-        let slug = ait_sanitize_path_slug(if source.cwd.len() > 0u64 { source.cwd } else { "default" })
         "${home}/.claude/projects/${slug}/${new_session_id}.jsonl"
     } else if h == "codex" {
         "${home}/.codex/sessions/imported/${new_session_id}.jsonl"
+    } else if h == "opencode" {
+        "${home}/.local/share/opencode/storage/session/${slug}/${new_session_id}.json"
+    } else if h == "pi" {
+        "${home}/.pi/agent/sessions/${slug}/${new_session_id}.jsonl"
+    } else if h == "amp" {
+        "${home}/.amp/threads/${new_session_id}.json"
+    } else if h == "omp" {
+        "${home}/.omp/agent/sessions/${slug}/${new_session_id}.jsonl"
+    } else if h == "copilot" {
+        "${home}/.copilot/session-state/${new_session_id}/events.jsonl"
+    } else if h == "grok" {
+        "${home}/.grok/sessions/${new_session_id}.jsonl"
+    } else if h == "kiro" {
+        "${home}/.kiro/sessions/${new_session_id}.json"
     } else {
         "${home}/.${h}/sessions/${new_session_id}.jsonl"
     }
     ensure_parent_dir(out_path)
 
-    let buf = std.bytes.Bytes.with_capacity(1024u64)
-    if h == "codex" {
-        buf.push_str("{\"type\":\"session_meta\",\"payload\":{\"id\":")
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
+    let created_iso = ait_format_iso_utc(source.created_at)
+    let updated_iso = ait_format_iso_utc(source.updated_at)
+    let created_ms = source.created_at / 1_000_000i64
+    let updated_ms = source.updated_at / 1_000_000i64
+
+    if h == "claude-code" {
+        if source.title.len() > 0u64 {
+            buf.push_str("{\"type\":\"summary\",\"summary\":")
+            std.json.push_str(mut buf, source.title)
+            buf.push_str(",\"sessionId\":")
+            std.json.push_str(mut buf, new_session_id)
+            buf.push_str("}\n")
+        }
+        let prev_uuid = ""
+        for m in msgs {
+            let blocks = ait_parse_message_blocks(m.clone())
+            let ts_iso = ait_format_iso_utc(m.timestamp)
+            let eff_cwd = if m.cwd.len() > 0u64 { m.cwd } else { source.cwd }
+            let eff_branch = if m.branch.len() > 0u64 { m.branch } else { source.branch }
+            let eff_model = if m.model.len() > 0u64 { m.model } else { source.model }
+            let wire_role = if m.role == "tool" { "user" } else { m.role }
+            buf.push_str("{\"type\":")
+            std.json.push_str(mut buf, wire_role)
+            buf.push_str(",\"uuid\":")
+            std.json.push_str(mut buf, m.id)
+            if prev_uuid.len() > 0u64 {
+                buf.push_str(",\"parentUuid\":")
+                std.json.push_str(mut buf, prev_uuid)
+            }
+            buf.push_str(",\"sessionId\":")
+            std.json.push_str(mut buf, new_session_id)
+            buf.push_str(",\"timestamp\":")
+            std.json.push_str(mut buf, ts_iso)
+            buf.push_str(",\"cwd\":")
+            std.json.push_str(mut buf, eff_cwd)
+            buf.push_str(",\"gitBranch\":")
+            std.json.push_str(mut buf, eff_branch)
+            buf.push_str(",\"message\":{\"role\":")
+            std.json.push_str(mut buf, wire_role)
+            buf.push_str(",\"model\":")
+            std.json.push_str(mut buf, eff_model)
+            buf.push_str(",\"content\":[")
+            for k in 0u64..blocks.len() {
+                if k > 0u64 { buf.push_byte(',') }
+                let b = blocks[k]
+                if b.kind == "tool_use" {
+                    buf.push_str("{\"type\":\"tool_use\",\"id\":")
+                    std.json.push_str(mut buf, b.tool_id)
+                    buf.push_str(",\"name\":")
+                    std.json.push_str(mut buf, b.tool_name)
+                    buf.push_str(",\"input\":")
+                    buf.push_str(b.input_json)
+                    buf.push_byte('}')
+                } else if b.kind == "tool_result" {
+                    buf.push_str("{\"type\":\"tool_result\",\"tool_use_id\":")
+                    std.json.push_str(mut buf, b.tool_id)
+                    buf.push_str(",\"content\":")
+                    std.json.push_str(mut buf, b.text)
+                    buf.push_str(",\"is_error\":")
+                    buf.push_str(if b.is_error { "true" } else { "false" })
+                    buf.push_byte('}')
+                } else if b.kind == "reasoning" {
+                    buf.push_str("{\"type\":\"thinking\",\"thinking\":")
+                    std.json.push_str(mut buf, b.text)
+                    buf.push_byte('}')
+                } else {
+                    buf.push_str("{\"type\":\"text\",\"text\":")
+                    std.json.push_str(mut buf, b.text)
+                    buf.push_byte('}')
+                }
+            }
+            buf.push_str("]}}\n")
+            prev_uuid = m.id.clone()
+        }
+    } else if h == "codex" {
+        buf.push_str("{\"type\":\"session_meta\",\"timestamp\":")
+        std.json.push_str(mut buf, created_iso)
+        buf.push_str(",\"payload\":{\"id\":")
         std.json.push_str(mut buf, new_session_id)
         buf.push_str(",\"cwd\":")
         std.json.push_str(mut buf, source.cwd)
@@ -1711,69 +2383,444 @@ priv fn ait_write_exported_session_file(
         std.json.push_str(mut buf, source.branch)
         buf.push_str("}}}\n")
         for m in msgs {
-            let summary_txt = if m.tool_names.len() > 0u64 {
-                "${m.text_content}\n[tools: ${m.tool_names}]"
-            } else {
-                m.text_content.clone()
+            let blocks = ait_parse_message_blocks(m.clone())
+            let ts_iso = ait_format_iso_utc(m.timestamp)
+            let text_joined = ait_join_text_blocks(blocks.view_of())
+            if text_joined.len() > 0u64 {
+                let ctype = if m.role == "user" { "input_text" } else { "output_text" }
+                buf.push_str("{\"type\":\"response_item\",\"timestamp\":")
+                std.json.push_str(mut buf, ts_iso)
+                buf.push_str(",\"payload\":{\"type\":\"message\",\"id\":")
+                std.json.push_str(mut buf, m.id)
+                buf.push_str(",\"role\":")
+                std.json.push_str(mut buf, m.role)
+                buf.push_str(",\"content\":[{\"type\":")
+                std.json.push_str(mut buf, ctype)
+                buf.push_str(",\"text\":")
+                std.json.push_str(mut buf, text_joined)
+                buf.push_str("}]}}\n")
             }
-            buf.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"id\":")
+            for b in blocks {
+                if b.kind == "tool_use" {
+                    buf.push_str("{\"type\":\"response_item\",\"timestamp\":")
+                    std.json.push_str(mut buf, ts_iso)
+                    buf.push_str(",\"payload\":{\"type\":\"function_call\",\"call_id\":")
+                    std.json.push_str(mut buf, b.tool_id)
+                    buf.push_str(",\"name\":")
+                    std.json.push_str(mut buf, b.tool_name)
+                    buf.push_str(",\"arguments\":")
+                    std.json.push_str(mut buf, b.input_json)
+                    buf.push_str("}}\n")
+                } else if b.kind == "tool_result" {
+                    buf.push_str("{\"type\":\"response_item\",\"timestamp\":")
+                    std.json.push_str(mut buf, ts_iso)
+                    buf.push_str(",\"payload\":{\"type\":\"function_call_output\",\"call_id\":")
+                    std.json.push_str(mut buf, b.tool_id)
+                    buf.push_str(",\"output\":")
+                    std.json.push_str(mut buf, b.text)
+                    buf.push_str("}}\n")
+                }
+            }
+        }
+    } else if h == "opencode" {
+        buf.push_str("{\"id\":")
+        std.json.push_str(mut buf, new_session_id)
+        buf.push_str(",\"session_id\":")
+        std.json.push_str(mut buf, new_session_id)
+        buf.push_str(",\"title\":")
+        std.json.push_str(mut buf, source.title)
+        buf.push_str(",\"directory\":")
+        std.json.push_str(mut buf, source.cwd)
+        buf.push_str(",\"cwd\":")
+        std.json.push_str(mut buf, source.cwd)
+        buf.push_str(",\"branch\":")
+        std.json.push_str(mut buf, source.branch)
+        buf.push_str(",\"model\":")
+        std.json.push_str(mut buf, source.model)
+        buf.push_str(",\"time\":{\"created\":")
+        buf.push_i64(created_ms)
+        buf.push_str(",\"updated\":")
+        buf.push_i64(updated_ms)
+        buf.push_str("},\"messages\":[")
+        for idx in 0u64..msgs.len() {
+            if idx > 0u64 { buf.push_byte(',') }
+            let m = msgs[idx]
+            let blocks = ait_parse_message_blocks(m.clone())
+            let ts_iso = ait_format_iso_utc(m.timestamp)
+            let eff_cwd = if m.cwd.len() > 0u64 { m.cwd } else { source.cwd }
+            buf.push_str("{\"id\":")
+            std.json.push_str(mut buf, m.id)
+            buf.push_str(",\"sessionID\":")
+            std.json.push_str(mut buf, new_session_id)
+            buf.push_str(",\"role\":")
+            std.json.push_str(mut buf, m.role)
+            buf.push_str(",\"timestamp\":")
+            std.json.push_str(mut buf, ts_iso)
+            buf.push_str(",\"cwd\":")
+            std.json.push_str(mut buf, eff_cwd)
+            buf.push_str(",\"parts\":[")
+            for k in 0u64..blocks.len() {
+                if k > 0u64 { buf.push_byte(',') }
+                let b = blocks[k]
+                if b.kind == "tool_use" {
+                    buf.push_str("{\"type\":\"tool\",\"callID\":")
+                    std.json.push_str(mut buf, b.tool_id)
+                    buf.push_str(",\"tool\":")
+                    std.json.push_str(mut buf, b.tool_name)
+                    buf.push_str(",\"state\":{\"status\":\"completed\",\"input\":")
+                    buf.push_str(b.input_json)
+                    buf.push_str("}}")
+                } else if b.kind == "tool_result" {
+                    buf.push_str("{\"type\":\"tool_result\",\"callID\":")
+                    std.json.push_str(mut buf, b.tool_id)
+                    buf.push_str(",\"output\":")
+                    std.json.push_str(mut buf, b.text)
+                    buf.push_str(",\"is_error\":")
+                    buf.push_str(if b.is_error { "true" } else { "false" })
+                    buf.push_byte('}')
+                } else {
+                    buf.push_str("{\"type\":\"text\",\"text\":")
+                    std.json.push_str(mut buf, b.text)
+                    buf.push_byte('}')
+                }
+            }
+            buf.push_str("],\"content\":[")
+            for k in 0u64..blocks.len() {
+                if k > 0u64 { buf.push_byte(',') }
+                let b = blocks[k]
+                if b.kind == "tool_use" {
+                    buf.push_str("{\"type\":\"tool_use\",\"id\":")
+                    std.json.push_str(mut buf, b.tool_id)
+                    buf.push_str(",\"name\":")
+                    std.json.push_str(mut buf, b.tool_name)
+                    buf.push_str(",\"input\":")
+                    buf.push_str(b.input_json)
+                    buf.push_byte('}')
+                } else if b.kind == "tool_result" {
+                    buf.push_str("{\"type\":\"tool_result\",\"tool_use_id\":")
+                    std.json.push_str(mut buf, b.tool_id)
+                    buf.push_str(",\"output\":")
+                    std.json.push_str(mut buf, b.text)
+                    buf.push_str(",\"is_error\":")
+                    buf.push_str(if b.is_error { "true" } else { "false" })
+                    buf.push_byte('}')
+                } else {
+                    buf.push_str("{\"type\":\"text\",\"text\":")
+                    std.json.push_str(mut buf, b.text)
+                    buf.push_byte('}')
+                }
+            }
+            buf.push_str("]}")
+        }
+        buf.push_str("]}\n")
+    } else if h == "pi" || h == "omp" {
+        ait_write_pi_or_omp_jsonl(mut buf, h, new_session_id, source, msgs)
+    } else if h == "amp" {
+        buf.push_str("{\"v\":1,\"id\":")
+        std.json.push_str(mut buf, new_session_id)
+        buf.push_str(",\"session_id\":")
+        std.json.push_str(mut buf, new_session_id)
+        buf.push_str(",\"title\":")
+        std.json.push_str(mut buf, source.title)
+        buf.push_str(",\"cwd\":")
+        std.json.push_str(mut buf, source.cwd)
+        buf.push_str(",\"branch\":")
+        std.json.push_str(mut buf, source.branch)
+        buf.push_str(",\"model\":")
+        std.json.push_str(mut buf, source.model)
+        buf.push_str(",\"created\":")
+        buf.push_i64(created_ms)
+        buf.push_str(",\"updated\":")
+        buf.push_i64(updated_ms)
+        buf.push_str(",\"env\":{\"initial\":{\"trees\":[{\"uri\":")
+        std.json.push_str(mut buf, "file://${source.cwd}")
+        buf.push_str(",\"branch\":")
+        std.json.push_str(mut buf, source.branch)
+        buf.push_str("}]}},\"messages\":[")
+        for idx in 0u64..msgs.len() {
+            if idx > 0u64 { buf.push_byte(',') }
+            let m = msgs[idx]
+            let blocks = ait_parse_message_blocks(m.clone())
+            let ts_iso = ait_format_iso_utc(m.timestamp)
+            buf.push_str("{\"id\":")
             std.json.push_str(mut buf, m.id)
             buf.push_str(",\"role\":")
             std.json.push_str(mut buf, m.role)
-            buf.push_str(",\"content\":[{\"type\":\"output_text\",\"text\":")
-            std.json.push_str(mut buf, summary_txt)
-            buf.push_str("}]}}\n")
-        }
-    } else if h == "claude-code" {
-        if source.title.len() > 0u64 {
-            buf.push_str("{\"type\":\"summary\",\"summary\":")
-            std.json.push_str(mut buf, source.title)
-            buf.push_str(",\"sessionId\":")
-            std.json.push_str(mut buf, new_session_id)
-            buf.push_str("}\n")
-        }
-        for m in msgs {
-            let summary_txt = if m.tool_names.len() > 0u64 {
-                "${m.text_content}\n[tools: ${m.tool_names}]"
-            } else {
-                m.text_content.clone()
+            buf.push_str(",\"timestamp\":")
+            std.json.push_str(mut buf, ts_iso)
+            buf.push_str(",\"content\":[")
+            for k in 0u64..blocks.len() {
+                if k > 0u64 { buf.push_byte(',') }
+                let b = blocks[k]
+                if b.kind == "tool_use" {
+                    buf.push_str("{\"type\":\"tool_use\",\"id\":")
+                    std.json.push_str(mut buf, b.tool_id)
+                    buf.push_str(",\"name\":")
+                    std.json.push_str(mut buf, b.tool_name)
+                    buf.push_str(",\"input\":")
+                    buf.push_str(b.input_json)
+                    buf.push_byte('}')
+                } else if b.kind == "tool_result" {
+                    buf.push_str("{\"type\":\"tool_result\",\"tool_use_id\":")
+                    std.json.push_str(mut buf, b.tool_id)
+                    buf.push_str(",\"output\":")
+                    std.json.push_str(mut buf, b.text)
+                    buf.push_str(",\"is_error\":")
+                    buf.push_str(if b.is_error { "true" } else { "false" })
+                    buf.push_byte('}')
+                } else {
+                    buf.push_str("{\"type\":\"text\",\"text\":")
+                    std.json.push_str(mut buf, b.text)
+                    buf.push_byte('}')
+                }
             }
-            buf.push_str("{\"type\":")
-            std.json.push_str(mut buf, m.role)
-            buf.push_str(",\"uuid\":")
-            std.json.push_str(mut buf, m.id)
-            buf.push_str(",\"sessionId\":")
-            std.json.push_str(mut buf, new_session_id)
-            buf.push_str(",\"cwd\":")
-            std.json.push_str(mut buf, if m.cwd.len() > 0u64 { m.cwd } else { source.cwd })
-            buf.push_str(",\"gitBranch\":")
-            std.json.push_str(mut buf, if m.branch.len() > 0u64 { m.branch } else { source.branch })
-            buf.push_str(",\"message\":{\"role\":")
-            std.json.push_str(mut buf, m.role)
-            buf.push_str(",\"model\":")
-            std.json.push_str(mut buf, if m.model.len() > 0u64 { m.model } else { source.model })
-            buf.push_str(",\"content\":[{\"type\":\"text\",\"text\":")
-            std.json.push_str(mut buf, summary_txt)
-            buf.push_str("}]}}\n")
+            buf.push_str("]}")
         }
+        buf.push_str("]}\n")
+    } else if h == "copilot" {
+        buf.push_str("{\"type\":\"session.start\",\"id\":\"ev_start\",\"timestamp\":")
+        std.json.push_str(mut buf, created_iso)
+        buf.push_str(",\"data\":{\"sessionId\":")
+        std.json.push_str(mut buf, new_session_id)
+        buf.push_str(",\"cwd\":")
+        std.json.push_str(mut buf, source.cwd)
+        buf.push_str(",\"branch\":")
+        std.json.push_str(mut buf, source.branch)
+        buf.push_str(",\"model\":")
+        std.json.push_str(mut buf, source.model)
+        buf.push_str(",\"title\":")
+        std.json.push_str(mut buf, source.title)
+        buf.push_str("}}\n")
+        for m in msgs {
+            let blocks = ait_parse_message_blocks(m.clone())
+            let ts_iso = ait_format_iso_utc(m.timestamp)
+            let eff_cwd = if m.cwd.len() > 0u64 { m.cwd } else { source.cwd }
+            let eff_model = if m.model.len() > 0u64 { m.model } else { source.model }
+            let text_joined = ait_join_text_blocks(blocks.view_of())
+            let tool_uses: Vec<ExportBlock> = []
+            let tool_results: Vec<ExportBlock> = []
+            for b in blocks {
+                if b.kind == "tool_use" { tool_uses.push(b.clone()) }
+                else if b.kind == "tool_result" { tool_results.push(b.clone()) }
+            }
+            if m.role == "user" && text_joined.len() > 0u64 {
+                buf.push_str("{\"type\":\"user.message\",\"id\":")
+                std.json.push_str(mut buf, m.id)
+                buf.push_str(",\"timestamp\":")
+                std.json.push_str(mut buf, ts_iso)
+                buf.push_str(",\"data\":{\"content\":")
+                std.json.push_str(mut buf, text_joined)
+                buf.push_str(",\"cwd\":")
+                std.json.push_str(mut buf, eff_cwd)
+                buf.push_str("}}\n")
+            } else if m.role == "assistant" && (text_joined.len() > 0u64 || tool_uses.len() > 0u64) {
+                buf.push_str("{\"type\":\"assistant.message\",\"id\":")
+                std.json.push_str(mut buf, m.id)
+                buf.push_str(",\"timestamp\":")
+                std.json.push_str(mut buf, ts_iso)
+                buf.push_str(",\"data\":{\"content\":")
+                std.json.push_str(mut buf, text_joined)
+                buf.push_str(",\"model\":")
+                std.json.push_str(mut buf, eff_model)
+                buf.push_str(",\"toolRequests\":[")
+                for k in 0u64..tool_uses.len() {
+                    if k > 0u64 { buf.push_byte(',') }
+                    let tu = tool_uses[k]
+                    buf.push_str("{\"toolCallId\":")
+                    std.json.push_str(mut buf, tu.tool_id)
+                    buf.push_str(",\"name\":")
+                    std.json.push_str(mut buf, tu.tool_name)
+                    buf.push_str(",\"arguments\":")
+                    buf.push_str(tu.input_json)
+                    buf.push_byte('}')
+                }
+                buf.push_str("]}}\n")
+            }
+            for k in 0u64..tool_results.len() {
+                let tr = tool_results[k]
+                buf.push_str("{\"type\":\"tool.execution_complete\",\"id\":")
+                std.json.push_str(mut buf, "${m.id}_tr${k}")
+                buf.push_str(",\"timestamp\":")
+                std.json.push_str(mut buf, ts_iso)
+                buf.push_str(",\"data\":{\"toolCallId\":")
+                std.json.push_str(mut buf, tr.tool_id)
+                buf.push_str(",\"success\":")
+                buf.push_str(if tr.is_error { "false" } else { "true" })
+                buf.push_str(",\"result\":{\"content\":")
+                std.json.push_str(mut buf, tr.text)
+                buf.push_str("}}}\n")
+            }
+        }
+    } else if h == "grok" {
+        buf.push_str("{\"type\":\"session_meta\",\"session_id\":")
+        std.json.push_str(mut buf, new_session_id)
+        buf.push_str(",\"timestamp\":")
+        std.json.push_str(mut buf, created_iso)
+        buf.push_str(",\"cwd\":")
+        std.json.push_str(mut buf, source.cwd)
+        buf.push_str(",\"branch\":")
+        std.json.push_str(mut buf, source.branch)
+        buf.push_str(",\"model\":")
+        std.json.push_str(mut buf, source.model)
+        buf.push_str(",\"title\":")
+        std.json.push_str(mut buf, source.title)
+        buf.push_str("}\n")
+        for m in msgs {
+            let blocks = ait_parse_message_blocks(m.clone())
+            let ts_iso = ait_format_iso_utc(m.timestamp)
+            let eff_cwd = if m.cwd.len() > 0u64 { m.cwd } else { source.cwd }
+            let eff_branch = if m.branch.len() > 0u64 { m.branch } else { source.branch }
+            let eff_model = if m.model.len() > 0u64 { m.model } else { source.model }
+            let tool_uses: Vec<ExportBlock> = []
+            let tool_results: Vec<ExportBlock> = []
+            for b in blocks {
+                if b.kind == "tool_use" { tool_uses.push(b.clone()) }
+                else if b.kind == "tool_result" { tool_results.push(b.clone()) }
+            }
+            buf.push_str("{\"id\":")
+            std.json.push_str(mut buf, m.id)
+            buf.push_str(",\"session_id\":")
+            std.json.push_str(mut buf, new_session_id)
+            buf.push_str(",\"role\":")
+            std.json.push_str(mut buf, if tool_results.len() > 0u64 && m.role == "tool" { "tool" } else { m.role })
+            buf.push_str(",\"timestamp\":")
+            std.json.push_str(mut buf, ts_iso)
+            buf.push_str(",\"cwd\":")
+            std.json.push_str(mut buf, eff_cwd)
+            buf.push_str(",\"branch\":")
+            std.json.push_str(mut buf, eff_branch)
+            buf.push_str(",\"model\":")
+            std.json.push_str(mut buf, eff_model)
+            if tool_results.len() > 0u64 {
+                buf.push_str(",\"tool_call_id\":")
+                std.json.push_str(mut buf, tool_results[0].tool_id)
+            }
+            if tool_uses.len() > 0u64 {
+                buf.push_str(",\"tool_calls\":[")
+                for k in 0u64..tool_uses.len() {
+                    if k > 0u64 { buf.push_byte(',') }
+                    let tu = tool_uses[k]
+                    buf.push_str("{\"id\":")
+                    std.json.push_str(mut buf, tu.tool_id)
+                    buf.push_str(",\"type\":\"function\",\"function\":{\"name\":")
+                    std.json.push_str(mut buf, tu.tool_name)
+                    buf.push_str(",\"arguments\":")
+                    std.json.push_str(mut buf, tu.input_json)
+                    buf.push_str("}}")
+                }
+                buf.push_byte(']')
+            }
+            buf.push_str(",\"content\":[")
+            for k in 0u64..blocks.len() {
+                if k > 0u64 { buf.push_byte(',') }
+                let b = blocks[k]
+                if b.kind == "tool_use" {
+                    buf.push_str("{\"type\":\"tool_use\",\"id\":")
+                    std.json.push_str(mut buf, b.tool_id)
+                    buf.push_str(",\"name\":")
+                    std.json.push_str(mut buf, b.tool_name)
+                    buf.push_str(",\"input\":")
+                    buf.push_str(b.input_json)
+                    buf.push_byte('}')
+                } else if b.kind == "tool_result" {
+                    buf.push_str("{\"type\":\"tool_result\",\"tool_use_id\":")
+                    std.json.push_str(mut buf, b.tool_id)
+                    buf.push_str(",\"output\":")
+                    std.json.push_str(mut buf, b.text)
+                    buf.push_str(",\"is_error\":")
+                    buf.push_str(if b.is_error { "true" } else { "false" })
+                    buf.push_byte('}')
+                } else {
+                    buf.push_str("{\"type\":\"text\",\"text\":")
+                    std.json.push_str(mut buf, b.text)
+                    buf.push_byte('}')
+                }
+            }
+            buf.push_str("]}\n")
+        }
+    } else if h == "kiro" {
+        buf.push_str("{\"conversation_id\":")
+        std.json.push_str(mut buf, new_session_id)
+        buf.push_str(",\"session_id\":")
+        std.json.push_str(mut buf, new_session_id)
+        buf.push_str(",\"title\":")
+        std.json.push_str(mut buf, source.title)
+        buf.push_str(",\"cwd\":")
+        std.json.push_str(mut buf, source.cwd)
+        buf.push_str(",\"branch\":")
+        std.json.push_str(mut buf, source.branch)
+        buf.push_str(",\"model\":")
+        std.json.push_str(mut buf, source.model)
+        buf.push_str(",\"created_at\":")
+        std.json.push_str(mut buf, created_iso)
+        buf.push_str(",\"updated_at\":")
+        std.json.push_str(mut buf, updated_iso)
+        buf.push_str(",\"history\":[")
+        for idx in 0u64..msgs.len() {
+            if idx > 0u64 { buf.push_byte(',') }
+            let m = msgs[idx]
+            let blocks = ait_parse_message_blocks(m.clone())
+            let ts_iso = ait_format_iso_utc(m.timestamp)
+            let eff_cwd = if m.cwd.len() > 0u64 { m.cwd } else { source.cwd }
+            let eff_branch = if m.branch.len() > 0u64 { m.branch } else { source.branch }
+            buf.push_str("{\"id\":")
+            std.json.push_str(mut buf, m.id)
+            buf.push_str(",\"role\":")
+            std.json.push_str(mut buf, m.role)
+            buf.push_str(",\"timestamp\":")
+            std.json.push_str(mut buf, ts_iso)
+            buf.push_str(",\"cwd\":")
+            std.json.push_str(mut buf, eff_cwd)
+            buf.push_str(",\"branch\":")
+            std.json.push_str(mut buf, eff_branch)
+            buf.push_str(",\"content\":[")
+            for k in 0u64..blocks.len() {
+                if k > 0u64 { buf.push_byte(',') }
+                let b = blocks[k]
+                if b.kind == "tool_use" {
+                    buf.push_str("{\"type\":\"tool_use\",\"toolUseId\":")
+                    std.json.push_str(mut buf, b.tool_id)
+                    buf.push_str(",\"id\":")
+                    std.json.push_str(mut buf, b.tool_id)
+                    buf.push_str(",\"name\":")
+                    std.json.push_str(mut buf, b.tool_name)
+                    buf.push_str(",\"input\":")
+                    buf.push_str(b.input_json)
+                    buf.push_byte('}')
+                } else if b.kind == "tool_result" {
+                    buf.push_str("{\"type\":\"tool_result\",\"toolUseId\":")
+                    std.json.push_str(mut buf, b.tool_id)
+                    buf.push_str(",\"tool_use_id\":")
+                    std.json.push_str(mut buf, b.tool_id)
+                    buf.push_str(",\"status\":")
+                    std.json.push_str(mut buf, if b.is_error { "error" } else { "success" })
+                    buf.push_str(",\"output\":")
+                    std.json.push_str(mut buf, b.text)
+                    buf.push_str(",\"is_error\":")
+                    buf.push_str(if b.is_error { "true" } else { "false" })
+                    buf.push_byte('}')
+                } else {
+                    buf.push_str("{\"type\":\"text\",\"text\":")
+                    std.json.push_str(mut buf, b.text)
+                    buf.push_byte('}')
+                }
+            }
+            buf.push_str("]}")
+        }
+        buf.push_str("]}\n")
     } else {
         for m in msgs {
-            let summary_txt = if m.tool_names.len() > 0u64 {
-                "${m.text_content}\n[tools: ${m.tool_names}]"
-            } else {
-                m.text_content.clone()
-            }
-            buf.push_str("{\"session_id\":")
-            std.json.push_str(mut buf, new_session_id)
-            buf.push_str(",\"role\":")
-            std.json.push_str(mut buf, m.role)
-            buf.push_str(",\"cwd\":")
-            std.json.push_str(mut buf, source.cwd)
-            buf.push_str(",\"branch\":")
-            std.json.push_str(mut buf, source.branch)
-            buf.push_str(",\"content\":")
-            std.json.push_str(mut buf, summary_txt)
-            buf.push_str("}\n")
+            let blocks = ait_parse_message_blocks(m.clone())
+            let ts_iso = ait_format_iso_utc(m.timestamp)
+            let canon = ait_build_canonical_blocks_json(
+                m.id, m.parent_id ?? "", m.role, ts_iso,
+                if m.cwd.len() > 0u64 { m.cwd } else { source.cwd },
+                if m.branch.len() > 0u64 { m.branch } else { source.branch },
+                if m.model.len() > 0u64 { m.model } else { source.model },
+                source.provider, source.title, blocks.view_of(),
+            )
+            buf.push_str(canon)
+            buf.push_byte('\n')
         }
     }
     let content = try { buf.to_str()? } catch { std.Malformed { .. } => "" }
@@ -1781,9 +2828,10 @@ priv fn ait_write_exported_session_file(
     out_path
 }
 
-/// Materializes a thread into a target harness (`--in <HARNESS>`), carrying over turns and
-/// tool summaries into a real session JSONL file under `export_home` and registering the new
-/// thread in `threads.db`. Returns `(exported_thread, exported_file_path)`.
+/// Materializes a thread into a target harness (`--in <HARNESS>`), carrying over turns,
+/// timestamps, cwd, branch, and structured tool-use/tool-result blocks into a real native
+/// session file under `export_home` and registering the new thread in `threads.db`.
+/// Returns `(exported_thread, exported_file_path)`.
 pub fn threads_export_for_harness(
     db: SqliteDb,
     source: ThreadSummary,
@@ -1798,22 +2846,16 @@ pub fn threads_export_for_harness(
     let new_tid = ""
     let host = if source.host.len() > 0u64 { source.host.clone() } else { sys_host_user() }
     for m in msgs {
-        let tools_arr: Vec<str> = []
-        if m.tool_names.len() > 0u64 {
-            for tn in m.tool_names.split(",") {
-                let tr = tn.trim()
-                if tr.len() > 0u64 { tools_arr.push(tr.clone()) }
-            }
-        }
-        let canon = ait_build_canonical_msg_json(
-            "exp_${m.seq}", "", m.role, "",
+        let blocks = ait_parse_message_blocks(m.clone())
+        let ts_iso = ait_format_iso_utc(m.timestamp)
+        let canon = ait_build_canonical_blocks_json(
+            "exp_${m.seq}", m.parent_id ?? "", m.role, ts_iso,
             if m.cwd.len() > 0u64 { m.cwd } else { source.cwd },
             if m.branch.len() > 0u64 { m.branch } else { source.branch },
             if m.model.len() > 0u64 { m.model } else { source.model },
             source.provider,
             source.title,
-            m.text_content,
-            tools_arr.view_of(),
+            blocks.view_of(),
         )
         if threads_upsert_message(db, h, new_sid, canon, host)? is .Some(tid) {
             new_tid = tid
@@ -3391,50 +4433,487 @@ priv fn ai_https_post(url: str, token: str, json_body: str) -> HttpReply needs {
     }
 }
 
-/// Entry point for `batuin ai [inline] [OPTIONS] [PROMPT/COMMAND...]`.
-pub fn cmd_ai(cfg: Config, args: [str]) -> u8 needs {
+// ---------- Interactive `batuin ai inline` TUI (`pkg/tui`) ----------
+
+@derive(std.Eq, std.Show, Copy)
+pub enum AiInlineMsg {
+    Noop,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum AiInlinePhase {
+    Prompt,
+    Preview,
+    Error,
+}
+
+@derive(std.Eq, std.Show)
+pub enum AiInlineOutcome {
+    Pending,
+    Insert { cmd: str },
+    Execute { cmd: str },
+    Cancel,
+    Failed { err: str },
+}
+
+pub struct AiInlineState {
+    pub prompt: str,
+    pub prompt_cursor: u64,
+    pub suggestion: str,
+    pub suggestion_cursor: u64,
+    pub model: str,
+    pub endpoint: str,
+    pub has_token: bool,
+    pub phase: AiInlinePhase,
+    pub status_msg: str,
+    pub error_msg: str,
+    pub needs_submit: bool,
+    pub outcome: AiInlineOutcome,
+}
+
+pub fn AiInlineState.new(model: str, endpoint: str, has_token: bool) -> AiInlineState {
+    let hint = if endpoint.trim().len() == 0u64 {
+        "No AI endpoint configured (set BATUIN_AI_ENDPOINT or config.toml [ai])"
+    } else if !has_token && endpoint.contains("api.openai.com") {
+        "No API token set (export BATUIN_AI_API_TOKEN or OPENAI_API_KEY)"
+    } else {
+        ""
+    }
+    AiInlineState {
+        prompt: "",
+        prompt_cursor: 0u64,
+        suggestion: "",
+        suggestion_cursor: 0u64,
+        model: if model.len() > 0u64 { model.clone() } else { "gpt-4o-mini" },
+        endpoint: endpoint.clone(),
+        has_token,
+        phase: AiInlinePhase.Prompt,
+        status_msg: hint,
+        error_msg: "",
+        needs_submit: false,
+        outcome: AiInlineOutcome.Pending,
+    }
+}
+
+pub fn AiInlineState.apply_ai_success(mut s: AiInlineState, cmd: str) {
+    let clean = cmd.trim().clone()
+    s.needs_submit = false
+    if clean.len() == 0u64 {
+        s.phase = AiInlinePhase.Error
+        s.error_msg = "AI endpoint returned an empty command"
+        s.status_msg = ""
+        return
+    }
+    s.suggestion = clean.clone()
+    s.suggestion_cursor = clean.len()
+    s.phase = AiInlinePhase.Preview
+    s.error_msg = ""
+    s.status_msg = "Command ready — edit or accept"
+}
+
+pub fn AiInlineState.apply_ai_error(mut s: AiInlineState, err: str) {
+    s.needs_submit = false
+    s.phase = AiInlinePhase.Error
+    s.error_msg = if err.trim().len() > 0u64 { err.trim().clone() } else { "AI request failed" }
+    s.status_msg = ""
+}
+
+/// Formats what `batuin ai inline` writes to stderr for the shell capture protocol (`3>&1 1>&2 2>&3 3>&-`).
+/// Returns `None` on Cancel, Pending, or Failed so the user's shell prompt buffer is NEVER corrupted.
+pub fn format_ai_inline_stderr(outcome: AiInlineOutcome) -> Option<str> {
+    match outcome {
+        AiInlineOutcome.Insert { cmd } => {
+            let tr = cmd.trim()
+            if tr.len() > 0u64 { .Some(tr.clone()) } else { .None }
+        },
+        AiInlineOutcome.Execute { cmd } => {
+            let tr = cmd.trim()
+            if tr.len() > 0u64 { .Some("__atuin_accept__:${tr}") } else { .None }
+        },
+        AiInlineOutcome.Cancel => .None,
+        AiInlineOutcome.Failed { .. } => .None,
+        AiInlineOutcome.Pending => .None,
+    }
+}
+
+pub fn ai_inline_exit_code(outcome: AiInlineOutcome) -> u8 {
+    match outcome {
+        AiInlineOutcome.Failed { .. } => 1u8,
+        _ => 0u8,
+    }
+}
+
+priv fn ait_prev_utf8_boundary(s: str, pos: u64) -> u64 {
+    if pos == 0u64 { return 0u64 }
+    let b: [u8] = s
+    let p = if pos > b.len() { b.len() } else { pos }
+    p -= 1u64
+    while p > 0u64 && (b[p] & 0xc0u8) == 0x80u8 {
+        p -= 1u64
+    }
+    p
+}
+
+priv fn ait_next_utf8_boundary(s: str, pos: u64) -> u64 {
+    let b: [u8] = s
+    let n = b.len()
+    if pos >= n { return n }
+    let p = pos + 1u64
+    while p < n && (b[p] & 0xc0u8) == 0x80u8 {
+        p += 1u64
+    }
+    p
+}
+
+priv fn ait_insert_scalar_at(s: str, pos: u64, cp: u32) -> (str, u64) {
+    let b: [u8] = s
+    let p = if pos > b.len() { b.len() } else { pos }
+    let out = std.bytes.Bytes.with_capacity(b.len() + 4u64)
+    out.push_bytes(b[0..p])
+    let _ = out.push_scalar(cp)
+    let new_pos = out.len()
+    out.push_bytes(b[p..b.len()])
+    let ns = try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+    (ns, new_pos)
+}
+
+priv fn ait_delete_range(s: str, start: u64, end: u64) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let a = if start > n { n } else { start }
+    let e = if end > n { n } else { end }
+    if a >= e { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(n - (e - a))
+    out.push_bytes(b[0..a])
+    out.push_bytes(b[e..n])
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn ait_edit_line_key(text: str, cursor: u64, code: u32, ctrl: bool, alt: bool) -> (bool, str, u64) {
+    if code == terminal.KEY_LEFT || (ctrl && (code == 98u32 || code == 66u32)) {
+        return (true, text.clone(), ait_prev_utf8_boundary(text, cursor))
+    }
+    if code == terminal.KEY_RIGHT || (ctrl && (code == 102u32 || code == 70u32)) {
+        return (true, text.clone(), ait_next_utf8_boundary(text, cursor))
+    }
+    if code == terminal.KEY_HOME || (ctrl && (code == 97u32 || code == 65u32)) {
+        return (true, text.clone(), 0u64)
+    }
+    if code == terminal.KEY_END || (ctrl && (code == 101u32 || code == 69u32)) {
+        return (true, text.clone(), text.len())
+    }
+    if ctrl && (code == 117u32 || code == 85u32) {
+        if text.len() > 0u64 { return (true, "", 0u64) }
+        return (false, text.clone(), cursor)
+    }
+    if ctrl && (code == 119u32 || code == 87u32) {
+        if cursor > 0u64 {
+            let b: [u8] = text
+            let p = if cursor > b.len() { b.len() } else { cursor }
+            while p > 0u64 && b[p - 1u64] == ' ' { p -= 1u64 }
+            while p > 0u64 && b[p - 1u64] != ' ' { p -= 1u64 }
+            return (true, ait_delete_range(text, p, cursor), p)
+        }
+        return (false, text.clone(), cursor)
+    }
+    if code == terminal.KEY_BACKSPACE {
+        if cursor > 0u64 {
+            let prev = ait_prev_utf8_boundary(text, cursor)
+            return (true, ait_delete_range(text, prev, cursor), prev)
+        }
+        return (false, text.clone(), cursor)
+    }
+    if code == terminal.KEY_DELETE {
+        if cursor < text.len() {
+            let next = ait_next_utf8_boundary(text, cursor)
+            return (true, ait_delete_range(text, cursor, next), cursor)
+        }
+        return (false, text.clone(), cursor)
+    }
+    if !ctrl && !alt && code >= 32u32 && code <= 0x10ffffu32 {
+        let (nt, nc) = ait_insert_scalar_at(text, cursor, code)
+        return (true, nt, nc)
+    }
+    (false, text.clone(), cursor)
+}
+
+/// Renders the interactive `batuin ai inline` prompt (`inline_rows: 6`, transparent terminal theme)
+/// with a focused `input_box` (visible hardware cursor) and zero layout lint issues.
+pub fn draw_ai_inline_tui(s: AiInlineState, mut v: tui.View<AiInlineMsg>) {
+    let bg = tui.Color.default()
+    let c_norm = tui.Color.default()
+    let c_cyan = tui.Color.palette(6u8)
+    let c_green = tui.Color.palette(2u8)
+    let c_red = tui.Color.palette(1u8)
+    let c_gray = tui.Color.palette(8u8)
+    let c_blue = tui.Color.palette(4u8)
+    let cols = v.cols.to_u64()
+    let input_w = if cols > 6u64 { cols - 6u64 } else { 8u64 }
+
+    let root = v.open_col(tui.Box {
+        width: .Fill,
+        height: .Fill,
+        background: bg,
+        clip: true,
+    })
+    defer v.end(move root)
+
+    // Row 1: Header
+    let hdr = v.open_row(tui.Box {
+        width: .Fill,
+        height: tui.Sizing.fixed(1u16),
+        background: bg,
+        padding: tui.Insets.x(1u8),
+        gap: 1u8,
+    })
+    let phase_label = match s.phase {
+        AiInlinePhase.Prompt => "ask",
+        AiInlinePhase.Preview => "preview",
+        AiInlinePhase.Error => "error",
+    }
+    let phase_fg = match s.phase {
+        AiInlinePhase.Prompt => c_cyan,
+        AiInlinePhase.Preview => c_green,
+        AiInlinePhase.Error => c_red,
+    }
+    v.text("? batuin ai", tui.TextOptions { foreground: c_cyan, background: bg, bold: true })
+    v.text("[${phase_label}]", tui.TextOptions { foreground: phase_fg, background: bg, bold: true })
+    v.text_untrusted(s.model, tui.TextOptions { foreground: c_gray, background: bg, width: .Fill })
+    v.end(move hdr)
+
+    // Row 2: Divider
+    v.divider(tui.DividerOptions { foreground: c_gray })
+
+    // Row 3: Active input or error line
+    let inp_row = v.open_row(tui.Box {
+        width: .Fill,
+        height: tui.Sizing.fixed(1u16),
+        background: bg,
+        padding: tui.Insets.x(1u8),
+        gap: 1u8,
+    })
+    match s.phase {
+        AiInlinePhase.Prompt => {
+            v.text("?", tui.TextOptions { foreground: c_cyan, background: bg, bold: true })
+            let pb: [u8] = s.prompt
+            let cpos = if s.prompt_cursor > pb.len() { pb.len() } else { s.prompt_cursor }
+            let cdisp = ui.tokens.str_width_range_with(s.prompt, 0u64, cpos, ui.tokens.WidthMethod.Unicode, 4u64)
+            let sx: u32 = if cdisp >= input_w && input_w > 1u64 { (cdisp + 1u64 - input_w).to_u32() } else { 0u32 }
+            v.input_box("ai-prompt", s.prompt, tui.InputOptions {
+                foreground: c_norm,
+                background: bg,
+                cursor_col: cdisp.to_u32(),
+                cursor_row: 0u32,
+                scroll_x: sx,
+                scroll_y: 0u32,
+                width: .Fill,
+                height: tui.Sizing.fixed(1u16),
+            })
+        },
+        AiInlinePhase.Preview => {
+            v.text(">", tui.TextOptions { foreground: c_green, background: bg, bold: true })
+            let sb: [u8] = s.suggestion
+            let cpos = if s.suggestion_cursor > sb.len() { sb.len() } else { s.suggestion_cursor }
+            let cdisp = ui.tokens.str_width_range_with(s.suggestion, 0u64, cpos, ui.tokens.WidthMethod.Unicode, 4u64)
+            let sx: u32 = if cdisp >= input_w && input_w > 1u64 { (cdisp + 1u64 - input_w).to_u32() } else { 0u32 }
+            v.input_box("ai-command", s.suggestion, tui.InputOptions {
+                foreground: c_green,
+                background: bg,
+                cursor_col: cdisp.to_u32(),
+                cursor_row: 0u32,
+                scroll_x: sx,
+                scroll_y: 0u32,
+                width: .Fill,
+                height: tui.Sizing.fixed(1u16),
+            })
+        },
+        AiInlinePhase.Error => {
+            v.text("!", tui.TextOptions { foreground: c_red, background: bg, bold: true })
+            v.text_untrusted(s.error_msg, tui.TextOptions { foreground: c_red, background: bg, width: .Fill })
+        },
+    }
+    v.end(move inp_row)
+
+    // Row 4: Context / status row (Fill absorbs extra height when terminal > 6 rows)
+    let ctx_row = v.open_row(tui.Box {
+        width: .Fill,
+        height: .Fill,
+        background: bg,
+        padding: tui.Insets.x(1u8),
+        clip: true,
+    })
+    let ctx_text = match s.phase {
+        AiInlinePhase.Prompt => if s.status_msg.len() > 0u64 {
+            s.status_msg.clone()
+        } else {
+            "Describe the shell command you want in plain language."
+        },
+        AiInlinePhase.Preview => "Prompt: ${s.prompt}",
+        AiInlinePhase.Error => "Endpoint: ${s.endpoint}",
+    }
+    v.text_untrusted(ctx_text, tui.TextOptions { foreground: c_gray, background: bg, width: .Fill })
+    v.end(move ctx_row)
+
+    // Row 5: Divider
+    v.divider(tui.DividerOptions { foreground: c_gray })
+
+    // Row 6: Footer keybind hints
+    let ftr = v.open_row(tui.Box {
+        width: .Fill,
+        height: tui.Sizing.fixed(1u16),
+        background: bg,
+        padding: tui.Insets.x(1u8),
+    })
+    let st_key = tui.Style { foreground: c_blue, background: bg, bold: true }
+    let st_desc = tui.Style { foreground: c_gray, background: bg }
+    let rg = v.open_rich(tui.TextOptions { foreground: c_gray, background: bg, width: .Fill })
+    match s.phase {
+        AiInlinePhase.Prompt => {
+            v.span("<enter>", st_key)
+            v.span(": ask  ", st_desc)
+            v.span("<esc/ctrl-c>", st_key)
+            v.span(": cancel", st_desc)
+        },
+        AiInlinePhase.Preview => {
+            v.span("<enter/tab>", st_key)
+            v.span(": insert  ", st_desc)
+            v.span("<ctrl-x>", st_key)
+            v.span(": run  ", st_desc)
+            v.span("<up>", st_key)
+            v.span(": edit prompt  ", st_desc)
+            v.span("<esc>", st_key)
+            v.span(": cancel", st_desc)
+        },
+        AiInlinePhase.Error => {
+            v.span("<r>", st_key)
+            v.span(": retry  ", st_desc)
+            v.span("<esc/enter>", st_key)
+            v.span(": close", st_desc)
+        },
+    }
+    v.end_rich(move rg)
+    v.end(move ftr)
+}
+
+/// Pure event handler for `AiInlineState` (unit-testable headless with `tui.TestApp`).
+pub fn handle_ai_inline_event(mut s: AiInlineState, ev: terminal.Event) -> tui.Action {
+    if ev is terminal.Event.Resize { .. } {
+        return tui.Action.Redraw
+    }
+    let terminal.Event.Key { code, mods, kind, .. } = ev else {
+        return tui.Action.None
+    }
+    if kind == terminal.KEY_RELEASE { return tui.Action.None }
+    let ctrl = (mods & terminal.MOD_CTRL) != 0u8
+    let alt = (mods & terminal.MOD_ALT) != 0u8
+
+    // Global Esc / Ctrl+C
+    if code == terminal.KEY_ESCAPE || (ctrl && (code == 99u32 || code == 67u32)) {
+        if s.phase == AiInlinePhase.Error {
+            s.outcome = AiInlineOutcome.Failed { err: s.error_msg.clone() }
+        } else {
+            s.outcome = AiInlineOutcome.Cancel
+        }
+        return tui.Action.Quit
+    }
+
+    match s.phase {
+        AiInlinePhase.Prompt => {
+            if code == terminal.KEY_ENTER {
+                let tr = s.prompt.trim()
+                if tr.len() == 0u64 {
+                    s.status_msg = "Type a request first, or press Esc to cancel"
+                    return tui.Action.Redraw
+                }
+                s.needs_submit = true
+                s.status_msg = "Asking ${s.model}..."
+                return tui.Action.Redraw
+            }
+            let (changed, nt, nc) = ait_edit_line_key(s.prompt.clone(), s.prompt_cursor, code, ctrl, alt)
+            if changed {
+                s.prompt = nt
+                s.prompt_cursor = nc
+                s.status_msg = ""
+                return tui.Action.Redraw
+            }
+            tui.Action.None
+        },
+        AiInlinePhase.Preview => {
+            // Up -> go back to Prompt to refine the natural-language request
+            if code == terminal.KEY_UP {
+                s.phase = AiInlinePhase.Prompt
+                s.status_msg = ""
+                return tui.Action.Redraw
+            }
+            // Ctrl+X or Alt+Enter or Ctrl+Enter -> accept & execute (`__atuin_accept__:<cmd>`)
+            if (ctrl && (code == 120u32 || code == 88u32)) || ((alt || ctrl) && code == terminal.KEY_ENTER) {
+                let tr = s.suggestion.trim().clone()
+                if tr.len() > 0u64 {
+                    s.outcome = AiInlineOutcome.Execute { cmd: tr }
+                } else {
+                    s.outcome = AiInlineOutcome.Cancel
+                }
+                return tui.Action.Quit
+            }
+            // Enter or Tab -> accept into prompt buffer (`<cmd>`)
+            if code == terminal.KEY_ENTER || code == terminal.KEY_TAB {
+                let tr = s.suggestion.trim().clone()
+                if tr.len() > 0u64 {
+                    s.outcome = AiInlineOutcome.Insert { cmd: tr }
+                } else {
+                    s.outcome = AiInlineOutcome.Cancel
+                }
+                return tui.Action.Quit
+            }
+            let (changed, nt, nc) = ait_edit_line_key(s.suggestion.clone(), s.suggestion_cursor, code, ctrl, alt)
+            if changed {
+                s.suggestion = nt
+                s.suggestion_cursor = nc
+                return tui.Action.Redraw
+            }
+            tui.Action.None
+        },
+        AiInlinePhase.Error => {
+            // Enter dismisses error with non-zero exit (no stderr pollution)
+            if code == terminal.KEY_ENTER {
+                s.outcome = AiInlineOutcome.Failed { err: s.error_msg.clone() }
+                return tui.Action.Quit
+            }
+            // 'r' or Backspace returns to Prompt to edit/retry
+            if (!ctrl && !alt && (code == 114u32 || code == 82u32)) || code == terminal.KEY_BACKSPACE {
+                s.phase = AiInlinePhase.Prompt
+                s.error_msg = ""
+                s.status_msg = ""
+                return tui.Action.Redraw
+            }
+            tui.Action.None
+        },
+    }
+}
+
+pub fn ai_validate_config(ai_cfg: AiConfig) -> Option<str> {
+    let ep = ai_cfg.endpoint.trim()
+    if ep.len() == 0u64 {
+        return .Some("missing AI endpoint (set BATUIN_AI_ENDPOINT or config.toml [ai])")
+    }
+    if ai_cfg.api_token.trim().len() == 0u64 && ep.contains("api.openai.com") {
+        return .Some("missing API token (set BATUIN_AI_API_TOKEN or OPENAI_API_KEY)")
+    }
+    .None
+}
+
+priv fn ai_execute_chat_request(
+    cfg: Config,
+    ai_cfg: AiConfig,
+    prompt: str,
+    inline_mode: bool,
+    verbose: bool,
+) -> (Option<str>, Option<str>) needs {
     OpenSslNative, SqliteNative, SysNative,
     std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns,
 } {
-    let ai_cfg = load_ai_config(cfg)
-    let verbose = false
-    let inline_mode = false
-    let prompt_parts: Vec<str> = []
-
-    let i: u64 = 2u64
-    if i < args.len() && args[i] == "inline" {
-        inline_mode = true
-        i += 1u64
-    }
-    while i < args.len() {
-        let a = args[i]
-        if a == "-h" || a == "--help" {
-            io_println("Run the AI shell command assistant (OpenAI-compatible over OpenSSL HTTPS)\n")
-            io_println("Usage: batuin ai [inline] [OPTIONS] <PROMPT...>\n")
-            io_println("Options:")
-            io_println("  -v, --verbose                      Enable verbose logging")
-            io_println("      --api-endpoint <URL>           Custom OpenAI-compatible API endpoint")
-            io_println("      --api-token <TOKEN>            Custom API bearer token")
-            io_println("      --model <MODEL>                Model name (default: gpt-4o-mini)")
-            return 0u8
-        }
-        if a == "-v" || a == "--verbose" { verbose = true; i += 1u64; continue }
-        if a == "--api-endpoint" && i + 1u64 < args.len() { ai_cfg.endpoint = args[i + 1u64].clone(); i += 2u64; continue }
-        if a == "--api-token" && i + 1u64 < args.len() { ai_cfg.api_token = args[i + 1u64].clone(); i += 2u64; continue }
-        if a == "--model" && i + 1u64 < args.len() { ai_cfg.model = args[i + 1u64].clone(); i += 2u64; continue }
-        prompt_parts.push(a.clone())
-        i += 1u64
-    }
-
-    let prompt_b = std.bytes.Bytes.with_capacity(128u64)
-    for k in 0u64..prompt_parts.len() {
-        if k > 0u64 { prompt_b.push_byte(' ') }
-        prompt_b.push_str(prompt_parts[k])
-    }
-    let prompt = try { prompt_b.to_str()? } catch { std.Malformed { .. } => "" }
-    if prompt.len() == 0u64 {
-        std.sys.Stdio.eprintln("usage: batuin ai [inline] [--api-endpoint URL] [--api-token TOK] [--model M] <PROMPT...>")
-        return 2u8
+    if ai_validate_config(ai_cfg.clone()) is .Some(err) {
+        return (.None, .Some(err))
     }
 
     // Gather up to 5 recent commands for grounding context
@@ -3468,23 +4947,143 @@ pub fn cmd_ai(cfg: Config, args: [str]) -> u8 needs {
         std.sys.Env.var("SHELL") ?? "sh",
         recent.view_of(),
     )
-    if verbose {
+    if verbose && !inline_mode {
         std.sys.Stdio.eprintln("batuin ai: POST ${url} (model=${ai_cfg.model})")
     }
 
-    let reply = try { ai_https_post(url, ai_cfg.api_token, req_body)? } catch {
-        SyncError { message } => {
-            std.sys.Stdio.eprintln("batuin ai: ${message}")
-            return 1u8
-        },
+    let reply_opt: Option<HttpReply> = .None
+    let err_msg: Option<str> = .None
+    try {
+        reply_opt = .Some(ai_https_post(url, ai_cfg.api_token, req_body)?)
+    } catch {
+        SyncError { message } => { err_msg = .Some(message) },
     }
+    if err_msg is .Some(e) { return (.None, .Some(e)) }
+    let .Some(reply) = reply_opt else { return (.None, .Some("AI HTTP request failed")) }
     if reply.status < 200u16 || reply.status >= 300u16 {
-        std.sys.Stdio.eprintln("batuin ai: server returned HTTP ${reply.status}: ${reply.body}")
-        return 1u8
+        return (.None, .Some("server returned HTTP ${reply.status}: ${reply.body}"))
     }
     let suggestion_opt = parse_ai_chat_response_json(reply.body)
     let .Some(suggestion) = suggestion_opt else {
-        std.sys.Stdio.eprintln("batuin ai: empty or unrecognized response from AI endpoint")
+        return (.None, .Some("empty or unrecognized response from AI endpoint"))
+    }
+    (.Some(suggestion), .None)
+}
+
+/// Runs the interactive `batuin ai inline` inline TUI (`inline_rows: 6`, `alt_screen: false`,
+/// transparent theme) and emits ONLY the accepted shell command (or `__atuin_accept__:<cmd>`)
+/// to stderr on exit 0. Cancels and errors NEVER emit error text to stderr.
+pub fn run_ai_inline_tui(cfg: Config, ai_cfg: AiConfig, inline_mode: bool, verbose: bool) -> u8 needs {
+    OpenSslNative, SqliteNative, SysNative,
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns,
+    terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
+} {
+    let state = AiInlineState.new(ai_cfg.model, ai_cfg.endpoint, ai_cfg.api_token.trim().len() > 0u64)
+    let rcfg = tui.RunConfig {
+        alt_screen: false,
+        inline_rows: 6u16,
+        mouse: false,
+        title: "batuin ai",
+    }
+    let rt = tui.Runtime.new<AiInlineMsg>(80u16, 6u16, ui.tokens.Theme.Dark, terminal.caps_from_env(), rcfg)
+    rt.set_ground_follow(false)
+    rt.set_theme(tui.Theme {})
+    let wake = terminal.WakeChannel.open()
+    defer terminal.WakeChannel.close(move wake)
+    let inbox = std.sync.Channel.new<AiInlineMsg>(16u64)
+    defer std.sync.Channel.release(inbox)
+
+    let _rc = tui.run(
+        mut rt,
+        mut state,
+        rcfg,
+        wake,
+        inbox,
+        { mut s, mut v => draw_ai_inline_tui(s, mut v) },
+        { mut _s, move _msg => tui.Action.None },
+        { mut s, ev, _rx =>
+            let act = handle_ai_inline_event(mut s, ev)
+            if s.needs_submit {
+                let (cmd_opt, err_opt) = ai_execute_chat_request(cfg.clone(), ai_cfg.clone(), s.prompt.clone(), true, verbose)
+                if cmd_opt is .Some(cmd) {
+                    s.apply_ai_success(cmd)
+                } else {
+                    s.apply_ai_error(err_opt ?? "AI request failed")
+                }
+                return tui.Action.Redraw
+            }
+            act
+        },
+    )
+
+    if format_ai_inline_stderr(state.outcome.clone()) is .Some(out_cmd) {
+        if inline_mode {
+            std.sys.Stdio.eprintln(out_cmd)
+        } else {
+            let plain = if out_cmd.starts_with("__atuin_accept__:") && out_cmd.len() > 17u64 {
+                out_cmd[17..out_cmd.len()].clone()
+            } else {
+                out_cmd
+            }
+            io_println(plain)
+        }
+    }
+    ai_inline_exit_code(state.outcome)
+}
+
+/// Entry point for `batuin ai [inline] [OPTIONS] [PROMPT/COMMAND...]`.
+pub fn cmd_ai(cfg: Config, args: [str]) -> u8 needs {
+    OpenSslNative, SqliteNative, SysNative,
+    std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns,
+    terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
+} {
+    let ai_cfg = load_ai_config(cfg)
+    let verbose = false
+    let inline_mode = false
+    let prompt_parts: Vec<str> = []
+
+    let i: u64 = 2u64
+    if i < args.len() && args[i] == "inline" {
+        inline_mode = true
+        i += 1u64
+    }
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            io_println("Run the AI shell command assistant (OpenAI-compatible over OpenSSL HTTPS)\n")
+            io_println("Usage: batuin ai [inline] [OPTIONS] [PROMPT...]\n")
+            io_println("Options:")
+            io_println("  -v, --verbose                      Enable verbose logging")
+            io_println("      --api-endpoint <URL>           Custom OpenAI-compatible API endpoint")
+            io_println("      --api-token <TOKEN>            Custom API bearer token")
+            io_println("      --model <MODEL>                Model name (default: gpt-4o-mini)")
+            return 0u8
+        }
+        if a == "-v" || a == "--verbose" { verbose = true; i += 1u64; continue }
+        if a == "--api-endpoint" && i + 1u64 < args.len() { ai_cfg.endpoint = args[i + 1u64].clone(); i += 2u64; continue }
+        if a == "--api-token" && i + 1u64 < args.len() { ai_cfg.api_token = args[i + 1u64].clone(); i += 2u64; continue }
+        if a == "--model" && i + 1u64 < args.len() { ai_cfg.model = args[i + 1u64].clone(); i += 2u64; continue }
+        prompt_parts.push(a.clone())
+        i += 1u64
+    }
+
+    let prompt_b = std.bytes.Bytes.with_capacity(128u64)
+    for k in 0u64..prompt_parts.len() {
+        if k > 0u64 { prompt_b.push_byte(' ') }
+        prompt_b.push_str(prompt_parts[k])
+    }
+    let prompt = try { prompt_b.to_str()? } catch { std.Malformed { .. } => "" }
+    if prompt.len() == 0u64 {
+        if sys_isatty_stdin() && sys_isatty_stdout() {
+            return run_ai_inline_tui(cfg, ai_cfg, inline_mode, verbose)
+        }
+        std.sys.Stdio.eprintln("batuin ai: interactive inline mode requires a TTY (or pass a prompt: batuin ai [inline] <PROMPT...>)")
+        return 1u8
+    }
+
+    let (cmd_opt, err_opt) = ai_execute_chat_request(cfg, ai_cfg, prompt, inline_mode, verbose)
+    let .Some(suggestion) = cmd_opt else {
+        std.sys.Stdio.eprintln("batuin ai: ${err_opt ?? "request failed"}")
         return 1u8
     }
     io_println(suggestion)
