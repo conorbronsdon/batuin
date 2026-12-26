@@ -3243,7 +3243,7 @@ priv fn hpack_decode_int(buf: [u8], mut pos: u64, prefix_bits: u64) -> Option<u6
 // ---------- RFC 7541 Appendix B Canonical HPACK Huffman Decoder ----------
 
 pub const DAEMON_BUILD_HEADER: str = "x-atuin-build"
-pub const DAEMON_BUILD_STR: str = "18.24.5+batuin-0.1.1"
+pub const DAEMON_BUILD_STR: str = "18.24.5+batuin-0.2.0"
 
 // Canonical code start per bit length L in 0..=30 (RFC 7541 Appendix B, Kraft sum = 2^30)
 priv const HPACK_HUFF_FIRST: [u64; 31] = [

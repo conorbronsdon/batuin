@@ -93,8 +93,8 @@ jobs:
         env:
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          export CPATH="$(brew --prefix openssl@3)/include:$(brew --prefix sqlite)/include:${CPATH:-}"
-          export LIBRARY_PATH="$(brew --prefix openssl@3)/lib:$(brew --prefix sqlite)/lib:${LIBRARY_PATH:-}"
+          export CPATH="$(brew --prefix openssl@3)/include:$(brew --prefix sqlite)/include:$(brew --prefix zstd)/include:$(brew --prefix libsodium)/include:${CPATH:-}"
+          export LIBRARY_PATH="$(brew --prefix openssl@3)/lib:$(brew --prefix sqlite)/lib:$(brew --prefix zstd)/lib:$(brew --prefix libsodium)/lib:${LIBRARY_PATH:-}"
           blood pkg fetch
           blood check --all-errors
           mkdir -p dist

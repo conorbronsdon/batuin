@@ -50,11 +50,11 @@ Measured on Linux `x86_64` against a real `67.4 MiB` / `126,418`-row `history.db
 
 ## Quick Install (Prebuilt Binary)
 
-Prebuilt Linux `x86_64` binaries (`glibc >= 2.34`, `libsodium` statically linked; requires system `libsqlite3` and OpenSSL 3) are published on [GitHub Releases](https://github.com/minpeter/batuin/releases):
+Prebuilt Linux `x86_64` binaries (`glibc >= 2.34`, `libsodium` statically linked; requires system `libsqlite3`, OpenSSL 3, and `libzstd`) are published on [GitHub Releases](https://github.com/minpeter/batuin/releases):
 
 ```bash
 mkdir -p ~/.local/bin
-curl -fsSL https://github.com/minpeter/batuin/releases/download/v0.1.1/batuin-v0.1.1-linux-x86_64.tar.gz \
+curl -fsSL https://github.com/minpeter/batuin/releases/download/v0.2.0/batuin-v0.2.0-linux-x86_64.tar.gz \
   | tar -xz -C ~/.local/bin batuin
 batuin --version
 ```
