@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./assets/banner.png" alt="batuin: Atuin 18.24.5 shell history, rewritten in Blood" width="100%" />
+</p>
+
 # batuin
 
 Pure **MIT clean-room** reimplementation of the Atuin shell history CLI, interactive `Ctrl+R` TUI fuzzy search, and Sync v2 client written in **Blood** (`anomalyco/blood`).
@@ -10,7 +14,7 @@ Pure **MIT clean-room** reimplementation of the Atuin shell history CLI, interac
   - All cryptography (`PASETO v4.local`, `PASERK v4` `k4.local.` / `k4.lid.` / `k4.local-wrap.pie.`, `BLAKE2b`, `XChaCha20-Poly1305`, `Argon2id`, `SHA-256`, CSPRNG, constant-time verify) runs through `libsodium` (`csrc/batuin_sodium.c`).
   - All HTTPS transport runs through OpenSSL 3.x (`csrc/batuin_openssl.c` + `OpenSslTls` layer on `pkg/http`), with full TLS 1.3 and system/custom CA (`BATUIN_CA_CERT`) verification.
   - Zero usage of Blood pre-alpha `std.crypto`, `pkg/tls`, or `pkg/jwt`.
-- **Small & fast**: ~2.35 MiB release binary (**21.4× smaller** than `atuin 18.24.5`'s 50.23 MiB), ~8.5 MiB shell-hook RSS (**2.6×–2.8× lower**), and **<1 ms p50** per-keystroke TUI fuzzy search + frame render on a 67.4 MiB / 126K-row real history database.
+- **Small & fast**: `4.65 MiB` release binary (**10.8× smaller** than `atuin 18.24.5`'s `50.23 MiB`), `~8.5 MiB` shell-hook RSS (**2.7× lower**), and **<1 ms p50** per-keystroke TUI fuzzy search + frame render on a `67.4 MiB` / 126K-row real history database.
 
 ## Prerequisites
 
