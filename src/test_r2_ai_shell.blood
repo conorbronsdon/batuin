@@ -507,3 +507,47 @@ test "r2_track_a: 9-harness cross-harness resume --in materializes valid structu
         assert rep.messages_imported >= 27u64
     }
 }
+
+test "r2_ai_shell: Track A threads_upsert_message ID-less message hash without overflow crash" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-ta-th")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = "${std.r#test.TempDir.path(td)}/threads.db"
+
+        let db_opt: Option<SqliteDb> = try { .Some(open_threads_db(db_path, false)?) } catch { _ => .None }
+        let .Some(tdb) = db_opt else { assert false; return }
+        defer tdb.close()
+
+        // ID-less message triggers `ait_content_key` FNV-1a 64-bit wrapping hash (previously panicked on checked multiply)
+        let msg1 = "{\"role\":\"user\",\"time\":1750000000,\"content\":[{\"type\":\"text\",\"text\":\"hello from id-less push with long content to trigger multi-step wrapping FNV-1a 64-bit multiply\"}]}"
+        let tid1_opt: Option<str> = try {
+            threads_upsert_message(tdb, "claude", "sess_idless_1", msg1, "box:u")?
+        } catch { _ => .None }
+        let .Some(tid1) = tid1_opt else { assert false; return }
+        assert tid1.len() > 0u64
+
+        // Pushing the exact same ID-less message again must deduplicate idempotently
+        let tid2_opt: Option<str> = try {
+            threads_upsert_message(tdb, "claude", "sess_idless_1", msg1, "box:u")?
+        } catch { _ => .None }
+        let .Some(tid2) = tid2_opt else { assert false; return }
+        assert tid2 == tid1
+
+        let empty_roles: Vec<str> = []
+        let msgs1 = try { threads_read_messages(tdb, tid1, 0i64, 0u64, .None, empty_roles.view_of())? } catch { _ => [] }
+        assert msgs1.len() == 1u64
+
+        // Distinct ID-less message appends cleanly
+        let msg2 = "{\"role\":\"assistant\",\"time\":1750000005,\"content\":[{\"type\":\"text\",\"text\":\"second reply without explicit message id\"}]}"
+        let tid3_opt: Option<str> = try {
+            threads_upsert_message(tdb, "claude", "sess_idless_1", msg2, "box:u")?
+        } catch { _ => .None }
+        let .Some(tid3) = tid3_opt else { assert false; return }
+        assert tid3 == tid1
+
+        let msgs2 = try { threads_read_messages(tdb, tid1, 0i64, 0u64, .None, empty_roles.view_of())? } catch { _ => [] }
+        assert msgs2.len() == 2u64
+    }
+}

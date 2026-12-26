@@ -2,7 +2,7 @@
 /// shell history CLI, interactive Ctrl+R fuzzy TUI, and Sync v2 client.
 namespace batuin
 
-pub const BATUIN_VERSION: str = "0.1.0"
+pub const BATUIN_VERSION: str = "0.1.1"
 
 priv fn print_usage() needs { std.sys.Stdio } {
     io_println("batuin ${BATUIN_VERSION} — MIT clean-room Atuin 18.24.5 compatible shell history CLI (Blood)\n")
@@ -77,12 +77,12 @@ priv fn parse_u64_or(s: str, fallback: u64) -> u64 {
 
 // ---------- `batuin init` ----------
 
-priv fn cmd_init(args: [str]) -> u8 needs { std.sys.Stdio } {
+priv fn cmd_init(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     if args.len() >= 3u64 && (args[2] == "-h" || args[2] == "--help") {
         io_println("Usage: batuin init <zsh|bash|fish|nu|xonsh|powershell> [--disable-ctrl-r] [--disable-up-arrow] [--disable-ai] [--bind-ai-resume]")
         return 0u8
     }
-    cmd_init_entry(args)
+    cmd_init_entry_loaded(args)
 }
 
 // ---------- `batuin history ...` ----------

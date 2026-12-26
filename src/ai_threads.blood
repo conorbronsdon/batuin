@@ -242,19 +242,34 @@ priv fn ait_extract_content_blocks(root: std.json.Value) -> (str, str) {
     (t_str, tn_str)
 }
 
+/// Overflow-safe 64-bit wrapping multiplication `(a * b) mod 2^64` using 32-bit halves.
+/// Every intermediate product and sum is strictly bounded below `2^64`.
+priv fn ait_wrapping_mul_u64(a: u64, b: u64) -> u64 {
+    let a_lo = a & 0xffffffffu64
+    let a_hi = a >> 32u64
+    let b_lo = b & 0xffffffffu64
+    let b_hi = b >> 32u64
+    let lo_lo = a_lo * b_lo
+    let mid1 = (a_hi * b_lo) & 0xffffffffu64
+    let mid2 = (a_lo * b_hi) & 0xffffffffu64
+    let hi = (((lo_lo >> 32u64) + mid1 + mid2) & 0xffffffffu64) << 32u64
+    hi | (lo_lo & 0xffffffffu64)
+}
+
 priv fn ait_content_key(thread_id: str, role: str, ts_ns: i64, text: str) -> str {
-    // Deterministic FNV-1a 64-bit hex key for id-less pushed messages
+    // Deterministic FNV-1a 64-bit key for id-less pushed messages (wrapping arithmetic).
+    let fnv_prime: u64 = 1099511628211u64
     let h: u64 = 14695981039346656037u64
     let parts: [str; 3] = [thread_id.clone(), role.clone(), text.clone()]
     for p in parts {
         let pb: [u8] = p
         for i in 0u64..pb.len() {
-            h = (h ^ pb[i].to_u64()) * 1099511628211u64
+            h = ait_wrapping_mul_u64(h ^ pb[i].to_u64(), fnv_prime)
         }
-        h = (h ^ 0xffu64) * 1099511628211u64
+        h = ait_wrapping_mul_u64(h ^ 0xffu64, fnv_prime)
     }
     let tsu = if ts_ns < 0i64 { 0u64 } else { ts_ns.to_u64() }
-    h = (h ^ tsu) * 1099511628211u64
+    h = ait_wrapping_mul_u64(h ^ tsu, fnv_prime)
     "msg_${h}"
 }
 
@@ -4399,7 +4414,7 @@ priv fn ai_https_post(url: str, token: str, json_body: str) -> HttpReply needs {
     OpenSslNative, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns,
 } fails { SyncError } {
     let req = http.ClientRequest.new(http.Method.Post, url)
-    req = try { req.with_header("User-Agent", "batuin/0.1.0")? } catch {
+    req = try { req.with_header("User-Agent", "batuin/${BATUIN_VERSION}")? } catch {
         _ => fail SyncError { message: "failed to set User-Agent header" },
     }
     if token.len() > 0u64 {

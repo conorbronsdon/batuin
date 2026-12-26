@@ -206,55 +206,763 @@ priv fn is_fuzzy_like(m: SearchMode) -> bool {
     m == SearchMode.Fuzzy || m == SearchMode.Skim || m == SearchMode.DaemonFuzzy
 }
 
-priv fn score_term_on_bytes(
-    mut m: fuzzy.Matcher,
-    term: fuzzy.Term,
-    hay: [u8],
+// ---------- Pure-Blood Thompson NFA Regex Engine (O(N*M), zero FFI / zero ReDoS) ----------
+
+@derive(Copy)
+priv enum RxOp {
+    Byte { b: u8, sensitive: bool },
+    Any,
+    Class { w0: u64, w1: u64, w2: u64, w3: u64 },
+    Start,
+    End,
+    WordBound { neg: bool },
+    Jump { to: u64 },
+    Split { a: u64, b: u64 },
+    Match,
+}
+
+priv struct CompiledRegex {
+    ops: Vec<RxOp>,
+    valid: bool,
+}
+
+priv fn rx_cls_set(mut w0: u64, mut w1: u64, mut w2: u64, mut w3: u64, b: u8) {
+    let idx = b.to_u64()
+    if idx < 64u64 { w0 = w0 | (1u64 << idx) }
+    else if idx < 128u64 { w1 = w1 | (1u64 << (idx - 64u64)) }
+    else if idx < 192u64 { w2 = w2 | (1u64 << (idx - 128u64)) }
+    else { w3 = w3 | (1u64 << (idx - 192u64)) }
+}
+
+priv fn rx_cls_set_smart(mut w0: u64, mut w1: u64, mut w2: u64, mut w3: u64, b: u8, sensitive: bool) {
+    rx_cls_set(mut w0, mut w1, mut w2, mut w3, b)
+    if !sensitive {
+        if b >= 'a' && b <= 'z' { rx_cls_set(mut w0, mut w1, mut w2, mut w3, b - 32u8) }
+        else if b >= 'A' && b <= 'Z' { rx_cls_set(mut w0, mut w1, mut w2, mut w3, b + 32u8) }
+    }
+}
+
+priv fn rx_cls_has(w0: u64, w1: u64, w2: u64, w3: u64, b: u8) -> bool {
+    let idx = b.to_u64()
+    if idx < 64u64 { ((w0 >> idx) & 1u64) != 0u64 }
+    else if idx < 128u64 { ((w1 >> (idx - 64u64)) & 1u64) != 0u64 }
+    else if idx < 192u64 { ((w2 >> (idx - 128u64)) & 1u64) != 0u64 }
+    else { ((w3 >> (idx - 192u64)) & 1u64) != 0u64 }
+}
+
+priv fn rx_cls_add_digits(mut w0: u64, mut w1: u64, mut w2: u64, mut w3: u64) {
+    for b in 48u8..58u8 { rx_cls_set(mut w0, mut w1, mut w2, mut w3, b) }
+}
+
+priv fn rx_cls_add_word(mut w0: u64, mut w1: u64, mut w2: u64, mut w3: u64) {
+    rx_cls_add_digits(mut w0, mut w1, mut w2, mut w3)
+    for b in 65u8..91u8 { rx_cls_set(mut w0, mut w1, mut w2, mut w3, b) }
+    for b in 97u8..123u8 { rx_cls_set(mut w0, mut w1, mut w2, mut w3, b) }
+    rx_cls_set(mut w0, mut w1, mut w2, mut w3, '_')
+}
+
+priv fn rx_cls_add_space(mut w0: u64, mut w1: u64, mut w2: u64, mut w3: u64) {
+    rx_cls_set(mut w0, mut w1, mut w2, mut w3, ' ')
+    rx_cls_set(mut w0, mut w1, mut w2, mut w3, '\t')
+    rx_cls_set(mut w0, mut w1, mut w2, mut w3, '\n')
+    rx_cls_set(mut w0, mut w1, mut w2, mut w3, '\r')
+    rx_cls_set(mut w0, mut w1, mut w2, mut w3, 11u8)
+    rx_cls_set(mut w0, mut w1, mut w2, mut w3, 12u8)
+}
+
+@inline
+priv fn rx_is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+priv fn rx_is_word_boundary(hay: [u8], pos: u64) -> bool {
+    let left = pos > 0u64 && rx_is_word_byte(hay[pos - 1u64])
+    let right = pos < hay.len() && rx_is_word_byte(hay[pos])
+    left != right
+}
+
+priv fn rx_append_relocated(mut dst: Vec<RxOp>, src: [RxOp], delta: u64) {
+    for i in 0u64..src.len() {
+        let op = match src[i] {
+            RxOp.Jump { to } => RxOp.Jump { to: to + delta },
+            RxOp.Split { a, b } => RxOp.Split { a: a + delta, b: b + delta },
+            other => other,
+        }
+        dst.push(op)
+    }
+}
+
+priv struct RxParser {
+    pat: [u8],
+    pos: u64,
     sensitive: bool,
+    failed: bool,
+    depth: u64,
+}
+
+priv fn rx_parse_escape_op(mut p: RxParser) -> Option<RxOp> {
+    if p.pos >= p.pat.len() {
+        p.failed = true
+        return .None
+    }
+    let c = p.pat[p.pos]
+    p.pos += 1u64
+    if c == 'd' || c == 'D' {
+        let w0: u64 = 0u64
+        let w1: u64 = 0u64
+        let w2: u64 = 0u64
+        let w3: u64 = 0u64
+        rx_cls_add_digits(mut w0, mut w1, mut w2, mut w3)
+        if c == 'D' {
+            w0 = w0 ^ 0xffffffffffffffffu64
+            w1 = w1 ^ 0xffffffffffffffffu64
+            w2 = w2 ^ 0xffffffffffffffffu64
+            w3 = w3 ^ 0xffffffffffffffffu64
+        }
+        return .Some(RxOp.Class { w0, w1, w2, w3 })
+    }
+    if c == 'w' || c == 'W' {
+        let w0: u64 = 0u64
+        let w1: u64 = 0u64
+        let w2: u64 = 0u64
+        let w3: u64 = 0u64
+        rx_cls_add_word(mut w0, mut w1, mut w2, mut w3)
+        if c == 'W' {
+            w0 = w0 ^ 0xffffffffffffffffu64
+            w1 = w1 ^ 0xffffffffffffffffu64
+            w2 = w2 ^ 0xffffffffffffffffu64
+            w3 = w3 ^ 0xffffffffffffffffu64
+        }
+        return .Some(RxOp.Class { w0, w1, w2, w3 })
+    }
+    if c == 's' || c == 'S' {
+        let w0: u64 = 0u64
+        let w1: u64 = 0u64
+        let w2: u64 = 0u64
+        let w3: u64 = 0u64
+        rx_cls_add_space(mut w0, mut w1, mut w2, mut w3)
+        if c == 'S' {
+            w0 = w0 ^ 0xffffffffffffffffu64
+            w1 = w1 ^ 0xffffffffffffffffu64
+            w2 = w2 ^ 0xffffffffffffffffu64
+            w3 = w3 ^ 0xffffffffffffffffu64
+        }
+        return .Some(RxOp.Class { w0, w1, w2, w3 })
+    }
+    if c == 'b' { return .Some(RxOp.WordBound { neg: false }) }
+    if c == 'B' { return .Some(RxOp.WordBound { neg: true }) }
+    if c == 't' { return .Some(RxOp.Byte { b: '\t', sensitive: true }) }
+    if c == 'n' { return .Some(RxOp.Byte { b: '\n', sensitive: true }) }
+    if c == 'r' { return .Some(RxOp.Byte { b: '\r', sensitive: true }) }
+    .Some(RxOp.Byte { b: c, sensitive: p.sensitive })
+}
+
+priv fn rx_parse_char_class(mut p: RxParser) -> Option<RxOp> {
+    let n = p.pat.len()
+    let neg = false
+    if p.pos < n && p.pat[p.pos] == '^' {
+        neg = true
+        p.pos += 1u64
+    }
+    let w0: u64 = 0u64
+    let w1: u64 = 0u64
+    let w2: u64 = 0u64
+    let w3: u64 = 0u64
+    let first = true
+    let closed = false
+    while p.pos < n {
+        let c = p.pat[p.pos]
+        if c == ']' && !first {
+            p.pos += 1u64
+            closed = true
+            break
+        }
+        first = false
+        if c == '\\' {
+            p.pos += 1u64
+            if p.pos >= n { p.failed = true; return .None }
+            let e = p.pat[p.pos]
+            p.pos += 1u64
+            if e == 'd' { rx_cls_add_digits(mut w0, mut w1, mut w2, mut w3); continue }
+            if e == 'w' { rx_cls_add_word(mut w0, mut w1, mut w2, mut w3); continue }
+            if e == 's' { rx_cls_add_space(mut w0, mut w1, mut w2, mut w3); continue }
+            let lit = if e == 't' { '\t' } else if e == 'n' { '\n' } else if e == 'r' { '\r' } else { e }
+            rx_cls_set_smart(mut w0, mut w1, mut w2, mut w3, lit, p.sensitive)
+            continue
+        }
+        p.pos += 1u64
+        // Check range `c-end`
+        if p.pos + 1u64 < n && p.pat[p.pos] == '-' && p.pat[p.pos + 1u64] != ']' {
+            p.pos += 1u64
+            let hi_c = p.pat[p.pos]
+            p.pos += 1u64
+            if hi_c == '\\' && p.pos < n {
+                hi_c = p.pat[p.pos]
+                p.pos += 1u64
+            }
+            if c > hi_c {
+                p.failed = true
+                return .None
+            }
+            let cur_u = c.to_u64()
+            let hi_u = hi_c.to_u64()
+            while cur_u <= hi_u {
+                rx_cls_set_smart(mut w0, mut w1, mut w2, mut w3, cur_u.to_u8(), p.sensitive)
+                cur_u += 1u64
+            }
+            continue
+        }
+        rx_cls_set_smart(mut w0, mut w1, mut w2, mut w3, c, p.sensitive)
+    }
+    if !closed {
+        p.failed = true
+        return .None
+    }
+    if neg {
+        w0 = w0 ^ 0xffffffffffffffffu64
+        w1 = w1 ^ 0xffffffffffffffffu64
+        w2 = w2 ^ 0xffffffffffffffffu64
+        w3 = w3 ^ 0xffffffffffffffffu64
+    }
+    .Some(RxOp.Class { w0, w1, w2, w3 })
+}
+
+priv fn rx_parse_u64_digits(mut p: RxParser) -> Option<u64> {
+    let n = p.pat.len()
+    let start = p.pos
+    let val: u64 = 0u64
+    while p.pos < n && p.pat[p.pos] >= '0' && p.pat[p.pos] <= '9' {
+        let d = (p.pat[p.pos] - '0').to_u64()
+        if val < 1000u64 { val = val * 10u64 + d }
+        p.pos += 1u64
+    }
+    if p.pos == start { .None } else { .Some(val) }
+}
+
+priv fn rx_parse_atom(mut p: RxParser) -> Vec<RxOp> {
+    let out: Vec<RxOp> = []
+    if p.failed || p.pos >= p.pat.len() { return out }
+    let c = p.pat[p.pos]
+    if c == ')' || c == '|' { return out }
+    if c == '*' || c == '+' || c == '?' {
+        p.failed = true
+        return out
+    }
+    if c == '(' {
+        if p.depth >= 32u64 {
+            p.failed = true
+            return out
+        }
+        p.pos += 1u64
+        // Optional non-capturing `(?:...)`
+        if p.pos + 1u64 < p.pat.len() && p.pat[p.pos] == '?' && p.pat[p.pos + 1u64] == ':' {
+            p.pos += 2u64
+        }
+        p.depth += 1u64
+        let inner = rx_parse_alt(mut p)
+        p.depth -= 1u64
+        if p.failed || p.pos >= p.pat.len() || p.pat[p.pos] != ')' {
+            p.failed = true
+            return []
+        }
+        p.pos += 1u64
+        return inner
+    }
+    if c == '[' {
+        p.pos += 1u64
+        if rx_parse_char_class(mut p) is .Some(op) { out.push(op) }
+        return out
+    }
+    if c == '\\' {
+        p.pos += 1u64
+        if rx_parse_escape_op(mut p) is .Some(op) { out.push(op) }
+        return out
+    }
+    p.pos += 1u64
+    if c == '.' { out.push(RxOp.Any); return out }
+    if c == '^' { out.push(RxOp.Start); return out }
+    if c == '$' { out.push(RxOp.End); return out }
+    out.push(RxOp.Byte { b: c, sensitive: p.sensitive })
+    out
+}
+
+priv fn rx_parse_quant(mut p: RxParser) -> Vec<RxOp> {
+    let sub = rx_parse_atom(mut p)
+    if p.failed || sub.len() == 0u64 { return sub }
+    if p.pos >= p.pat.len() { return sub }
+    let q = p.pat[p.pos]
+    if q == '*' || q == '+' || q == '?' {
+        p.pos += 1u64
+        // Optional lazy modifier `??` / `*?` / `+?`
+        if p.pos < p.pat.len() && p.pat[p.pos] == '?' { p.pos += 1u64 }
+        let out: Vec<RxOp> = Vec.with_capacity(sub.len() + 2u64)
+        if q == '?' {
+            out.push(RxOp.Split { a: 1u64, b: sub.len() + 1u64 })
+            rx_append_relocated(mut out, sub.view_of(), 1u64)
+            return out
+        }
+        if q == '*' {
+            out.push(RxOp.Split { a: 1u64, b: sub.len() + 2u64 })
+            rx_append_relocated(mut out, sub.view_of(), 1u64)
+            out.push(RxOp.Jump { to: 0u64 })
+            return out
+        }
+        // '+'
+        rx_append_relocated(mut out, sub.view_of(), 0u64)
+        out.push(RxOp.Split { a: 0u64, b: sub.len() + 1u64 })
+        return out
+    }
+    if q == '{' {
+        let saved = p.pos
+        p.pos += 1u64
+        let min_opt = rx_parse_u64_digits(mut p)
+        if min_opt is .Some(min_n) {
+            let max_opt: Option<u64> = .Some(min_n)
+            let ok = false
+            if p.pos < p.pat.len() && p.pat[p.pos] == '}' {
+                p.pos += 1u64
+                ok = true
+            } else if p.pos < p.pat.len() && p.pat[p.pos] == ',' {
+                p.pos += 1u64
+                if p.pos < p.pat.len() && p.pat[p.pos] == '}' {
+                    p.pos += 1u64
+                    max_opt = .None
+                    ok = true
+                } else {
+                    let hi_opt = rx_parse_u64_digits(mut p)
+                    if hi_opt is .Some(hi_n) && p.pos < p.pat.len() && p.pat[p.pos] == '}' {
+                        p.pos += 1u64
+                        max_opt = .Some(hi_n)
+                        ok = true
+                    }
+                }
+            }
+            if ok {
+                if p.pos < p.pat.len() && p.pat[p.pos] == '?' { p.pos += 1u64 }
+                if max_opt is .Some(max_n) {
+                    if max_n < min_n { p.failed = true; return [] }
+                }
+                let eff_min = if min_n > 32u64 { 32u64 } else { min_n }
+                let out: Vec<RxOp> = []
+                for _k in 0u64..eff_min {
+                    let base = out.len()
+                    rx_append_relocated(mut out, sub.view_of(), base)
+                }
+                match max_opt {
+                    .Some(max_n) => {
+                        let eff_max = if max_n > 32u64 { 32u64 } else { max_n }
+                        let opt_cnt = if eff_max > eff_min { eff_max - eff_min } else { 0u64 }
+                        for _k in 0u64..opt_cnt {
+                            let base = out.len()
+                            out.push(RxOp.Split { a: base + 1u64, b: base + 1u64 + sub.len() })
+                            rx_append_relocated(mut out, sub.view_of(), base + 1u64)
+                        }
+                    },
+                    .None => {
+                        let base = out.len()
+                        out.push(RxOp.Split { a: base + 1u64, b: base + 2u64 + sub.len() })
+                        rx_append_relocated(mut out, sub.view_of(), base + 1u64)
+                        out.push(RxOp.Jump { to: base })
+                    },
+                }
+                return out
+            }
+        }
+        // Not a valid `{m,n}` quantifier; rewind and treat `{` as literal next iteration
+        p.pos = saved
+    }
+    sub
+}
+
+priv fn rx_parse_cat(mut p: RxParser) -> Vec<RxOp> {
+    let out: Vec<RxOp> = []
+    while !p.failed && p.pos < p.pat.len() {
+        let c = p.pat[p.pos]
+        if c == ')' || c == '|' { break }
+        let part = rx_parse_quant(mut p)
+        if p.failed { return [] }
+        if out.len() + part.len() > 4096u64 {
+            p.failed = true
+            return []
+        }
+        let base = out.len()
+        rx_append_relocated(mut out, part.view_of(), base)
+    }
+    out
+}
+
+priv fn rx_parse_alt(mut p: RxParser) -> Vec<RxOp> {
+    let left = rx_parse_cat(mut p)
+    if p.failed { return [] }
+    while !p.failed && p.pos < p.pat.len() && p.pat[p.pos] == '|' {
+        p.pos += 1u64
+        let right = rx_parse_cat(mut p)
+        if p.failed { return [] }
+        if left.len() + right.len() + 2u64 > 4096u64 {
+            p.failed = true
+            return []
+        }
+        let combined: Vec<RxOp> = Vec.with_capacity(left.len() + right.len() + 2u64)
+        let a_start = 1u64
+        let jmp_idx = 1u64 + left.len()
+        let b_start = jmp_idx + 1u64
+        let after = b_start + right.len()
+        combined.push(RxOp.Split { a: a_start, b: b_start })
+        rx_append_relocated(mut combined, left.view_of(), a_start)
+        combined.push(RxOp.Jump { to: after })
+        rx_append_relocated(mut combined, right.view_of(), b_start)
+        left = combined
+    }
+    left
+}
+
+priv fn compile_regex(pat: str, sensitive: bool) -> CompiledRegex {
+    let pb: [u8] = pat
+    if pb.len() == 0u64 {
+        let ops: Vec<RxOp> = [RxOp.Match]
+        return CompiledRegex { ops, valid: true }
+    }
+    let parser = RxParser { pat: pb, pos: 0u64, sensitive, failed: false, depth: 0u64 }
+    let ops = rx_parse_alt(mut parser)
+    if parser.failed || parser.pos != pb.len() {
+        return CompiledRegex { ops: [], valid: false }
+    }
+    ops.push(RxOp.Match)
+    CompiledRegex { ops, valid: true }
+}
+
+priv fn rx_add_state(
+    ops: [RxOp],
+    mut list: Vec<u64>,
+    mut seen_gen: Vec<u64>,
+    gen: u64,
+    start_pc: u64,
+    hay: [u8],
+    pos: u64,
+) -> bool {
+    let stack: Vec<u64> = [start_pc]
+    while stack.len() > 0u64 {
+        let pc = stack.pop() ?? 0u64
+        if pc >= ops.len() || seen_gen[pc] == gen { continue }
+        seen_gen[pc] = gen
+        match ops[pc] {
+            RxOp.Match => return true,
+            RxOp.Jump { to } => stack.push(to),
+            RxOp.Split { a, b } => {
+                stack.push(b)
+                stack.push(a)
+            },
+            RxOp.Start => {
+                if pos == 0u64 { stack.push(pc + 1u64) }
+            },
+            RxOp.End => {
+                if pos == hay.len() { stack.push(pc + 1u64) }
+            },
+            RxOp.WordBound { neg } => {
+                if rx_is_word_boundary(hay, pos) != neg { stack.push(pc + 1u64) }
+            },
+            _ => list.push(pc),
+        }
+    }
+    false
+}
+
+priv fn rx_matches(prog: CompiledRegex, hay: [u8]) -> bool {
+    if !prog.valid { return false }
+    let ops = prog.ops.view_of()
+    let nops = ops.len()
+    if nops == 0u64 { return false }
+    let seen_gen: Vec<u64> = Vec.with_capacity(nops)
+    for _i in 0u64..nops { seen_gen.push(0u64) }
+    let curr: Vec<u64> = Vec.with_capacity(32u64)
+    let next: Vec<u64> = Vec.with_capacity(32u64)
+    let gen: u64 = 1u64
+    let hlen = hay.len()
+    let pos: u64 = 0u64
+    while pos <= hlen {
+        if rx_add_state(ops, mut curr, mut seen_gen, gen, 0u64, hay, pos) {
+            return true
+        }
+        if pos == hlen { break }
+        let ch = hay[pos]
+        next.clear()
+        gen += 1u64
+        let next_pos = pos + 1u64
+        for ci in 0u64..curr.len() {
+            let pc = curr[ci]
+            let matched = match ops[pc] {
+                RxOp.Byte { b, sensitive } => {
+                    if sensitive { ch == b } else { ascii_lower(ch) == ascii_lower(b) }
+                },
+                RxOp.Any => ch != '\n',
+                RxOp.Class { w0, w1, w2, w3 } => rx_cls_has(w0, w1, w2, w3, ch),
+                _ => false,
+            }
+            if matched {
+                if rx_add_state(ops, mut next, mut seen_gen, gen, pc + 1u64, hay, next_pos) {
+                    return true
+                }
+            }
+        }
+        let tmp = curr
+        curr = next
+        next = tmp
+        pos = next_pos
+    }
+    false
+}
+
+@derive(std.Eq, std.Show, Copy)
+priv enum SearchTokKind {
+    Plain,
+    Exact,
+    Prefix,
+    Suffix,
+    Full,
+    Regex,
+}
+
+priv struct SearchQueryTok {
+    kind: SearchTokKind,
+    text: str,
+    negate: bool,
+    sensitive: bool,
+    regex_prog: CompiledRegex,
+}
+
+priv struct SearchOrGroup {
+    tokens: Vec<SearchQueryTok>,
+}
+
+priv fn push_or_group_if_nonempty(mut groups: Vec<SearchOrGroup>, move cur: Vec<SearchQueryTok>) {
+    if cur.len() > 0u64 {
+        groups.push(SearchOrGroup { tokens: cur })
+    }
+}
+
+/// Parses an Atuin 18.24.5 search query into OR-ed groups of AND-ed tokens.
+/// Supports:
+/// - `r/<pattern>/` and trailing unclosed `r/<pattern>` (plus negated `!r/<pattern>/`)
+/// - `|` (whitespace-delimited OR between AND groups)
+/// - `^prefix`, `suffix$`, `^exact$`, `'exact`, `!negate` (combinable: `!^git`, `!foo$`, `!'bar`)
+/// - smart-case per token (case-sensitive iff token contains ASCII uppercase)
+priv fn parse_atuin_query_groups(query: str) -> Vec<SearchOrGroup> {
+    let groups: Vec<SearchOrGroup> = []
+    let cur: Vec<SearchQueryTok> = []
+    let qb: [u8] = query
+    let n = qb.len()
+    let i: u64 = 0u64
+
+    while i < n {
+        while i < n && (qb[i] == ' ' || qb[i] == '\t') { i += 1u64 }
+        if i >= n { break }
+
+        // Check for regex token: `r/.../` (or `!r/.../`)
+        let is_pos_rx = i + 1u64 < n && qb[i] == 'r' && qb[i + 1u64] == '/'
+        let is_neg_rx = i + 2u64 < n && qb[i] == '!' && qb[i + 1u64] == 'r' && qb[i + 2u64] == '/'
+        if is_pos_rx || is_neg_rx {
+            let negate = is_neg_rx
+            i += if is_neg_rx { 3u64 } else { 2u64 }
+            let pat_buf = std.bytes.Bytes.with_capacity(32u64)
+            while i < n {
+                if qb[i] == '\\' && i + 1u64 < n && qb[i + 1u64] == '/' {
+                    pat_buf.push_byte('/')
+                    i += 2u64
+                    continue
+                }
+                if qb[i] == '/' {
+                    i += 1u64
+                    break
+                }
+                pat_buf.push_byte(qb[i])
+                i += 1u64
+            }
+            let pat_raw = try { pat_buf.to_str()? } catch { std.Malformed { .. } => "" }
+            let eff_pat = pat_raw.clone()
+            let sensitive = true
+            if eff_pat.starts_with("(?i)") {
+                eff_pat = eff_pat[4..eff_pat.len()].clone()
+                sensitive = false
+            } else {
+                let epb: [u8] = eff_pat
+                sensitive = has_ascii_upper(epb)
+            }
+            let rprog = compile_regex(eff_pat, sensitive)
+            cur.push(SearchQueryTok {
+                kind: SearchTokKind.Regex,
+                text: eff_pat,
+                negate,
+                sensitive,
+                regex_prog: rprog,
+            })
+            continue
+        }
+
+        // Standard whitespace-delimited token
+        let start = i
+        while i < n && qb[i] != ' ' && qb[i] != '\t' { i += 1u64 }
+        let raw = query[start..i]
+        if raw == "|" {
+            push_or_group_if_nonempty(mut groups, move cur)
+            cur = []
+            continue
+        }
+
+        let negate = false
+        let body = raw
+        if body.starts_with("!") && body.len() > 1u64 {
+            negate = true
+            body = body[1..body.len()]
+        }
+        let kind = SearchTokKind.Plain
+        let text = body
+        if body.starts_with("'") {
+            kind = SearchTokKind.Exact
+            text = body[1..body.len()]
+        } else if body.starts_with("^") && body.ends_with("$") && body.len() >= 2u64 {
+            kind = SearchTokKind.Full
+            text = body[1..(body.len() - 1u64)]
+        } else if body.starts_with("^") {
+            kind = SearchTokKind.Prefix
+            text = body[1..body.len()]
+        } else if body.ends_with("$") && body.len() > 1u64 {
+            kind = SearchTokKind.Suffix
+            text = body[0..(body.len() - 1u64)]
+        }
+        if text.len() == 0u64 { continue }
+        let tb: [u8] = text
+        cur.push(SearchQueryTok {
+            kind,
+            text: text.clone(),
+            negate,
+            sensitive: has_ascii_upper(tb),
+            regex_prog: CompiledRegex { ops: [], valid: true },
+        })
+    }
+
+    push_or_group_if_nonempty(mut groups, move cur)
+    groups
+}
+
+priv fn score_query_tok(
+    mut m: fuzzy.Matcher,
+    tok: SearchQueryTok,
+    mode: SearchMode,
+    hay: [u8],
 ) -> Option<i64> {
-    let tb: [u8] = term.text
-    if tb.len() == 0u64 { return .Some(0i64) }
-    match term.kind {
-        fuzzy.TermKind.Fuzzy => m.score_only(tb, hay),
-        fuzzy.TermKind.Prefix => {
-            if bytes_starts_with_smart(hay, tb, sensitive) {
-                .Some(1000i64 + (tb.len().to_i64() * 16i64))
+    let tb: [u8] = tok.text
+    match tok.kind {
+        SearchTokKind.Plain => {
+            if tb.len() == 0u64 { return .Some(0i64) }
+            if is_fuzzy_like(mode) {
+                m.score_only(tb, hay)
+            } else if mode == SearchMode.Prefix {
+                if bytes_starts_with_smart(hay, tb, tok.sensitive) {
+                    .Some(1000i64 + (tb.len().to_i64() * 16i64))
+                } else {
+                    .None
+                }
             } else {
-                .None
+                if bytes_contains_smart(hay, tb, tok.sensitive) is .Some(pos) {
+                    let bonus: i64 = if pos == 0u64 { 200i64 } else { 0i64 }
+                    .Some(600i64 + bonus + (tb.len().to_i64() * 16i64) - (pos.to_i64() / 4i64))
+                } else {
+                    .None
+                }
             }
         },
-        fuzzy.TermKind.Suffix => {
-            if hay.len() < tb.len() { return .None }
-            let off = hay.len() - tb.len()
-            if bytes_starts_with_smart(hay[off..hay.len()], tb, sensitive) {
-                .Some(900i64 + (tb.len().to_i64() * 16i64))
-            } else {
-                .None
-            }
-        },
-        fuzzy.TermKind.Whole => {
-            if hay.len() == tb.len() && bytes_starts_with_smart(hay, tb, sensitive) {
-                .Some(2000i64 + (tb.len().to_i64() * 16i64))
-            } else {
-                .None
-            }
-        },
-        fuzzy.TermKind.Exact => {
-            if bytes_contains_smart(hay, tb, sensitive) is .Some(pos) {
+        SearchTokKind.Exact => {
+            if tb.len() == 0u64 { return .Some(0i64) }
+            if bytes_contains_smart(hay, tb, tok.sensitive) is .Some(pos) {
                 let bonus: i64 = if pos == 0u64 { 200i64 } else { 0i64 }
                 .Some(600i64 + bonus + (tb.len().to_i64() * 16i64) - (pos.to_i64() / 4i64))
             } else {
                 .None
             }
         },
-        fuzzy.TermKind.Boundary => {
-            if bytes_contains_smart(hay, tb, sensitive) is .Some(pos) {
-                .Some(700i64 + (tb.len().to_i64() * 16i64) - (pos.to_i64() / 4i64))
+        SearchTokKind.Prefix => {
+            if tb.len() == 0u64 { return .Some(0i64) }
+            if bytes_starts_with_smart(hay, tb, tok.sensitive) {
+                .Some(1000i64 + (tb.len().to_i64() * 16i64))
+            } else {
+                .None
+            }
+        },
+        SearchTokKind.Suffix => {
+            if tb.len() == 0u64 { return .Some(0i64) }
+            if hay.len() < tb.len() { return .None }
+            let off = hay.len() - tb.len()
+            if bytes_starts_with_smart(hay[off..hay.len()], tb, tok.sensitive) {
+                .Some(900i64 + (tb.len().to_i64() * 16i64))
+            } else {
+                .None
+            }
+        },
+        SearchTokKind.Full => {
+            if hay.len() == tb.len() && bytes_starts_with_smart(hay, tb, tok.sensitive) {
+                .Some(2000i64 + (tb.len().to_i64() * 16i64))
+            } else {
+                .None
+            }
+        },
+        SearchTokKind.Regex => {
+            if !tok.regex_prog.valid { return .None }
+            if tb.len() == 0u64 { return .Some(0i64) }
+            if rx_matches(tok.regex_prog, hay) {
+                .Some(800i64 + (tb.len().to_i64() * 8i64))
             } else {
                 .None
             }
         },
     }
+}
+
+priv fn eval_query_groups(
+    mut m: fuzzy.Matcher,
+    groups: [SearchOrGroup],
+    mode: SearchMode,
+    hay: [u8],
+) -> Option<i64> {
+    if groups.len() == 0u64 { return .Some(0i64) }
+    let best: Option<i64> = .None
+    for gi in 0u64..groups.len() {
+        let gscore: i64 = 0i64
+        let gok = true
+        let toks = groups[gi].tokens.view_of()
+        for ti in 0u64..toks.len() {
+            let tok = toks[ti]
+            if tok.kind == SearchTokKind.Regex && !tok.regex_prog.valid {
+                gok = false
+                break
+            }
+            let sc_opt = score_query_tok(mut m, tok, mode, hay)
+            if tok.negate {
+                if sc_opt.is_some() { gok = false; break }
+            } else {
+                if sc_opt is .Some(sc) { gscore += sc } else { gok = false; break }
+            }
+        }
+        if gok {
+            best = match best {
+                .Some(prev) => if gscore > prev { .Some(gscore) } else { .Some(prev) },
+                .None => .Some(gscore),
+            }
+        }
+    }
+    best
+}
+
+priv fn query_has_prefix_operators(groups: [SearchOrGroup]) -> bool {
+    if groups.len() > 1u64 { return true }
+    for gi in 0u64..groups.len() {
+        let toks = groups[gi].tokens.view_of()
+        for ti in 0u64..toks.len() {
+            if toks[ti].negate || toks[ti].kind != SearchTokKind.Plain {
+                return true
+            }
+        }
+    }
+    false
 }
 
 /// Computes strictly increasing matched byte indices in `cmd` for `query` under `mode`.
@@ -272,57 +980,63 @@ pub fn compute_match_positions(
 
     let sensitive = has_ascii_upper(qb)
     let raw_pos: Vec<u64> = []
+    let groups = parse_atuin_query_groups(q)
 
-    match mode {
-        SearchMode.Prefix => {
-            if bytes_starts_with_smart(cb, qb, sensitive) {
-                for p in 0u64..qb.len() { raw_pos.push(p) }
-            }
-        },
-        SearchMode.Fulltext => {
-            if bytes_contains_smart(cb, qb, sensitive) is .Some(start) {
-                for p in start..(start + qb.len()) { raw_pos.push(p) }
-            }
-        },
-        SearchMode.Fuzzy | SearchMode.Skim | SearchMode.DaemonFuzzy => {
-            let terms = fuzzy.parse_terms(q, fuzzy.QueryMode.Fuzzy)
-            for t in terms {
-                if t.negate { continue }
+    if mode == SearchMode.Prefix && !query_has_prefix_operators(groups.view_of()) {
+        if bytes_starts_with_smart(cb, qb, sensitive) {
+            for p in 0u64..qb.len() { raw_pos.push(p) }
+        }
+    } else {
+        for gi in 0u64..groups.len() {
+            let toks = groups[gi].tokens.view_of()
+            for ti in 0u64..toks.len() {
+                let t = toks[ti]
+                if t.negate || t.kind == SearchTokKind.Regex { continue }
                 let tb: [u8] = t.text
                 if tb.len() == 0u64 { continue }
-                let ts = has_ascii_upper(tb)
                 match t.kind {
-                    fuzzy.TermKind.Fuzzy => {
-                        if eng.matcher.match_indices(tb, cb) is .Some(m) {
-                            for p in m.positions { raw_pos.push(p) }
+                    SearchTokKind.Plain => {
+                        if is_fuzzy_like(mode) {
+                            if eng.matcher.match_indices(tb, cb) is .Some(m) {
+                                for p in m.positions { raw_pos.push(p) }
+                            }
+                        } else if mode == SearchMode.Prefix {
+                            if bytes_starts_with_smart(cb, tb, t.sensitive) {
+                                for p in 0u64..tb.len() { raw_pos.push(p) }
+                            }
+                        } else {
+                            if bytes_contains_smart(cb, tb, t.sensitive) is .Some(start) {
+                                for p in start..(start + tb.len()) { raw_pos.push(p) }
+                            }
                         }
                     },
-                    fuzzy.TermKind.Prefix => {
-                        if bytes_starts_with_smart(cb, tb, ts) {
+                    SearchTokKind.Prefix => {
+                        if bytes_starts_with_smart(cb, tb, t.sensitive) {
                             for p in 0u64..tb.len() { raw_pos.push(p) }
                         }
                     },
-                    fuzzy.TermKind.Suffix => {
+                    SearchTokKind.Suffix => {
                         if cb.len() >= tb.len() {
                             let off = cb.len() - tb.len()
-                            if bytes_starts_with_smart(cb[off..cb.len()], tb, ts) {
+                            if bytes_starts_with_smart(cb[off..cb.len()], tb, t.sensitive) {
                                 for p in off..cb.len() { raw_pos.push(p) }
                             }
                         }
                     },
-                    fuzzy.TermKind.Whole => {
-                        if cb.len() == tb.len() && bytes_starts_with_smart(cb, tb, ts) {
+                    SearchTokKind.Full => {
+                        if cb.len() == tb.len() && bytes_starts_with_smart(cb, tb, t.sensitive) {
                             for p in 0u64..cb.len() { raw_pos.push(p) }
                         }
                     },
-                    fuzzy.TermKind.Exact | fuzzy.TermKind.Boundary => {
-                        if bytes_contains_smart(cb, tb, ts) is .Some(start) {
+                    SearchTokKind.Exact => {
+                        if bytes_contains_smart(cb, tb, t.sensitive) is .Some(start) {
                             for p in start..(start + tb.len()) { raw_pos.push(p) }
                         }
                     },
+                    SearchTokKind.Regex => (),
                 }
             }
-        },
+        }
     }
 
     if raw_pos.len() <= 1u64 { return raw_pos }
@@ -441,13 +1155,18 @@ pub fn SearchEngine.search_table(
     let ws_b: [u8] = workspace_root
 
     let fuzzy_mode = is_fuzzy_like(mode)
-    let terms: Vec<fuzzy.Term> = if has_query && fuzzy_mode {
-        fuzzy.parse_terms(q_trimmed, fuzzy.QueryMode.Fuzzy)
+    let groups: Vec<SearchOrGroup> = if has_query {
+        parse_atuin_query_groups(q_trimmed)
     } else {
         []
     }
-    let single_fuzzy_fast = terms.len() == 1u64 && !terms[0].negate && (terms[0].kind is fuzzy.TermKind.Fuzzy)
-    let single_needle: [u8] = if single_fuzzy_fast { terms[0].text } else { qb }
+    let single_fuzzy_fast = fuzzy_mode
+        && groups.len() == 1u64
+        && groups[0].tokens.len() == 1u64
+        && !groups[0].tokens[0].negate
+        && groups[0].tokens[0].kind == SearchTokKind.Plain
+    let single_needle: [u8] = if single_fuzzy_fast { groups[0].tokens[0].text } else { qb }
+    let prefix_simple = mode == SearchMode.Prefix && !query_has_prefix_operators(groups.view_of())
 
     let use_topk = has_query && limit > 0u64 && fuzzy_mode
     let init_cap = if limit > 0u64 && limit < 4096u64 { limit } else { 256u64 }
@@ -503,43 +1222,12 @@ pub fn SearchEngine.search_table(
         }
 
         let cmd = table.cmd_bytes(i)
-        let score_opt: Option<i64> = match mode {
-            SearchMode.Prefix => {
-                if bytes_starts_with_smart(cmd, qb, sensitive) { .Some(0i64) } else { .None }
-            },
-            SearchMode.Fulltext => {
-                if bytes_contains_smart(cmd, qb, sensitive).is_some() { .Some(0i64) } else { .None }
-            },
-            SearchMode.Fuzzy | SearchMode.DaemonFuzzy => {
-                if single_fuzzy_fast {
-                    eng.matcher.score_only(single_needle, cmd)
-                } else {
-                    let total: i64 = 0i64
-                    let ok: bool = true
-                    for t in terms {
-                        let ts = score_term_on_bytes(mut eng.matcher, t, cmd, has_ascii_upper(t.text))
-                        if t.negate {
-                            if ts.is_some() { ok = false; break }
-                        } else {
-                            if ts is .Some(sc) { total += sc } else { ok = false; break }
-                        }
-                    }
-                    if ok { .Some(total) } else { .None }
-                }
-            },
-            SearchMode.Skim => {
-                let total: i64 = 0i64
-                let ok: bool = true
-                for t in terms {
-                    let ts = score_term_on_bytes(mut eng.matcher, t, cmd, has_ascii_upper(t.text))
-                    if t.negate {
-                        if ts.is_some() { ok = false; break }
-                    } else {
-                        if ts is .Some(sc) { total += sc } else { ok = false; break }
-                    }
-                }
-                if ok { .Some(total) } else { .None }
-            },
+        let score_opt: Option<i64> = if prefix_simple {
+            if bytes_starts_with_smart(cmd, qb, sensitive) { .Some(0i64) } else { .None }
+        } else if single_fuzzy_fast {
+            eng.matcher.score_only(single_needle, cmd)
+        } else {
+            eval_query_groups(mut eng.matcher, groups.view_of(), mode, cmd)
         }
 
         let .Some(raw_score) = score_opt else { continue }
@@ -883,6 +1571,7 @@ priv fn build_sql_like_pattern(query: str, mode: SearchMode) -> Option<str> {
     let q = query.trim()
     let qb: [u8] = q
     if qb.len() == 0u64 || qb.len() > 24u64 { return .None }
+    if q.starts_with("r/") || q.starts_with("!r/") || q.contains(" r/") { return .None }
     for i in 0u64..qb.len() {
         let c = qb[i]
         let safe = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '/'
@@ -1315,6 +2004,7 @@ pub fn cmd_search_entry(cfg: Config, args: [str]) -> u8 needs {
                 let end = if parsed.limit > 0u64 && start + parsed.limit < total { start + parsed.limit } else { total }
                 let sep = if parsed.print0 { "\0" } else { "\n" }
                 let count = end - start
+                if count == 0u64 { return 1u8 }
                 for k in 0u64..count {
                     let idx = if parsed.reverse { start + k } else { end - 1u64 - k }
                     let dh = dhits[idx]
@@ -1404,6 +2094,11 @@ pub fn cmd_search_entry(cfg: Config, args: [str]) -> u8 needs {
     // Apply `--offset` and `--limit`
     let start_i = std.num.min(parsed.offset, all_hits.len())
     let end_i = if parsed.limit > 0u64 { std.num.min(start_i + parsed.limit, all_hits.len()) } else { all_hits.len() }
+    let count = end_i - start_i
+
+    if count == 0u64 {
+        return 1u8
+    }
 
     if parsed.do_delete {
         let del_ts = sys_wall_time_ns()
@@ -1429,9 +2124,8 @@ pub fn cmd_search_entry(cfg: Config, args: [str]) -> u8 needs {
     let needs_ext_meta = !parsed.cmd_only
         && (eff_fmt.contains("{author}") || eff_fmt.contains("{intent}") || eff_fmt.contains("{shell}"))
     let sep = if parsed.print0 { "\0" } else { "\n" }
-    let count = end_i - start_i
     for k in 0u64..count {
-        let h = if parsed.reverse { all_hits[end_i - 1u64 - k] } else { all_hits[start_i + k] }
+        let h = if parsed.reverse { all_hits[start_i + k] } else { all_hits[end_i - 1u64 - k] }
         let row = h.row
         let line = if parsed.cmd_only {
             table.cmd_str(row)

@@ -420,45 +420,128 @@ test "r2c sync_v1: GET /sync/count, paginated GET /sync/history, POST /sync/hist
     }
 }
 
-// ---------- 3. Protobuf wire encode/decode & gRPC/HPACK codec unit tests ----------
+// ---------- 3. Protobuf wire encode/decode (Atuin 18.24.5 history.proto) & HPACK Huffman tests ----------
 
-test "r2c daemon_grpc: Protobuf wire encode/decode for StartHistory, EndHistory, Status, Search, TailHistory" {
-    // StartHistoryRequest / Response
+test "r2c daemon_grpc: Atuin 18.24.5 history.proto wire layout (HistoryId 16B UUID, Duration, CancelHistory, TailHistoryReply, ShutdownReply)" {
+    // 1. common.Uuid (16 raw bytes) & common.HistoryId wire layout
+    let test_uuid = "0194abc1000070008000000000000011"
+    let test_uuid_hyphen = "0194abc1-0000-7000-8000-000000000011"
+    let .Some(raw16) = uuid_str_to_bytes16(test_uuid) else { assert false; return }
+    let .Some(raw16_h) = uuid_str_to_bytes16(test_uuid_hyphen) else { assert false; return }
+    assert std.bytes.eq(raw16[0..16], raw16_h[0..16])
+    assert raw16[0] == 0x01u8 && raw16[1] == 0x94u8 && raw16[15] == 0x11u8
+    assert uuid_bytes16_to_compact_hex(raw16[0..16]) == test_uuid
+
+    // StartHistoryReply { 1: common.HistoryId { 1: common.Uuid { 1: bytes(16) } } } == 22 exact wire bytes
+    let sresp_b = pb_encode_start_history_resp(PbStartHistoryResponse { id: test_uuid.clone() })
+    assert sresp_b.len() == 22u64
+    assert sresp_b[0] == 0x0au8 && sresp_b[1] == 20u8 // field 1 (HistoryId)
+    assert sresp_b[2] == 0x0au8 && sresp_b[3] == 18u8 // field 1 (Uuid)
+    assert sresp_b[4] == 0x0au8 && sresp_b[5] == 16u8 // field 1 (bytes value, 16B)
+    assert sresp_b[6] == 0x01u8 && sresp_b[21] == 0x11u8
+    let .Some(sresp_d) = pb_decode_start_history_resp(sresp_b.view_of()) else { assert false; return }
+    assert sresp_d.id == test_uuid
+
+    // 2. StartHistoryRequest (1:timestamp, 2:command, 3:cwd, 4:session, 5:hostname, 6:author, 7:intent, 8:shell, 9:author_kind)
     let sreq = PbStartHistoryRequest {
+        timestamp: 1_735_555_000_123_456_789i64,
         command: "git status -sb",
         cwd: "/repo/batuin",
-        hostname: "dev:peter",
         session: "sess_01",
-        timestamp: 1_735_555_000_123_456_789i64,
+        hostname: "dev:peter",
+        author: "claude-code",
+        intent: "check status",
+        shell: "zsh",
+        author_kind: 2i64,
     }
     let sreq_b = pb_encode_start_history_req(sreq)
+    // Field 1 MUST be varint timestamp (tag = (1<<3)|0 = 0x08)
+    assert sreq_b[0] == 0x08u8
     let .Some(sreq_d) = pb_decode_start_history_req(sreq_b.view_of()) else { assert false; return }
+    assert sreq_d.timestamp == 1_735_555_000_123_456_789i64
     assert sreq_d.command == "git status -sb"
     assert sreq_d.cwd == "/repo/batuin"
-    assert sreq_d.hostname == "dev:peter"
     assert sreq_d.session == "sess_01"
-    assert sreq_d.timestamp == 1_735_555_000_123_456_789i64
+    assert sreq_d.hostname == "dev:peter"
+    assert sreq_d.author == "claude-code"
+    assert sreq_d.intent == "check status"
+    assert sreq_d.shell == "zsh"
+    assert sreq_d.author_kind == 2i64
 
-    let sresp_b = pb_encode_start_history_resp(PbStartHistoryResponse { id: "hid_proto_1" })
-    let .Some(sresp_d) = pb_decode_start_history_resp(sresp_b.view_of()) else { assert false; return }
-    assert sresp_d.id == "hid_proto_1"
+    // 3. EndHistoryRequest (1:common.HistoryId, 2:int64 exit, 3:google.protobuf.Duration { 1:seconds, 2:nanos })
+    let dur_b = pb_encode_duration(2_098_765_432i64)
+    let .Some(dur_d) = pb_decode_duration(dur_b.view_of()) else { assert false; return }
+    assert dur_d == 2_098_765_432i64
 
-    // EndHistoryRequest / Response (including negative int64 round-trip!)
-    let ereq = PbEndHistoryRequest { id: "hid_proto_1", exit: -1i64, duration: 98_765_432i64 }
+    let ereq = PbEndHistoryRequest { id: test_uuid.clone(), exit: -1i64, duration: 2_098_765_432i64 }
     let ereq_b = pb_encode_end_history_req(ereq)
     let .Some(ereq_d) = pb_decode_end_history_req(ereq_b.view_of()) else { assert false; return }
-    assert ereq_d.id == "hid_proto_1"
+    assert ereq_d.id == test_uuid
     assert ereq_d.exit == -1i64
-    assert ereq_d.duration == 98_765_432i64
+    assert ereq_d.duration == 2_098_765_432i64
 
-    let eresp_b = pb_encode_end_history_resp(PbEndHistoryResponse { id: "hid_proto_1", idx: 42u64 })
+    // Absent Duration (-1i64) omits field 3 and decodes back to -1i64
+    let ereq_nodur = PbEndHistoryRequest { id: test_uuid.clone(), exit: 0i64, duration: -1i64 }
+    let ereq_nodur_b = pb_encode_end_history_req(ereq_nodur)
+    let .Some(ereq_nodur_d) = pb_decode_end_history_req(ereq_nodur_b.view_of()) else { assert false; return }
+    assert ereq_nodur_d.id == test_uuid && ereq_nodur_d.exit == 0i64 && ereq_nodur_d.duration == -1i64
+
+    // EndHistoryReply (1:common.RecordId, 2:uint64 record_idx)
+    let eresp_b = pb_encode_end_history_resp(PbEndHistoryResponse { id: test_uuid.clone(), idx: 42u64 })
     let .Some(eresp_d) = pb_decode_end_history_resp(eresp_b.view_of()) else { assert false; return }
-    assert eresp_d.id == "hid_proto_1" && eresp_d.idx == 42u64
+    assert eresp_d.id == test_uuid && eresp_d.idx == 42u64
 
-    // StatusResponse
+    // CancelHistoryRequest (1:common.HistoryId)
+    let creq_b = pb_encode_cancel_history_req(PbCancelHistoryRequest { id: test_uuid.clone() })
+    let .Some(creq_d) = pb_decode_cancel_history_req(creq_b.view_of()) else { assert false; return }
+    assert creq_d.id == test_uuid
+
+    // StatusReply (1:bool healthy, 2:string version, 3:uint32 pid)
     let st_b = pb_encode_status_resp(PbStatusResponse { healthy: true, version: "0.1.0", pid: 12345i64 })
     let .Some(st_d) = pb_decode_status_resp(st_b.view_of()) else { assert false; return }
     assert st_d.healthy && st_d.version == "0.1.0" && st_d.pid == 12345i64
+
+    // ShutdownReply (1:bool accepted)
+    let sh_b = pb_encode_shutdown_resp(PbShutdownResponse { accepted: true })
+    assert sh_b.len() == 2u64 && sh_b[0] == 0x08u8 && sh_b[1] == 0x01u8
+    let .Some(sh_d) = pb_decode_shutdown_resp(sh_b.view_of()) else { assert false; return }
+    assert sh_d.accepted
+
+    // TailHistoryReply (oneof event { 1:started, 2:ended, 3:cancelled, 4:Lagged })
+    let tail_entry = PbHistoryEntry {
+        timestamp: 1_735_555_000_000_000_000i64,
+        id: test_uuid.clone(),
+        command: "cargo test",
+        cwd: "/repo/batuin",
+        session: "sess_01",
+        hostname: "dev:peter",
+        author: "peter",
+        intent: "verify",
+        exit: 0i64,
+        duration: 50_000_000i64,
+        shell: "zsh",
+        author_kind: 1i64,
+    }
+    let trep_ended_b = pb_encode_tail_history_reply(PbTailHistoryReply {
+        event_kind: "ended",
+        entry: .Some(tail_entry),
+        lagged_dropped: 0u64,
+    })
+    // Field 2 (ended) tag = (2<<3)|2 = 0x12
+    assert trep_ended_b[0] == 0x12u8
+    let .Some(trep_ended_d) = pb_decode_tail_history_reply(trep_ended_b.view_of()) else { assert false; return }
+    assert trep_ended_d.event_kind == "ended"
+    let .Some(te) = trep_ended_d.entry else { assert false; return }
+    assert te.id == test_uuid && te.command == "cargo test" && te.author == "peter" && te.shell == "zsh" && te.author_kind == 1i64
+
+    let trep_lag_b = pb_encode_tail_history_reply(PbTailHistoryReply {
+        event_kind: "lagged",
+        entry: .None,
+        lagged_dropped: 7u64,
+    })
+    assert trep_lag_b[0] == 0x22u8 // field 4 (lagged)
+    let .Some(trep_lag_d) = pb_decode_tail_history_reply(trep_lag_b.view_of()) else { assert false; return }
+    assert trep_lag_d.event_kind == "lagged" && trep_lag_d.lagged_dropped == 7u64
 
     // SearchRequest / SearchResponse (repeated HistoryItem)
     let qreq = PbSearchRequest {
@@ -492,11 +575,6 @@ test "r2c daemon_grpc: Protobuf wire encode/decode for StartHistory, EndHistory,
     assert qresp_d.items[0].command == "docker ps"
     assert qresp_d.items[1].duration == -1i64 && qresp_d.items[1].exit == 130i64
 
-    // TailHistoryRequest / Response
-    let treq_b = pb_encode_tail_history_req(PbTailHistoryRequest { count: 5i64 })
-    let .Some(treq_d) = pb_decode_tail_history_req(treq_b.view_of()) else { assert false; return }
-    assert treq_d.count == 5i64
-
     // Unknown field skipping (append unknown varint field 99 + unknown string field 100 to StatusResponse)
     let ext = std.bytes.Bytes.with_capacity(64u64)
     ext.push_bytes(st_b.view_of())
@@ -505,7 +583,7 @@ test "r2c daemon_grpc: Protobuf wire encode/decode for StartHistory, EndHistory,
     let .Some(st_ext) = pb_decode_status_resp(ext.view_of()) else { assert false; return }
     assert st_ext.healthy && st_ext.version == "0.1.0" && st_ext.pid == 12345i64
 
-    // gRPC 5-byte frame wrap/unwrap + HPACK request/response/trailers round-trip
+    // gRPC 5-byte frame wrap/unwrap + HPACK request/response headers (with x-atuin-build!)
     let wrapped = grpc_wrap_message(sresp_b.view_of())
     assert wrapped.len() == 5u64 + sresp_b.len()
     assert wrapped[0] == 0u8
@@ -516,11 +594,101 @@ test "r2c daemon_grpc: Protobuf wire encode/decode for StartHistory, EndHistory,
     let rh = hpack_encode_grpc_request_headers("/history.History/StartHistory")
     let decoded_rh = hpack_decode_block(rh.view_of(), mut dyn_t)
     let found_path = ""
+    let found_req_build = ""
     for i in 0u64..decoded_rh.len() {
         let (k, v) = decoded_rh[i]
         if k == ":path" { found_path = v.clone() }
+        else if k == DAEMON_BUILD_HEADER { found_req_build = v.clone() }
     }
     assert found_path == "/history.History/StartHistory"
+    assert found_req_build == DAEMON_BUILD_STR
+
+    let dyn_r: Vec<(str, str)> = []
+    let resp_h = hpack_encode_grpc_response_headers()
+    let decoded_resp = hpack_decode_block(resp_h.view_of(), mut dyn_r)
+    let found_resp_build = ""
+    for i in 0u64..decoded_resp.len() {
+        let (k, v) = decoded_resp[i]
+        if k == DAEMON_BUILD_HEADER { found_resp_build = v.clone() }
+    }
+    assert found_resp_build == DAEMON_BUILD_STR
+}
+
+test "r3b daemon_hpack: RFC 7541 Appendix B/C Huffman decoding, gRPC headers, invalid padding/EOS rejection, and default socket path" {
+    // RFC 7541 Appendix C.4.1: "www.example.com"
+    let v_www: [u8; 12] = [0xf1u8, 0xe3u8, 0xc2u8, 0xe5u8, 0xf2u8, 0x3au8, 0x6bu8, 0xa0u8, 0xabu8, 0x90u8, 0xf4u8, 0xffu8]
+    let .Some(d_www) = hpack_huffman_decode(v_www[0..12]) else { assert false; return }
+    assert (try { std.text.from_utf8(d_www)? } catch { _ => "" }) == "www.example.com"
+
+    // RFC 7541 Appendix C.4.2: "no-cache"
+    let v_nc: [u8; 6] = [0xa8u8, 0xebu8, 0x10u8, 0x64u8, 0x9cu8, 0xbfu8]
+    let .Some(d_nc) = hpack_huffman_decode(v_nc[0..6]) else { assert false; return }
+    assert (try { std.text.from_utf8(d_nc)? } catch { _ => "" }) == "no-cache"
+
+    // RFC 7541 Appendix C.4.3: "custom-key" & "custom-value"
+    let v_ck: [u8; 8] = [0x25u8, 0xa8u8, 0x49u8, 0xe9u8, 0x5bu8, 0xa9u8, 0x7du8, 0x7fu8]
+    let .Some(d_ck) = hpack_huffman_decode(v_ck[0..8]) else { assert false; return }
+    assert (try { std.text.from_utf8(d_ck)? } catch { _ => "" }) == "custom-key"
+
+    let v_cv: [u8; 9] = [0x25u8, 0xa8u8, 0x49u8, 0xe9u8, 0x5bu8, 0xb8u8, 0xe8u8, 0xb4u8, 0xbfu8]
+    let .Some(d_cv) = hpack_huffman_decode(v_cv[0..9]) else { assert false; return }
+    assert (try { std.text.from_utf8(d_cv)? } catch { _ => "" }) == "custom-value"
+
+    // gRPC Huffman strings: "/history.History/Status" & "application/grpc"
+    let v_path: [u8; 17] = [
+        0x62u8, 0x73u8, 0x21u8, 0x27u8, 0xb3u8, 0xd2u8, 0xf8u8, 0xccu8,
+        0x84u8, 0x9eu8, 0xcfu8, 0x4cu8, 0x6eu8, 0x48u8, 0xd3u8, 0x6au8, 0x3fu8,
+    ]
+    let .Some(d_path) = hpack_huffman_decode(v_path[0..17]) else { assert false; return }
+    assert (try { std.text.from_utf8(d_path)? } catch { _ => "" }) == "/history.History/Status"
+
+    let v_ct: [u8; 11] = [0x1du8, 0x75u8, 0xd0u8, 0x62u8, 0x0du8, 0x26u8, 0x3du8, 0x4cu8, 0x4du8, 0x65u8, 0x64u8]
+    let .Some(d_ct) = hpack_huffman_decode(v_ct[0..11]) else { assert false; return }
+    assert (try { std.text.from_utf8(d_ct)? } catch { _ => "" }) == "application/grpc"
+
+    // Full HPACK header block with Huffman bit (0x80) set on literal values (like Rust tonic/h2)
+    let hblk = std.bytes.Bytes.with_capacity(64u64)
+    hblk.push_byte(0x83u8) // :method: POST
+    hblk.push_byte(0x04u8) // literal :path without indexing (static idx 4)
+    hblk.push_byte(0x80u8 | 17u8) // H=1, len=17
+    hblk.push_bytes(v_path[0..17])
+    hblk.push_byte(0x0fu8) // literal indexed name (idx 31 = 15 + 16 = content-type)
+    hblk.push_byte(16u8)
+    hblk.push_byte(0x80u8 | 11u8) // H=1, len=11
+    hblk.push_bytes(v_ct[0..11])
+    let dyn_t: Vec<(str, str)> = []
+    let hdrs = hpack_decode_block(hblk.view_of(), mut dyn_t)
+    assert hdrs.len() == 3u64
+    assert hdrs[0].0 == ":method" && hdrs[0].1 == "POST"
+    assert hdrs[1].0 == ":path" && hdrs[1].1 == "/history.History/Status"
+    assert hdrs[2].0 == "content-type" && hdrs[2].1 == "application/grpc"
+
+    // RFC 7541 §5.2 invalid Huffman rejection:
+    // (a) Non-1 padding bit: flip LSB of "no-cache" (0xbf -> 0xbe)
+    let bad_pad_zero: [u8; 6] = [0xa8u8, 0xebu8, 0x10u8, 0x64u8, 0x9cu8, 0xbeu8]
+    assert hpack_huffman_decode(bad_pad_zero[0..6]).is_none()
+
+    // (b) Padding strictly > 7 bits: 8 ones (0xff) alone or after "302" (0x64 0x02 0xff)
+    let bad_pad_8: [u8; 1] = [0xffu8]
+    assert hpack_huffman_decode(bad_pad_8[0..1]).is_none()
+    let bad_pad_trail8: [u8; 3] = [0x64u8, 0x02u8, 0xffu8]
+    assert hpack_huffman_decode(bad_pad_trail8[0..3]).is_none()
+
+    // (c) Embedded EOS symbol (30 ones + 2 padding ones = 0xffffffff)
+    let bad_eos: [u8; 4] = [0xffu8, 0xffu8, 0xffu8, 0xffu8]
+    assert hpack_huffman_decode(bad_eos[0..4]).is_none()
+
+    // Default socket path consistency: matches Config.default_with_dirs (`${data_dir}/atuin.sock`)
+    provide { std.sys.Host, DaemonNative } {
+        let cfg_def = Config.default_with_dirs("/tmp/r3b-test-cfg", "/tmp/r3b-test-data")
+        let dcfg = load_daemon_config(cfg_def)
+        assert dcfg.socket_path == "/tmp/r3b-test-data/atuin.sock"
+
+        let cfg_empty_sock = Config.default_with_dirs("/tmp/r3b-test-cfg", "/tmp/r3b-test-data")
+        cfg_empty_sock.daemon_socket_path = ""
+        let dcfg2 = load_daemon_config(cfg_empty_sock)
+        assert dcfg2.socket_path == "/tmp/r3b-test-data/atuin.sock"
+    }
 }
 
 // ---------- 4. Live Unix socket auto-detection: HTTP/2 h2c gRPC + native BatUin NDJSON ----------
@@ -568,11 +736,15 @@ test "r2c daemon_grpc: live Unix socket auto-detects HTTP/2 h2c gRPC and native 
         let g1 = DaemonNative.unix_connect(spb, 1000i32)
         assert g1 >= 0i32
         let start_pb = pb_encode_start_history_req(PbStartHistoryRequest {
+            timestamp: 1_735_700_001_000_000_000i64,
             command: "kubectl get pods --all-namespaces",
             cwd: "/srv/k8s",
-            hostname: "node1:ops",
             session: "sess_grpc_1",
-            timestamp: 1_735_700_001_000_000_000i64,
+            hostname: "node1:ops",
+            author: "ops",
+            intent: "list pods",
+            shell: "zsh",
+            author_kind: 1i64,
         })
         assert daemon_grpc_send_request(g1, "/history.History/StartHistory", start_pb.view_of(), 1000i32)
         assert daemon_step_once(cfg, dcfg, lfd, mut st, 200i32)
@@ -581,8 +753,9 @@ test "r2c daemon_grpc: live Unix socket auto-detects HTTP/2 h2c gRPC and native 
         assert g1_res.ok
         assert g1_res.http_status == 200u16
         assert g1_res.grpc_status == 0i32
+        assert g1_res.atuin_build == DAEMON_BUILD_STR
         let .Some(start_resp) = pb_decode_start_history_resp(g1_res.payload.view_of()) else { assert false; return }
-        assert start_resp.id.len() >= 16u64
+        assert start_resp.id.len() == 32u64
         let grpc_hid = start_resp.id.clone()
 
         // Verify native NDJSON tail subscriber received the event originated via gRPC!
@@ -617,6 +790,8 @@ test "r2c daemon_grpc: live Unix socket auto-detects HTTP/2 h2c gRPC and native 
         assert g2_res.ok
         let .Some(end_resp) = pb_decode_end_history_resp(g2_res.payload.view_of()) else { assert false; return }
         assert end_resp.id == grpc_hid && end_resp.idx > 0u64
+        let tail_ev_end = r2c_read_fd_line(tail_fd, 1000i32) ?? ""
+        assert tail_ev_end.contains("\"phase\":\"end\"") && tail_ev_end.contains(grpc_hid)
 
         // (e) Insert a second entry via native NDJSON `history_start`, then query via gRPC `Search`, `TailHistory`, `Status`!
         let n2 = DaemonNative.unix_connect(spb, 1000i32)
@@ -627,6 +802,8 @@ test "r2c daemon_grpc: live Unix socket auto-detects HTTP/2 h2c gRPC and native 
         let n2_reply = r2c_read_fd_line(n2, 1000i32) ?? ""
         let _ = DaemonNative.fd_close(n2)
         assert n2_reply.contains("\"ok\":true") && n2_reply.contains("hid_native_2")
+        let tail_ev_nat = r2c_read_fd_line(tail_fd, 1000i32) ?? ""
+        assert tail_ev_nat.contains("\"phase\":\"start\"") && tail_ev_nat.contains("hid_native_2")
 
         // gRPC Search sees the native NDJSON entry
         let g3 = DaemonNative.unix_connect(spb, 1000i32)
@@ -650,7 +827,7 @@ test "r2c daemon_grpc: live Unix socket auto-detects HTTP/2 h2c gRPC and native 
         assert s_resp.items[0].id == "hid_native_2"
         assert s_resp.items[0].command == "blood build --release"
 
-        // gRPC TailHistory returns both entries (newest first)
+        // gRPC TailHistory streams TailHistoryReply events (newest first: hid_native_2 started, grpc_hid ended)
         let g4 = DaemonNative.unix_connect(spb, 1000i32)
         assert g4 >= 0i32
         let tail_pb = pb_encode_tail_history_req(PbTailHistoryRequest { count: 5i64 })
@@ -659,22 +836,79 @@ test "r2c daemon_grpc: live Unix socket auto-detects HTTP/2 h2c gRPC and native 
         let g4_res = daemon_grpc_recv_response(g4, 1000i32)
         let _ = DaemonNative.fd_close(g4)
         assert g4_res.ok
-        let .Some(t_resp) = pb_decode_tail_history_resp(g4_res.payload.view_of()) else { assert false; return }
-        assert t_resp.items.len() == 2u64
-        assert t_resp.items[0].id == "hid_native_2"
-        assert t_resp.items[1].id == grpc_hid && t_resp.items[1].exit == 42i64 && t_resp.items[1].duration == 125_000_000i64
+        assert g4_res.atuin_build == DAEMON_BUILD_STR
+        assert g4_res.stream_payloads.len() == 2u64
+        let .Some(t_rep0) = pb_decode_tail_history_reply(g4_res.stream_payloads[0].view_of()) else { assert false; return }
+        let .Some(t_rep1) = pb_decode_tail_history_reply(g4_res.stream_payloads[1].view_of()) else { assert false; return }
+        assert t_rep0.event_kind == "started"
+        assert t_rep1.event_kind == "ended"
+        let .Some(te0) = t_rep0.entry else { assert false; return }
+        let .Some(te1) = t_rep1.entry else { assert false; return }
+        assert te0.id == "hid_native_2"
+        assert te1.id == grpc_hid && te1.exit == 42i64 && te1.duration == 125_000_000i64 && te1.author == "ops" && te1.shell == "zsh"
 
-        // gRPC Status returns healthy=true, version, pid
+        // gRPC Status via Huffman-encoded `:path` header (simulating real Rust tonic/h2 client!)
         let g5 = DaemonNative.unix_connect(spb, 1000i32)
         assert g5 >= 0i32
         let empty_pb: [u8; 0] = []
-        assert daemon_grpc_send_request(g5, "/history.History/Status", empty_pb[0..0], 1000i32)
+        let preface_b: [u8] = H2_CLIENT_PREFACE
+        assert DaemonNative.fd_write_all(g5, preface_b, 1000i32) == 0i32
+        assert h2_write_frame(g5, H2_FRAME_SETTINGS, 0x00u8, 0u32, empty_pb[0..0], 1000i32)
+        let huff_path: [u8; 17] = [
+            0x62u8, 0x73u8, 0x21u8, 0x27u8, 0xb3u8, 0xd2u8, 0xf8u8, 0xccu8,
+            0x84u8, 0x9eu8, 0xcfu8, 0x4cu8, 0x6eu8, 0x48u8, 0xd3u8, 0x6au8, 0x3fu8,
+        ]
+        let huff_hdr = std.bytes.Bytes.with_capacity(64u64)
+        huff_hdr.push_byte(0x83u8) // :method: POST
+        huff_hdr.push_byte(0x04u8) // :path (Huffman-encoded "/history.History/Status")
+        huff_hdr.push_byte(0x80u8 | 17u8)
+        huff_hdr.push_bytes(huff_path[0..17])
+        assert h2_write_frame(g5, H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, 1u32, huff_hdr.view_of(), 1000i32)
+        let empty_grpc = grpc_wrap_message(empty_pb[0..0])
+        assert h2_write_frame(g5, H2_FRAME_DATA, H2_FLAG_END_STREAM, 1u32, empty_grpc.view_of(), 1000i32)
         assert daemon_step_once(cfg, dcfg, lfd, mut st, 200i32)
         let g5_res = daemon_grpc_recv_response(g5, 1000i32)
         let _ = DaemonNative.fd_close(g5)
         assert g5_res.ok
+        assert g5_res.atuin_build == DAEMON_BUILD_STR
         let .Some(st_resp) = pb_decode_status_resp(g5_res.payload.view_of()) else { assert false; return }
         assert st_resp.healthy && st_resp.version == BATUIN_VERSION && st_resp.pid == DaemonNative.getpid()
+
+        // gRPC StartHistory + CancelHistory removes in-progress entry cleanly
+        let g_cs = DaemonNative.unix_connect(spb, 1000i32)
+        assert g_cs >= 0i32
+        let cancel_start_pb = pb_encode_start_history_req(PbStartHistoryRequest {
+            timestamp: 1_735_700_020_000_000_000i64,
+            command: "rm -rf /oops_cancelled",
+            cwd: "/tmp",
+            session: "sess_cancel",
+            hostname: "node1:ops",
+        })
+        assert daemon_grpc_send_request(g_cs, "/history.History/StartHistory", cancel_start_pb.view_of(), 1000i32)
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 200i32)
+        let g_cs_res = daemon_grpc_recv_response(g_cs, 1000i32)
+        let _ = DaemonNative.fd_close(g_cs)
+        assert g_cs_res.ok
+        let .Some(cs_resp) = pb_decode_start_history_resp(g_cs_res.payload.view_of()) else { assert false; return }
+        let cancel_id = cs_resp.id.clone()
+        // Verify tail event for start
+        let tail_ev_cs = r2c_read_fd_line(tail_fd, 1000i32) ?? ""
+        assert tail_ev_cs.contains("\"phase\":\"start\"") && tail_ev_cs.contains("rm -rf /oops_cancelled")
+
+        let g_cc = DaemonNative.unix_connect(spb, 1000i32)
+        assert g_cc >= 0i32
+        let cancel_pb = pb_encode_cancel_history_req(PbCancelHistoryRequest { id: cancel_id.clone() })
+        assert daemon_grpc_send_request(g_cc, "/history.History/CancelHistory", cancel_pb.view_of(), 1000i32)
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 200i32)
+        let g_cc_res = daemon_grpc_recv_response(g_cc, 1000i32)
+        let _ = DaemonNative.fd_close(g_cc)
+        assert g_cc_res.ok
+        assert g_cc_res.grpc_status == 0i32
+        assert g_cc_res.atuin_build == DAEMON_BUILD_STR
+        // Verify tail subscriber received "cancelled" event for the cancelled entry
+        let tail_ev_cancel = r2c_read_fd_line(tail_fd, 1000i32) ?? ""
+        assert tail_ev_cancel.contains("\"phase\":\"cancelled\"")
+        assert tail_ev_cancel.contains("rm -rf /oops_cancelled")
 
         // gRPC unimplemented method returns grpc-status: 12
         let g6 = DaemonNative.unix_connect(spb, 1000i32)
@@ -686,13 +920,28 @@ test "r2c daemon_grpc: live Unix socket auto-detects HTTP/2 h2c gRPC and native 
         assert !g6_res.ok
         assert g6_res.http_status == 200u16
         assert g6_res.grpc_status == 12i32
+        assert g6_res.atuin_build == DAEMON_BUILD_STR
 
-        // Verify shared history.db on disk holds both entries with exact updated exit/duration
+        // gRPC Shutdown returns ShutdownReply { accepted: true } and sets stop_requested
+        let g7 = DaemonNative.unix_connect(spb, 1000i32)
+        assert g7 >= 0i32
+        assert daemon_grpc_send_request(g7, "/history.History/Shutdown", empty_pb[0..0], 1000i32)
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 200i32)
+        let g7_res = daemon_grpc_recv_response(g7, 1000i32)
+        let _ = DaemonNative.fd_close(g7)
+        assert g7_res.ok
+        let .Some(sh_resp) = pb_decode_shutdown_resp(g7_res.payload.view_of()) else { assert false; return }
+        assert sh_resp.accepted
+        assert st.stop_requested
+
+        // Verify shared history.db on disk holds only the 2 non-cancelled entries with exact updated exit/duration
         let db = try { open_history_db(cfg.db_path, true)? } catch { _ => { assert false; return } }
         let db_cnt = try { history_count(db)? } catch { _ => -1i64 }
         let got_g = try { history_load_by_id(db, grpc_hid)? } catch { _ => .None }
+        let got_cancelled = try { history_load_by_id(db, cancel_id)? } catch { _ => .None }
         db.close()
         assert db_cnt == 2i64
+        assert got_cancelled.is_none()
         let .Some(ge) = got_g else { assert false; return }
         assert ge.exit == 42i64 && ge.duration == 125_000_000i64
 

@@ -50,15 +50,17 @@ priv fn json_escape_into(mut out: std.bytes.Bytes, s: str) {
     std.json.push_str(mut out, s)
 }
 
-/// Performs one HTTP/1.1 request over `http.HttpStream` with our OpenSSL 3.x `OpenSslTls` layer.
-pub fn sync_http_request(
+/// Performs one HTTP/1.1 request over `http.HttpStream` with our OpenSSL 3.x `OpenSslTls` layer,
+/// honoring `cfg.extra_headers`, `cfg.network_connect_timeout`, and `cfg.network_timeout`.
+pub fn sync_http_request_cfg(
+    cfg: Config,
     method: http.Method,
     url: str,
     token_opt: Option<str>,
     json_body_opt: Option<str>,
 ) -> HttpReply needs { OpenSslNative, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { SyncError } {
     let req = http.ClientRequest.new(method, url)
-    req = try { req.with_header("User-Agent", "batuin/0.1.0")? } catch {
+    req = try { req.with_header("User-Agent", "batuin/${BATUIN_VERSION}")? } catch {
         _ => fail SyncError { message: "failed to set User-Agent header" },
     }
     req = try { req.with_header("Atuin-Version", "18.24.5")? } catch {
@@ -71,9 +73,26 @@ pub fn sync_http_request(
             }
         }
     }
+    for i in 0u64..cfg.extra_headers.len() {
+        let (hk, hv) = cfg.extra_headers[i]
+        if hk.len() > 0u64 {
+            req = try { req.with_header(hk, hv)? } catch {
+                _ => fail SyncError { message: "failed to set extra header ${hk}" },
+            }
+        }
+    }
     if json_body_opt is .Some(body_str) {
         req = req.with_json_body(body_str)
     }
+
+    let connect_ms = if cfg.network_connect_timeout > 0u64 { cfg.network_connect_timeout * 1000u64 } else { 0u64 }
+    let total_ms = if cfg.network_timeout > 0u64 { cfg.network_timeout * 1000u64 } else { 0u64 }
+    req = req.with_timeout(http.ClientTimeout {
+        connect_ms,
+        headers_ms: total_ms,
+        total_ms,
+        idle_ms: total_ms,
+    })
 
     let allow_http = url.starts_with("http://")
     let scfg = http.StreamConfig {
@@ -101,6 +120,16 @@ pub fn sync_http_request(
         }
         HttpReply { status, body }
     }
+}
+
+/// Backward-compatible wrapper using default `Config` headers and timeouts.
+pub fn sync_http_request(
+    method: http.Method,
+    url: str,
+    token_opt: Option<str>,
+    json_body_opt: Option<str>,
+) -> HttpReply needs { OpenSslNative, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { SyncError } {
+    sync_http_request_cfg(Config.default(), method, url, token_opt, json_body_opt)?
 }
 
 // ---------- Session token & key storage ----------
@@ -408,7 +437,7 @@ pub fn run_register(cfg: Config, username: str, email: str, password: str) -> u8
     let body_str = try { payload.to_str()? } catch { std.Malformed { .. } => "{}" }
 
     let reply = try {
-        sync_http_request(http.Method.Post, "${base}/register", .None, .Some(body_str))?
+        sync_http_request_cfg(cfg, http.Method.Post, "${base}/register", .None, .Some(body_str))?
     } catch {
         SyncError { message } => {
             std.sys.Stdio.eprintln("batuin register: ${message}")
@@ -484,7 +513,7 @@ pub fn run_login(cfg: Config, username: str, password: str, key_input: str) -> u
     let body_str = try { payload.to_str()? } catch { std.Malformed { .. } => "{}" }
 
     let reply = try {
-        sync_http_request(http.Method.Post, "${base}/login", .None, .Some(body_str))?
+        sync_http_request_cfg(cfg, http.Method.Post, "${base}/login", .None, .Some(body_str))?
     } catch {
         SyncError { message } => {
             std.sys.Stdio.eprintln("batuin login: ${message}")
@@ -538,7 +567,7 @@ pub fn run_status(cfg: Config) -> u8
     if tok_opt is .Some(tok) {
         let base = trim_trailing_slash(cfg.sync_address)
         let rep_opt: Option<HttpReply> = try {
-            .Some(sync_http_request(http.Method.Get, "${base}/api/v0/me", .Some(tok), .None)?)
+            .Some(sync_http_request_cfg(cfg, http.Method.Get, "${base}/api/v0/me", .Some(tok), .None)?)
         } catch { _ => .None }
         if rep_opt is .Some(rep) {
             if rep.status >= 200u16 && rep.status < 300u16 {
@@ -712,6 +741,10 @@ pub fn run_store_verify(cfg: Config) -> u8 needs { SqliteNative, SodiumNative, S
     let ok_count: u64 = 0u64
     let fail_count: u64 = 0u64
     for r in recs {
+        if is_plaintext_tag(r.tag) {
+            ok_count += 1u64
+            continue
+        }
         let pt_res: Option<Vec<u8>> = try { .Some(decrypt_store_record(r, key[0..32])?) } catch {
             CryptoError { message } => {
                 std.sys.Stdio.eprintln("VERIFY FAIL [${r.id}] (${r.tag}/${r.idx}): ${message}")
@@ -822,6 +855,7 @@ pub fn store_rekey(cfg: Config, new_key_input: str) -> u64
     // before touching the database or key file.
     let reencrypted: Vec<StoreRecord> = Vec.with_capacity(recs.len())
     for r in recs {
+        if is_plaintext_tag(r.tag) { continue }
         let pt = try { decrypt_store_record(r, old_key[0..32])? } catch {
             CryptoError { message } => fail SyncError { message: "cannot decrypt record ${r.id} with current key: ${message}" },
         }
@@ -903,6 +937,7 @@ pub fn store_compact(cfg: Config) -> u64
 
     let rewritten: Vec<StoreRecord> = []
     for r in recs {
+        if is_plaintext_tag(r.tag) { continue }
         if !is_record_compact(r) {
             let cr = try { compact_store_record(r)? } catch {
                 CryptoError { message } => fail SyncError { message: "compact failed on record ${r.id}: ${message}" },
@@ -969,6 +1004,10 @@ pub fn store_purge(cfg: Config) -> (u64, u64)
     let bad_ids: Vec<str> = []
     let kept: u64 = 0u64
     for r in recs {
+        if is_plaintext_tag(r.tag) {
+            kept += 1u64
+            continue
+        }
         let ok = try {
             let _ = decrypt_store_record(r, key[0..32])?
             true
@@ -1046,6 +1085,9 @@ pub fn run_store_rebuild(cfg: Config, tag_filter: str) -> u8 needs { SqliteNativ
         if rc_d != 0u8 { return rc_d }
         return rc_s
     }
+    if want_tag == "packfile" {
+        return 0u8
+    }
     if want_tag != "history" {
         std.sys.Stdio.eprintln("batuin store rebuild: unknown tag '${want_tag}' (expected history|kv|dotfiles|scripts|all)")
         return 1u8
@@ -1085,6 +1127,7 @@ pub fn run_store_rebuild(cfg: Config, tag_filter: str) -> u8 needs { SqliteNativ
     let failed: u64 = 0u64
     let _ = try { hdb.exec("BEGIN IMMEDIATE")? } catch { _ => () }
     for r in recs {
+        if is_plaintext_tag(r.tag) { continue }
         let pt_opt: Option<Vec<u8>> = try { .Some(decrypt_store_record(r, key[0..32])?) } catch {
             _ => { failed += 1u64; .None },
         }
@@ -1155,12 +1198,12 @@ pub fn sync_push_records_filtered(
     if force {
         // Force push overrides host & tag to ALL hosts and ALL tags, wipes remote store first,
         // and then uploads every local record in pages.
-        let del_rep = sync_http_request(http.Method.Delete, "${base}/api/v0/store", .Some(token.clone()), .None)?
+        let del_rep = sync_http_request_cfg(cfg, http.Method.Delete, "${base}/api/v0/store", .Some(token.clone()), .None)?
         if del_rep.status < 200u16 || del_rep.status >= 300u16 {
             fail SyncError { message: "DELETE /api/v0/store returned HTTP ${del_rep.status}: ${del_rep.body}" }
         }
     } else {
-        let status_rep = sync_http_request(http.Method.Get, "${base}/api/v0/record", .Some(token.clone()), .None)?
+        let status_rep = sync_http_request_cfg(cfg, http.Method.Get, "${base}/api/v0/record", .Some(token.clone()), .None)?
         if status_rep.status < 200u16 || status_rep.status >= 300u16 {
             fail SyncError { message: "GET /api/v0/record returned HTTP ${status_rep.status}" }
         }
@@ -1203,7 +1246,7 @@ pub fn sync_push_records_filtered(
                 wire_recs.push(wr)
             }
             let body = encode_wire_records_json(wire_recs.view_of())
-            let post_rep = sync_http_request(http.Method.Post, "${base}/api/v0/record", .Some(token.clone()), .Some(body))?
+            let post_rep = sync_http_request_cfg(cfg, http.Method.Post, "${base}/api/v0/record", .Some(token.clone()), .Some(body))?
             if post_rep.status < 200u16 || post_rep.status >= 300u16 {
                 fail SyncError { message: "POST /api/v0/record returned HTTP ${post_rep.status}: ${post_rep.body}" }
             }
@@ -1268,7 +1311,7 @@ pub fn sync_pull_records_filtered(
 {
     let eff_page = if page_size <= 0i64 { 100i64 } else { page_size }
     let base = trim_trailing_slash(cfg.sync_address)
-    let status_rep = sync_http_request(http.Method.Get, "${base}/api/v0/record", .Some(token.clone()), .None)?
+    let status_rep = sync_http_request_cfg(cfg, http.Method.Get, "${base}/api/v0/record", .Some(token.clone()), .None)?
     if status_rep.status < 200u16 || status_rep.status >= 300u16 {
         fail SyncError { message: "GET /api/v0/record returned HTTP ${status_rep.status}" }
     }
@@ -1301,7 +1344,7 @@ pub fn sync_pull_records_filtered(
         let start = lmax + 1i64
         while start <= r.max_idx {
             let url = "${base}/api/v0/record/next?host=${url_encode_component(r.host)}&tag=${url_encode_component(r.tag)}&start=${start}&count=${eff_page}"
-            let rep = sync_http_request(http.Method.Get, url, .Some(token.clone()), .None)?
+            let rep = sync_http_request_cfg(cfg, http.Method.Get, url, .Some(token.clone()), .None)?
             if rep.status < 200u16 || rep.status >= 300u16 {
                 fail SyncError { message: "GET /api/v0/record/next returned HTTP ${rep.status}" }
             }
@@ -2071,7 +2114,7 @@ pub fn sync_v1_get_count(cfg: Config, token: str) -> i64
     fails { SyncError }
 {
     let base = trim_trailing_slash(cfg.sync_address)
-    let rep = sync_http_request(http.Method.Get, "${base}/sync/count", .Some(token.clone()), .None)?
+    let rep = sync_http_request_cfg(cfg, http.Method.Get, "${base}/sync/count", .Some(token.clone()), .None)?
     if rep.status < 200u16 || rep.status >= 300u16 {
         fail SyncError { message: "GET /sync/count returned HTTP ${rep.status}: ${rep.body}" }
     }
@@ -2187,7 +2230,7 @@ pub fn sync_v1_execute(cfg: Config, token: str, force: bool) -> SyncV1Summary
         let page: i64 = 0i64
         while page < 10_000i64 {
             let url = "${base}/sync/history?sync_ts=${url_encode_component(sync_ts)}&history_ts=${url_encode_component(history_ts)}&page=${page}"
-            let rep = sync_http_request(http.Method.Get, url, .Some(token.clone()), .None)?
+            let rep = sync_http_request_cfg(cfg, http.Method.Get, url, .Some(token.clone()), .None)?
             if rep.status < 200u16 || rep.status >= 300u16 {
                 fail SyncError { message: "GET /sync/history returned HTTP ${rep.status}: ${rep.body}" }
             }
@@ -2299,7 +2342,7 @@ pub fn sync_v1_execute(cfg: Config, token: str, force: bool) -> SyncV1Summary
         }
         payload.push_byte(']')
         let body_str = try { payload.to_str()? } catch { std.Malformed { .. } => "[]" }
-        let post_rep = sync_http_request(http.Method.Post, "${base}/sync/history", .Some(token.clone()), .Some(body_str))?
+        let post_rep = sync_http_request_cfg(cfg, http.Method.Post, "${base}/sync/history", .Some(token.clone()), .Some(body_str))?
         if post_rep.status < 200u16 || post_rep.status >= 300u16 {
             fail SyncError { message: "POST /sync/history returned HTTP ${post_rep.status}: ${post_rep.body}" }
         }
@@ -2453,7 +2496,7 @@ pub fn run_account_delete(cfg: Config, password: str, totp_code: str) -> u8
     let body_str = try { payload.to_str()? } catch { std.Malformed { .. } => "{}" }
 
     let reply = try {
-        sync_http_request(http.Method.Delete, "${base}/account", .Some(tok), .Some(body_str))?
+        sync_http_request_cfg(cfg, http.Method.Delete, "${base}/account", .Some(tok), .Some(body_str))?
     } catch {
         SyncError { message } => {
             std.sys.Stdio.eprintln("batuin account delete: ${message}")
@@ -2507,7 +2550,7 @@ pub fn run_account_change_password(cfg: Config, current_password: str, new_passw
     let body_str = try { payload.to_str()? } catch { std.Malformed { .. } => "{}" }
 
     let reply = try {
-        sync_http_request(http.Method.Patch, "${base}/account/password", .Some(tok), .Some(body_str))?
+        sync_http_request_cfg(cfg, http.Method.Patch, "${base}/account/password", .Some(tok), .Some(body_str))?
     } catch {
         SyncError { message } => {
             std.sys.Stdio.eprintln("batuin account change-password: ${message}")
@@ -2531,7 +2574,7 @@ pub fn run_account_link(cfg: Config) -> u8
     }
     let base = trim_trailing_slash(cfg.sync_address)
     let reply = try {
-        sync_http_request(http.Method.Post, "${base}/api/v0/account/link", .Some(tok), .Some("{}"))?
+        sync_http_request_cfg(cfg, http.Method.Post, "${base}/api/v0/account/link", .Some(tok), .Some("{}"))?
     } catch {
         SyncError { message } => {
             std.sys.Stdio.eprintln("batuin account link: ${message}")
@@ -2634,7 +2677,7 @@ pub fn run_login_interactive(cfg: Config, username: str, password: str, key_inpu
     let body_str = try { payload.to_str()? } catch { std.Malformed { .. } => "{}" }
 
     let reply = try {
-        sync_http_request(http.Method.Post, "${base}/login", .None, .Some(body_str))?
+        sync_http_request_cfg(cfg, http.Method.Post, "${base}/login", .None, .Some(body_str))?
     } catch {
         SyncError { message } => {
             std.sys.Stdio.eprintln("batuin login: ${message}")

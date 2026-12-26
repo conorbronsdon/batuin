@@ -307,7 +307,7 @@ test "tui: render, type query, filter cycle, mode cycle, enter/tab/delete, zero 
 
         let app = tui.TestApp.new<TuiMsg>(100u16, 20u16)
         let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
-        assert app.contains("Batuin v0.1.0")
+        assert app.contains("Batuin v${BATUIN_VERSION}")
         assert app.contains("GLOBAL")
         assert app.contains("Search")
         assert app.contains("Inspect")
