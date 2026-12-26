@@ -208,13 +208,32 @@ pub fn load_daemon_config(cfg: Config) -> DaemonConfig needs { DaemonNative, std
     let home = std.sys.Env.var("HOME") ?? "/tmp"
     let tmpdir = std.sys.Env.var("TMPDIR") ?? "/tmp"
     let uid = DaemonNative.getuid()
+    let default_sock = if cfg.daemon_socket_path.len() > 0u64 {
+        daemon_expand_tilde(cfg.daemon_socket_path, home)
+    } else if cfg.data_dir.len() > 0u64 {
+        "${cfg.data_dir}/atuin.sock"
+    } else {
+        "${tmpdir}/batuin-${uid}/atuin.sock"
+    }
+    let default_pid = if cfg.daemon_pidfile_path.len() > 0u64 {
+        daemon_expand_tilde(cfg.daemon_pidfile_path, home)
+    } else if cfg.data_dir.len() > 0u64 {
+        "${cfg.data_dir}/batuin-daemon.pid"
+    } else {
+        "${tmpdir}/batuin-${uid}/batuin-daemon.pid"
+    }
+    let default_log = if cfg.data_dir.len() > 0u64 {
+        "${cfg.data_dir}/batuin-daemon.log"
+    } else {
+        "${tmpdir}/batuin-${uid}/batuin-daemon.log"
+    }
     let dcfg = DaemonConfig {
-        enabled: false,
-        autostart: false,
-        sync_frequency: 300i64,
-        socket_path: "${tmpdir}/batuin-${uid}/batuin.sock",
-        pidfile_path: "${cfg.data_dir}/batuin-daemon.pid",
-        log_path: "${cfg.data_dir}/batuin-daemon.log",
+        enabled: cfg.daemon_enabled,
+        autostart: cfg.daemon_autostart,
+        sync_frequency: if cfg.daemon_sync_frequency > 0u64 { cfg.daemon_sync_frequency.to_i64() } else { 300i64 },
+        socket_path: default_sock,
+        pidfile_path: default_pid,
+        log_path: default_log,
     }
 
     let config_file = "${cfg.config_dir}/config.toml"
@@ -1379,14 +1398,194 @@ pub fn pb_skip_field(buf: [u8], wire_type: u64, mut pos: u64) -> bool {
     false
 }
 
-// ---------- Protobuf Messages for `/history.History/*` ----------
+// ---------- Protobuf Common Helpers (Atuin 18.24.5 `common.proto` + `google.protobuf.Duration`) ----------
+
+priv const PB_HEX_LOWER: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+]
+
+priv fn pb_hex_val(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10u8) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10u8) }
+    .None
+}
+
+/// Parses a 32-hex compact UUID or 36-char hyphenated UUID into 16 raw bytes.
+pub fn uuid_str_to_bytes16(s: str) -> Option<[u8; 16]> {
+    let b: [u8] = s
+    let nibbles: [u8; 32] = [0u8; 32]
+    let ncount: u64 = 0u64
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == '-' { continue }
+        if ncount >= 32u64 { return .None }
+        let .Some(v) = pb_hex_val(c) else { return .None }
+        nibbles[ncount] = v
+        ncount += 1u64
+    }
+    if ncount != 32u64 { return .None }
+    let out: [u8; 16] = [0u8; 16]
+    for i in 0u64..16u64 {
+        out[i] = (nibbles[i * 2u64] << 4u8) | nibbles[i * 2u64 + 1u64]
+    }
+    .Some(out)
+}
+
+/// Formats 16 raw UUID bytes as a 32-char lowercase compact hex string (matching `uuid_v7_compact`).
+pub fn uuid_bytes16_to_compact_hex(b: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(b.len() * 2u64)
+    for i in 0u64..b.len() {
+        let byte = b[i]
+        out.push_byte(PB_HEX_LOWER[(byte >> 4u8).to_u64()])
+        out.push_byte(PB_HEX_LOWER[(byte & 0x0fu8).to_u64()])
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+/// Encodes `common.Uuid { bytes value = 1; }` (16 raw UUID bytes, or UTF-8 fallback for legacy string IDs).
+pub fn pb_encode_uuid(id: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(20u64)
+    if uuid_str_to_bytes16(id) is .Some(raw16) {
+        pb_write_bytes_field(mut out, 1u64, raw16[0..16])
+    } else if id.len() > 0u64 {
+        let b: [u8] = id
+        pb_write_bytes_field(mut out, 1u64, b)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes `common.Uuid { bytes value = 1; }` into compact 32-hex string (or UTF-8 fallback).
+pub fn pb_decode_uuid(buf: [u8]) -> Option<str> {
+    let pos: u64 = 0u64
+    let raw_val: Vec<u8> = []
+    let saw_val = false
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_LEN {
+            raw_val = pb_read_bytes(buf, mut pos)?
+            saw_val = true
+        } else if !pb_skip_field(buf, wt, mut pos) {
+            return .None
+        }
+    }
+    if !saw_val { return .Some("") }
+    if raw_val.len() == 16u64 {
+        return .Some(uuid_bytes16_to_compact_hex(raw_val.view_of()))
+    }
+    try { .Some(std.text.from_utf8(raw_val)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Encodes `common.HistoryId { Uuid uuid = 1; }` (identical wire layout to `common.RecordId`).
+pub fn pb_encode_history_id(id: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    if id.len() > 0u64 {
+        let u = pb_encode_uuid(id)
+        pb_write_bytes_field(mut out, 1u64, u.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes `common.HistoryId` / `common.RecordId` bytes, with clean fallback if a legacy raw string ID was sent.
+pub fn pb_decode_history_id(buf: [u8]) -> Option<str> {
+    if buf.len() == 0u64 { return .Some("") }
+    // Standard proto3: HistoryId { 1: Uuid { 1: bytes } } starts with tag 0x0a
+    if buf[0] == 0x0au8 {
+        let pos: u64 = 0u64
+        let valid_msg = true
+        let decoded_id = ""
+        let saw_uuid = false
+        while pos < buf.len() {
+            let tag_opt = pb_read_varint(buf, mut pos)
+            let .Some(tag) = tag_opt else { valid_msg = false; break }
+            let fnum = tag >> 3u64
+            let wt = tag & 7u64
+            if fnum == 1u64 && wt == PB_WIRE_LEN {
+                let sub_opt = pb_read_bytes(buf, mut pos)
+                let .Some(sub) = sub_opt else { valid_msg = false; break }
+                if pb_decode_uuid(sub.view_of()) is .Some(uid) {
+                    decoded_id = uid
+                    saw_uuid = true
+                } else {
+                    valid_msg = false
+                    break
+                }
+            } else if !pb_skip_field(buf, wt, mut pos) {
+                valid_msg = false
+                break
+            }
+        }
+        if valid_msg && saw_uuid {
+            return .Some(decoded_id)
+        }
+    }
+    // Legacy fallback: raw UTF-8 string ID
+    try { .Some(std.text.from_utf8_slice(buf)?) } catch { std.Malformed { .. } => .None }
+}
+
+/// Encodes `google.protobuf.Duration { int64 seconds = 1; int32 nanos = 2; }` from nanoseconds.
+pub fn pb_encode_duration(duration_ns: i64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    let secs = duration_ns / 1_000_000_000i64
+    let nanos = duration_ns % 1_000_000_000i64
+    pb_write_i64_field(mut out, 1u64, secs)
+    pb_write_i64_field(mut out, 2u64, nanos)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes `google.protobuf.Duration { int64 seconds = 1; int32 nanos = 2; }` into total nanoseconds.
+pub fn pb_decode_duration(buf: [u8]) -> Option<i64> {
+    let secs: i64 = 0i64
+    let nanos: i64 = 0i64
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_VARINT {
+            secs = pb_u64_to_i64_twos(pb_read_varint(buf, mut pos)?)
+        } else if fnum == 2u64 && wt == PB_WIRE_VARINT {
+            nanos = pb_u64_to_i64_twos(pb_read_varint(buf, mut pos)?)
+        } else if !pb_skip_field(buf, wt, mut pos) {
+            return .None
+        }
+    }
+    .Some(secs * 1_000_000_000i64 + nanos)
+}
+
+/// Maps `history.proto` `AuthorKind` (0=UNSPECIFIED, 1=USER, 2=AGENT) to DB `Option<i64>` (`None`, `Some(0)`, `Some(1)`).
+priv fn pb_author_kind_to_db(proto_kind: i64) -> Option<i64> {
+    match proto_kind {
+        1i64 => .Some(0i64),
+        2i64 => .Some(1i64),
+        _ => .None,
+    }
+}
+
+/// Maps DB `Option<i64>` (`None`, `Some(0)`, `Some(1)`) to `history.proto` `AuthorKind` (0=UNSPECIFIED, 1=USER, 2=AGENT).
+priv fn pb_db_to_author_kind(db_kind: Option<i64>) -> i64 {
+    match db_kind {
+        .Some(0i64) => 1i64,
+        .Some(1i64) => 2i64,
+        _ => 0i64,
+    }
+}
+
+// ---------- Protobuf Messages for `/history.History/*` (Atuin 18.24.5 `history.proto`) ----------
 
 pub struct PbStartHistoryRequest {
-    pub command: str,
-    pub cwd: str,
-    pub hostname: str,
-    pub session: str,
-    pub timestamp: i64,
+    pub timestamp: i64 = 0i64,
+    pub command: str = "",
+    pub cwd: str = "",
+    pub session: str = "",
+    pub hostname: str = "",
+    pub author: str = "",
+    pub intent: str = "",
+    pub shell: str = "",
+    pub author_kind: i64 = 0i64,
 }
 
 pub struct PbStartHistoryResponse {
@@ -1404,10 +1603,18 @@ pub struct PbEndHistoryResponse {
     pub idx: u64,
 }
 
+pub struct PbCancelHistoryRequest {
+    pub id: str,
+}
+
 pub struct PbStatusResponse {
     pub healthy: bool,
     pub version: str,
     pub pid: i64,
+}
+
+pub struct PbShutdownResponse {
+    pub accepted: bool,
 }
 
 pub struct PbSearchRequest {
@@ -1435,45 +1642,74 @@ pub struct PbSearchResponse {
     pub items: Vec<PbHistoryItem>,
 }
 
+pub struct PbHistoryEntry {
+    pub timestamp: i64 = 0i64,
+    pub id: str = "",
+    pub command: str = "",
+    pub cwd: str = "",
+    pub session: str = "",
+    pub hostname: str = "",
+    pub author: str = "",
+    pub intent: str = "",
+    pub exit: i64 = 0i64,
+    pub duration: i64 = 0i64,
+    pub shell: str = "",
+    pub author_kind: i64 = 0i64,
+}
+
 pub struct PbTailHistoryRequest {
     pub count: i64,
 }
 
-pub struct PbTailHistoryResponse {
-    pub items: Vec<PbHistoryItem>,
+/// Exact `history.proto` `TailHistoryReply` (`oneof event { started=1, ended=2, cancelled=3, lagged=4 }`).
+pub struct PbTailHistoryReply {
+    pub event_kind: str = "",
+    pub entry: Option<PbHistoryEntry> = .None,
+    pub lagged_dropped: u64 = 0u64,
 }
 
 pub fn pb_encode_start_history_req(req: PbStartHistoryRequest) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(128u64 + req.command.len())
-    pb_write_string_field(mut out, 1u64, req.command)
-    pb_write_string_field(mut out, 2u64, req.cwd)
-    pb_write_string_field(mut out, 3u64, req.hostname)
+    pb_write_i64_field(mut out, 1u64, req.timestamp)
+    pb_write_string_field(mut out, 2u64, req.command)
+    pb_write_string_field(mut out, 3u64, req.cwd)
     pb_write_string_field(mut out, 4u64, req.session)
-    pb_write_i64_field(mut out, 5u64, req.timestamp)
+    pb_write_string_field(mut out, 5u64, req.hostname)
+    pb_write_string_field(mut out, 6u64, req.author)
+    pb_write_string_field(mut out, 7u64, req.intent)
+    pb_write_string_field(mut out, 8u64, req.shell)
+    pb_write_i64_field(mut out, 9u64, req.author_kind)
     std.bytes.Bytes.into_vec(move out)
 }
 
 pub fn pb_decode_start_history_req(buf: [u8]) -> Option<PbStartHistoryRequest> {
-    let out = PbStartHistoryRequest { command: "", cwd: "", hostname: "", session: "", timestamp: 0i64 }
+    let out = PbStartHistoryRequest {}
     let pos: u64 = 0u64
     while pos < buf.len() {
         let tag = pb_read_varint(buf, mut pos)?
         let fnum = tag >> 3u64
         let wt = tag & 7u64
-        if fnum == 1u64 && wt == PB_WIRE_LEN { out.command = pb_read_string(buf, mut pos)? }
-        else if fnum == 2u64 && wt == PB_WIRE_LEN { out.cwd = pb_read_string(buf, mut pos)? }
-        else if fnum == 3u64 && wt == PB_WIRE_LEN { out.hostname = pb_read_string(buf, mut pos)? }
+        if fnum == 1u64 && wt == PB_WIRE_VARINT { out.timestamp = pb_u64_to_i64_twos(pb_read_varint(buf, mut pos)?) }
+        else if fnum == 1u64 && wt == PB_WIRE_FIXED64 { out.timestamp = pb_u64_to_i64_twos(pb_read_fixed64(buf, mut pos)?) }
+        else if fnum == 2u64 && wt == PB_WIRE_LEN { out.command = pb_read_string(buf, mut pos)? }
+        else if fnum == 3u64 && wt == PB_WIRE_LEN { out.cwd = pb_read_string(buf, mut pos)? }
         else if fnum == 4u64 && wt == PB_WIRE_LEN { out.session = pb_read_string(buf, mut pos)? }
-        else if fnum == 5u64 && wt == PB_WIRE_VARINT { out.timestamp = pb_u64_to_i64_twos(pb_read_varint(buf, mut pos)?) }
-        else if fnum == 5u64 && wt == PB_WIRE_FIXED64 { out.timestamp = pb_u64_to_i64_twos(pb_read_fixed64(buf, mut pos)?) }
+        else if fnum == 5u64 && wt == PB_WIRE_LEN { out.hostname = pb_read_string(buf, mut pos)? }
+        else if fnum == 6u64 && wt == PB_WIRE_LEN { out.author = pb_read_string(buf, mut pos)? }
+        else if fnum == 7u64 && wt == PB_WIRE_LEN { out.intent = pb_read_string(buf, mut pos)? }
+        else if fnum == 8u64 && wt == PB_WIRE_LEN { out.shell = pb_read_string(buf, mut pos)? }
+        else if fnum == 9u64 && wt == PB_WIRE_VARINT { out.author_kind = pb_u64_to_i64_twos(pb_read_varint(buf, mut pos)?) }
         else if !pb_skip_field(buf, wt, mut pos) { return .None }
     }
     .Some(out)
 }
 
 pub fn pb_encode_start_history_resp(resp: PbStartHistoryResponse) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(48u64)
-    pb_write_string_field(mut out, 1u64, resp.id)
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    if resp.id.len() > 0u64 {
+        let hid = pb_encode_history_id(resp.id)
+        pb_write_bytes_field(mut out, 1u64, hid.view_of())
+    }
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -1484,7 +1720,10 @@ pub fn pb_decode_start_history_resp(buf: [u8]) -> Option<PbStartHistoryResponse>
         let tag = pb_read_varint(buf, mut pos)?
         let fnum = tag >> 3u64
         let wt = tag & 7u64
-        if fnum == 1u64 && wt == PB_WIRE_LEN { out.id = pb_read_string(buf, mut pos)? }
+        if fnum == 1u64 && wt == PB_WIRE_LEN {
+            let raw = pb_read_bytes(buf, mut pos)?
+            out.id = pb_decode_history_id(raw.view_of())?
+        }
         else if !pb_skip_field(buf, wt, mut pos) { return .None }
     }
     .Some(out)
@@ -1492,21 +1731,34 @@ pub fn pb_decode_start_history_resp(buf: [u8]) -> Option<PbStartHistoryResponse>
 
 pub fn pb_encode_end_history_req(req: PbEndHistoryRequest) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(64u64)
-    pb_write_string_field(mut out, 1u64, req.id)
+    if req.id.len() > 0u64 {
+        let hid = pb_encode_history_id(req.id)
+        pb_write_bytes_field(mut out, 1u64, hid.view_of())
+    }
     pb_write_i64_field(mut out, 2u64, req.exit)
-    pb_write_i64_field(mut out, 3u64, req.duration)
+    if req.duration >= 0i64 {
+        let dur = pb_encode_duration(req.duration)
+        pb_write_bytes_field(mut out, 3u64, dur.view_of())
+    }
     std.bytes.Bytes.into_vec(move out)
 }
 
 pub fn pb_decode_end_history_req(buf: [u8]) -> Option<PbEndHistoryRequest> {
-    let out = PbEndHistoryRequest { id: "", exit: 0i64, duration: 0i64 }
+    let out = PbEndHistoryRequest { id: "", exit: 0i64, duration: -1i64 }
     let pos: u64 = 0u64
     while pos < buf.len() {
         let tag = pb_read_varint(buf, mut pos)?
         let fnum = tag >> 3u64
         let wt = tag & 7u64
-        if fnum == 1u64 && wt == PB_WIRE_LEN { out.id = pb_read_string(buf, mut pos)? }
+        if fnum == 1u64 && wt == PB_WIRE_LEN {
+            let raw = pb_read_bytes(buf, mut pos)?
+            out.id = pb_decode_history_id(raw.view_of())?
+        }
         else if fnum == 2u64 && wt == PB_WIRE_VARINT { out.exit = pb_u64_to_i64_twos(pb_read_varint(buf, mut pos)?) }
+        else if fnum == 3u64 && wt == PB_WIRE_LEN {
+            let raw = pb_read_bytes(buf, mut pos)?
+            out.duration = pb_decode_duration(raw.view_of())?
+        }
         else if fnum == 3u64 && wt == PB_WIRE_VARINT { out.duration = pb_u64_to_i64_twos(pb_read_varint(buf, mut pos)?) }
         else if fnum == 3u64 && wt == PB_WIRE_FIXED64 { out.duration = pb_u64_to_i64_twos(pb_read_fixed64(buf, mut pos)?) }
         else if !pb_skip_field(buf, wt, mut pos) { return .None }
@@ -1516,7 +1768,10 @@ pub fn pb_decode_end_history_req(buf: [u8]) -> Option<PbEndHistoryRequest> {
 
 pub fn pb_encode_end_history_resp(resp: PbEndHistoryResponse) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(48u64)
-    pb_write_string_field(mut out, 1u64, resp.id)
+    if resp.id.len() > 0u64 {
+        let rid = pb_encode_history_id(resp.id)
+        pb_write_bytes_field(mut out, 1u64, rid.view_of())
+    }
     pb_write_u64_field(mut out, 2u64, resp.idx)
     std.bytes.Bytes.into_vec(move out)
 }
@@ -1528,8 +1783,36 @@ pub fn pb_decode_end_history_resp(buf: [u8]) -> Option<PbEndHistoryResponse> {
         let tag = pb_read_varint(buf, mut pos)?
         let fnum = tag >> 3u64
         let wt = tag & 7u64
-        if fnum == 1u64 && wt == PB_WIRE_LEN { out.id = pb_read_string(buf, mut pos)? }
+        if fnum == 1u64 && wt == PB_WIRE_LEN {
+            let raw = pb_read_bytes(buf, mut pos)?
+            out.id = pb_decode_history_id(raw.view_of())?
+        }
         else if fnum == 2u64 && wt == PB_WIRE_VARINT { out.idx = pb_read_varint(buf, mut pos)? }
+        else if !pb_skip_field(buf, wt, mut pos) { return .None }
+    }
+    .Some(out)
+}
+
+pub fn pb_encode_cancel_history_req(req: PbCancelHistoryRequest) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    if req.id.len() > 0u64 {
+        let hid = pb_encode_history_id(req.id)
+        pb_write_bytes_field(mut out, 1u64, hid.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pb_decode_cancel_history_req(buf: [u8]) -> Option<PbCancelHistoryRequest> {
+    let out = PbCancelHistoryRequest { id: "" }
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_LEN {
+            let raw = pb_read_bytes(buf, mut pos)?
+            out.id = pb_decode_history_id(raw.view_of())?
+        }
         else if !pb_skip_field(buf, wt, mut pos) { return .None }
     }
     .Some(out)
@@ -1539,7 +1822,9 @@ pub fn pb_encode_status_resp(resp: PbStatusResponse) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(48u64)
     pb_write_bool_field(mut out, 1u64, resp.healthy)
     pb_write_string_field(mut out, 2u64, resp.version)
-    pb_write_i64_field(mut out, 3u64, resp.pid)
+    if resp.pid > 0i64 {
+        pb_write_u64_field(mut out, 3u64, resp.pid.to_u64())
+    }
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -1553,6 +1838,25 @@ pub fn pb_decode_status_resp(buf: [u8]) -> Option<PbStatusResponse> {
         if fnum == 1u64 && wt == PB_WIRE_VARINT { out.healthy = pb_read_varint(buf, mut pos)? != 0u64 }
         else if fnum == 2u64 && wt == PB_WIRE_LEN { out.version = pb_read_string(buf, mut pos)? }
         else if fnum == 3u64 && wt == PB_WIRE_VARINT { out.pid = pb_u64_to_i64_twos(pb_read_varint(buf, mut pos)?) }
+        else if !pb_skip_field(buf, wt, mut pos) { return .None }
+    }
+    .Some(out)
+}
+
+pub fn pb_encode_shutdown_resp(resp: PbShutdownResponse) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(8u64)
+    pb_write_bool_field(mut out, 1u64, resp.accepted)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pb_decode_shutdown_resp(buf: [u8]) -> Option<PbShutdownResponse> {
+    let out = PbShutdownResponse { accepted: false }
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_VARINT { out.accepted = pb_read_varint(buf, mut pos)? != 0u64 }
         else if !pb_skip_field(buf, wt, mut pos) { return .None }
     }
     .Some(out)
@@ -1689,6 +1993,53 @@ pub fn pb_decode_search_resp(buf: [u8]) -> Option<PbSearchResponse> {
     .Some(PbSearchResponse { items })
 }
 
+pub fn pb_encode_history_entry(e: PbHistoryEntry) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(160u64 + e.command.len())
+    pb_write_i64_field(mut out, 1u64, e.timestamp)
+    if e.id.len() > 0u64 {
+        let hid = pb_encode_history_id(e.id)
+        pb_write_bytes_field(mut out, 2u64, hid.view_of())
+    }
+    pb_write_string_field(mut out, 3u64, e.command)
+    pb_write_string_field(mut out, 4u64, e.cwd)
+    pb_write_string_field(mut out, 5u64, e.session)
+    pb_write_string_field(mut out, 6u64, e.hostname)
+    pb_write_string_field(mut out, 7u64, e.author)
+    pb_write_string_field(mut out, 8u64, e.intent)
+    pb_write_i64_field(mut out, 9u64, e.exit)
+    pb_write_i64_field(mut out, 10u64, e.duration)
+    pb_write_string_field(mut out, 11u64, e.shell)
+    pb_write_i64_field(mut out, 12u64, e.author_kind)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pb_decode_history_entry(buf: [u8]) -> Option<PbHistoryEntry> {
+    let out = PbHistoryEntry {}
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_VARINT { out.timestamp = pb_u64_to_i64_twos(pb_read_varint(buf, mut pos)?) }
+        else if fnum == 2u64 && wt == PB_WIRE_LEN {
+            let raw = pb_read_bytes(buf, mut pos)?
+            out.id = pb_decode_history_id(raw.view_of())?
+        }
+        else if fnum == 3u64 && wt == PB_WIRE_LEN { out.command = pb_read_string(buf, mut pos)? }
+        else if fnum == 4u64 && wt == PB_WIRE_LEN { out.cwd = pb_read_string(buf, mut pos)? }
+        else if fnum == 5u64 && wt == PB_WIRE_LEN { out.session = pb_read_string(buf, mut pos)? }
+        else if fnum == 6u64 && wt == PB_WIRE_LEN { out.hostname = pb_read_string(buf, mut pos)? }
+        else if fnum == 7u64 && wt == PB_WIRE_LEN { out.author = pb_read_string(buf, mut pos)? }
+        else if fnum == 8u64 && wt == PB_WIRE_LEN { out.intent = pb_read_string(buf, mut pos)? }
+        else if fnum == 9u64 && wt == PB_WIRE_VARINT { out.exit = pb_u64_to_i64_twos(pb_read_varint(buf, mut pos)?) }
+        else if fnum == 10u64 && wt == PB_WIRE_VARINT { out.duration = pb_u64_to_i64_twos(pb_read_varint(buf, mut pos)?) }
+        else if fnum == 11u64 && wt == PB_WIRE_LEN { out.shell = pb_read_string(buf, mut pos)? }
+        else if fnum == 12u64 && wt == PB_WIRE_VARINT { out.author_kind = pb_u64_to_i64_twos(pb_read_varint(buf, mut pos)?) }
+        else if !pb_skip_field(buf, wt, mut pos) { return .None }
+    }
+    .Some(out)
+}
+
 pub fn pb_encode_tail_history_req(req: PbTailHistoryRequest) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(16u64)
     pb_write_i64_field(mut out, 1u64, req.count)
@@ -1708,17 +2059,33 @@ pub fn pb_decode_tail_history_req(buf: [u8]) -> Option<PbTailHistoryRequest> {
     .Some(out)
 }
 
-pub fn pb_encode_tail_history_resp(resp: PbTailHistoryResponse) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(resp.items.len() * 128u64 + 16u64)
-    for i in 0u64..resp.items.len() {
-        let enc = pb_encode_history_item(resp.items[i])
-        pb_write_bytes_field(mut out, 1u64, enc.view_of())
+pub fn pb_encode_tail_history_reply(reply: PbTailHistoryReply) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(160u64)
+    if reply.event_kind == "started" {
+        if reply.entry is .Some(e) {
+            let enc = pb_encode_history_entry(e)
+            pb_write_bytes_field(mut out, 1u64, enc.view_of())
+        }
+    } else if reply.event_kind == "ended" {
+        if reply.entry is .Some(e) {
+            let enc = pb_encode_history_entry(e)
+            pb_write_bytes_field(mut out, 2u64, enc.view_of())
+        }
+    } else if reply.event_kind == "cancelled" {
+        if reply.entry is .Some(e) {
+            let enc = pb_encode_history_entry(e)
+            pb_write_bytes_field(mut out, 3u64, enc.view_of())
+        }
+    } else if reply.event_kind == "lagged" {
+        let lag = std.bytes.Bytes.with_capacity(16u64)
+        pb_write_u64_field(mut lag, 1u64, reply.lagged_dropped)
+        pb_write_bytes_field(mut out, 4u64, lag.view_of())
     }
     std.bytes.Bytes.into_vec(move out)
 }
 
-pub fn pb_decode_tail_history_resp(buf: [u8]) -> Option<PbTailHistoryResponse> {
-    let items: Vec<PbHistoryItem> = []
+pub fn pb_decode_tail_history_reply(buf: [u8]) -> Option<PbTailHistoryReply> {
+    let out = PbTailHistoryReply {}
     let pos: u64 = 0u64
     while pos < buf.len() {
         let tag = pb_read_varint(buf, mut pos)?
@@ -1726,13 +2093,34 @@ pub fn pb_decode_tail_history_resp(buf: [u8]) -> Option<PbTailHistoryResponse> {
         let wt = tag & 7u64
         if fnum == 1u64 && wt == PB_WIRE_LEN {
             let sub = pb_read_bytes(buf, mut pos)?
-            let item = pb_decode_history_item(sub.view_of())?
-            items.push(item)
+            out.event_kind = "started"
+            out.entry = .Some(pb_decode_history_entry(sub.view_of())?)
+        } else if fnum == 2u64 && wt == PB_WIRE_LEN {
+            let sub = pb_read_bytes(buf, mut pos)?
+            out.event_kind = "ended"
+            out.entry = .Some(pb_decode_history_entry(sub.view_of())?)
+        } else if fnum == 3u64 && wt == PB_WIRE_LEN {
+            let sub = pb_read_bytes(buf, mut pos)?
+            out.event_kind = "cancelled"
+            out.entry = .Some(pb_decode_history_entry(sub.view_of())?)
+        } else if fnum == 4u64 && wt == PB_WIRE_LEN {
+            let sub = pb_read_bytes(buf, mut pos)?
+            let lpos: u64 = 0u64
+            let dropped: u64 = 0u64
+            while lpos < sub.len() {
+                let ltag = pb_read_varint(sub.view_of(), mut lpos)?
+                let lfnum = ltag >> 3u64
+                let lwt = ltag & 7u64
+                if lfnum == 1u64 && lwt == PB_WIRE_VARINT { dropped = pb_read_varint(sub.view_of(), mut lpos)? }
+                else if !pb_skip_field(sub.view_of(), lwt, mut lpos) { return .None }
+            }
+            out.event_kind = "lagged"
+            out.lagged_dropped = dropped
         } else if !pb_skip_field(buf, wt, mut pos) {
             return .None
         }
     }
-    .Some(PbTailHistoryResponse { items })
+    .Some(out)
 }
 
 // ---------- Minimal HPACK Codec (RFC 7541 Static + Dynamic + Literal) ----------
@@ -1854,6 +2242,108 @@ priv fn hpack_decode_int(buf: [u8], mut pos: u64, prefix_bits: u64) -> Option<u6
     .None
 }
 
+// ---------- RFC 7541 Appendix B Canonical HPACK Huffman Decoder ----------
+
+pub const DAEMON_BUILD_HEADER: str = "x-atuin-build"
+pub const DAEMON_BUILD_STR: str = "18.24.5+batuin-0.1.0"
+
+// Canonical code start per bit length L in 0..=30 (RFC 7541 Appendix B, Kraft sum = 2^30)
+priv const HPACK_HUFF_FIRST: [u64; 31] = [
+    0u64, 0u64, 0u64, 0u64, 0u64,
+    0x00000000u64, 0x00000014u64, 0x0000005cu64, 0x000000f8u64, 0x00000000u64,
+    0x000003f8u64, 0x000007fau64, 0x00000ffau64, 0x00001ff8u64, 0x00003ffcu64,
+    0x00007ffcu64, 0x00000000u64, 0x00000000u64, 0x00000000u64, 0x0007fff0u64,
+    0x000fffe6u64, 0x001fffdcu64, 0x003fffd2u64, 0x007fffd8u64, 0x00ffffeau64,
+    0x01ffffecu64, 0x03ffffe0u64, 0x07ffffdeu64, 0x0fffffe2u64, 0x00000000u64,
+    0x3ffffffcu64,
+]
+
+// Number of symbols of bit length L in 0..=30 (L=30 has 3 bytes + EOS at index 256)
+priv const HPACK_HUFF_COUNT: [u64; 31] = [
+    0u64, 0u64, 0u64, 0u64, 0u64,
+    10u64, 26u64, 32u64, 6u64, 0u64,
+    5u64, 3u64, 2u64, 6u64, 2u64,
+    3u64, 0u64, 0u64, 0u64, 3u64,
+    8u64, 13u64, 26u64, 29u64, 12u64,
+    4u64, 15u64, 19u64, 29u64, 0u64,
+    4u64,
+]
+
+// Starting index into HPACK_HUFF_SYMS for each bit length L in 0..=30
+priv const HPACK_HUFF_OFFSET: [u64; 31] = [
+    0u64, 0u64, 0u64, 0u64, 0u64,
+    0u64, 10u64, 36u64, 68u64, 74u64,
+    74u64, 79u64, 82u64, 84u64, 90u64,
+    92u64, 95u64, 95u64, 95u64, 95u64,
+    98u64, 106u64, 119u64, 145u64, 174u64,
+    186u64, 190u64, 205u64, 224u64, 253u64,
+    253u64,
+]
+
+// All 256 byte symbols ordered canonically by (code_len, code); index 256 is EOS (0x3fffffff, 30 bits).
+priv const HPACK_HUFF_SYMS: [u8; 256] = [
+    48u8, 49u8, 50u8, 97u8, 99u8, 101u8, 105u8, 111u8, 115u8, 116u8, 32u8, 37u8, 45u8, 46u8, 47u8, 51u8,
+    52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 61u8, 65u8, 95u8, 98u8, 100u8, 102u8, 103u8, 104u8, 108u8, 109u8,
+    110u8, 112u8, 114u8, 117u8, 58u8, 66u8, 67u8, 68u8, 69u8, 70u8, 71u8, 72u8, 73u8, 74u8, 75u8, 76u8,
+    77u8, 78u8, 79u8, 80u8, 81u8, 82u8, 83u8, 84u8, 85u8, 86u8, 87u8, 89u8, 106u8, 107u8, 113u8, 118u8,
+    119u8, 120u8, 121u8, 122u8, 38u8, 42u8, 44u8, 59u8, 88u8, 90u8, 33u8, 34u8, 40u8, 41u8, 63u8, 39u8,
+    43u8, 124u8, 35u8, 62u8, 0u8, 36u8, 64u8, 91u8, 93u8, 126u8, 94u8, 125u8, 60u8, 96u8, 123u8, 92u8,
+    195u8, 208u8, 128u8, 130u8, 131u8, 162u8, 184u8, 194u8, 224u8, 226u8, 153u8, 161u8, 167u8, 172u8, 176u8, 177u8,
+    179u8, 209u8, 216u8, 217u8, 227u8, 229u8, 230u8, 129u8, 132u8, 133u8, 134u8, 136u8, 146u8, 154u8, 156u8, 160u8,
+    163u8, 164u8, 169u8, 170u8, 173u8, 178u8, 181u8, 185u8, 186u8, 187u8, 189u8, 190u8, 196u8, 198u8, 228u8, 232u8,
+    233u8, 1u8, 135u8, 137u8, 138u8, 139u8, 140u8, 141u8, 143u8, 147u8, 149u8, 150u8, 151u8, 152u8, 155u8, 157u8,
+    158u8, 165u8, 166u8, 168u8, 174u8, 175u8, 180u8, 182u8, 183u8, 188u8, 191u8, 197u8, 231u8, 239u8, 9u8, 142u8,
+    144u8, 145u8, 148u8, 159u8, 171u8, 206u8, 215u8, 225u8, 236u8, 237u8, 199u8, 207u8, 234u8, 235u8, 192u8, 193u8,
+    200u8, 201u8, 202u8, 205u8, 210u8, 213u8, 218u8, 219u8, 238u8, 240u8, 242u8, 243u8, 255u8, 203u8, 204u8, 211u8,
+    212u8, 214u8, 221u8, 222u8, 223u8, 241u8, 244u8, 245u8, 246u8, 247u8, 248u8, 250u8, 251u8, 252u8, 253u8, 254u8,
+    2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 11u8, 12u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8,
+    21u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 127u8, 220u8, 249u8, 10u8, 13u8, 22u8,
+]
+
+/// Decodes an RFC 7541 Appendix B Huffman-encoded byte slice.
+/// Enforces RFC 7541 §5.2: rejects embedded EOS symbol, padding > 7 bits, and non-1 padding bits.
+pub fn hpack_huffman_decode(data: [u8]) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.with_capacity(data.len() * 2u64)
+    let code: u64 = 0u64
+    let clen: u64 = 0u64
+    for i in 0u64..data.len() {
+        let byte = data[i]
+        let bit_pos: i32 = 7i32
+        while bit_pos >= 0i32 {
+            let bit = ((byte >> bit_pos.to_u8()) & 1u8).to_u64()
+            code = (code << 1u64) | bit
+            clen += 1u64
+            if clen >= 5u64 && clen <= 30u64 {
+                let cnt = HPACK_HUFF_COUNT[clen]
+                if cnt > 0u64 {
+                    let fc = HPACK_HUFF_FIRST[clen]
+                    if code >= fc && code < fc + cnt {
+                        let idx = HPACK_HUFF_OFFSET[clen] + (code - fc)
+                        if idx >= 256u64 {
+                            // EOS symbol encountered in data stream: RFC 7541 §5.2 decoding error
+                            return .None
+                        }
+                        out.push_byte(HPACK_HUFF_SYMS[idx])
+                        code = 0u64
+                        clen = 0u64
+                    }
+                }
+            }
+            if clen >= 30u64 {
+                return .None
+            }
+            bit_pos -= 1i32
+        }
+    }
+    // Validate trailing EOS padding per RFC 7541 §5.2: at most 7 bits, all 1s
+    if clen > 7u64 { return .None }
+    if clen > 0u64 {
+        let expected_pad = (1u64 << clen) - 1u64
+        if code != expected_pad { return .None }
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
 priv fn hpack_decode_str(buf: [u8], mut pos: u64) -> Option<str> {
     if pos >= buf.len() { return .None }
     let huffman = (buf[pos] & 0x80u8) != 0u8
@@ -1862,8 +2352,8 @@ priv fn hpack_decode_str(buf: [u8], mut pos: u64) -> Option<str> {
     let slice = buf[pos..(pos + slen)]
     pos += slen
     if huffman {
-        // Non-Huffman literal strings are standard in clean-room gRPC; reject invalid Huffman cleanly
-        return .None
+        let decoded = hpack_huffman_decode(slice)?
+        return try { .Some(std.text.from_utf8(decoded)?) } catch { std.Malformed { .. } => .None }
     }
     try { .Some(std.text.from_utf8_slice(slice)?) } catch { std.Malformed { .. } => .None }
 }
@@ -1929,21 +2419,28 @@ pub fn hpack_decode_block(buf: [u8], mut dyn_table: Vec<(str, str)>) -> Vec<(str
 }
 
 pub fn hpack_encode_grpc_request_headers(rpc_path: str) -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(96u64 + rpc_path.len())
+    let out = std.bytes.Bytes.with_capacity(128u64 + rpc_path.len())
     out.push_byte(0x83u8) // :method: POST (static index 3)
     out.push_byte(0x86u8) // :scheme: http (static index 6)
     hpack_encode_literal_indexed_name(mut out, 4u64, rpc_path) // :path
     hpack_encode_literal_indexed_name(mut out, 1u64, "localhost") // :authority
     hpack_encode_literal_indexed_name(mut out, 31u64, "application/grpc") // content-type
     hpack_encode_literal_new_name(mut out, "te", "trailers")
+    hpack_encode_literal_new_name(mut out, DAEMON_BUILD_HEADER, DAEMON_BUILD_STR)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn hpack_encode_grpc_response_headers_with_build(build: str) -> Vec<u8> {
+    let eff_build = if build.len() > 0u64 { build } else { DAEMON_BUILD_STR }
+    let out = std.bytes.Bytes.with_capacity(64u64 + eff_build.len())
+    out.push_byte(0x88u8) // :status: 200 (static index 8)
+    hpack_encode_literal_indexed_name(mut out, 31u64, "application/grpc") // content-type
+    hpack_encode_literal_new_name(mut out, DAEMON_BUILD_HEADER, eff_build)
     std.bytes.Bytes.into_vec(move out)
 }
 
 pub fn hpack_encode_grpc_response_headers() -> Vec<u8> {
-    let out = std.bytes.Bytes.with_capacity(32u64)
-    out.push_byte(0x88u8) // :status: 200 (static index 8)
-    hpack_encode_literal_indexed_name(mut out, 31u64, "application/grpc") // content-type
-    std.bytes.Bytes.into_vec(move out)
+    hpack_encode_grpc_response_headers_with_build(DAEMON_BUILD_STR)
 }
 
 pub fn hpack_encode_grpc_trailers(grpc_status: i32, grpc_message: str) -> Vec<u8> {
@@ -1980,6 +2477,25 @@ pub fn grpc_unwrap_message(frame: [u8]) -> Option<Vec<u8>> {
     let out: Vec<u8> = Vec.with_capacity(mlen)
     for i in 0u64..mlen { out.push(frame[5u64 + i]) }
     .Some(out)
+}
+
+/// Unwraps one or more concatenated 5-byte length-prefixed gRPC messages (for server-streaming RPCs like `TailHistory`).
+pub fn grpc_unwrap_messages(frame: [u8]) -> Vec<Vec<u8>> {
+    let msgs: Vec<Vec<u8>> = []
+    let pos: u64 = 0u64
+    while pos + 5u64 <= frame.len() {
+        if frame[pos] != 0u8 { break }
+        let mlen = (frame[pos + 1u64].to_u64() << 24u64)
+            | (frame[pos + 2u64].to_u64() << 16u64)
+            | (frame[pos + 3u64].to_u64() << 8u64)
+            | frame[pos + 4u64].to_u64()
+        if pos + 5u64 + mlen > frame.len() { break }
+        let msg: Vec<u8> = Vec.with_capacity(mlen)
+        for i in 0u64..mlen { msg.push(frame[pos + 5u64 + i]) }
+        msgs.push(msg)
+        pos += 5u64 + mlen
+    }
+    msgs
 }
 
 // ---------- HTTP/2 (h2c) Frame I/O ----------
@@ -2103,8 +2619,8 @@ priv fn h2_strip_data_payload(payload: [u8], flags: u8) -> [u8] {
 
 // ---------- gRPC RPC Dispatcher (shares HistoryTable & history.db with NDJSON IPC) ----------
 
-/// Dispatches one gRPC RPC on `/history.History/{StartHistory,EndHistory,Status,Search,TailHistory,Shutdown}`.
-/// Returns `(grpc_status, grpc_message, response_protobuf_bytes)`.
+/// Dispatches one gRPC RPC on `/history.History/{StartHistory,EndHistory,CancelHistory,Status,Search,TailHistory,Shutdown}`.
+/// Returns `(grpc_status, grpc_message, response_protobuf_bytes)` where unary RPCs return a single protobuf payload.
 pub fn daemon_dispatch_grpc_rpc(
     cfg: Config,
     dcfg: DaemonConfig,
@@ -2130,6 +2646,10 @@ pub fn daemon_dispatch_grpc_rpc(
         let cwd = if req.cwd.len() > 0u64 { req.cwd } else { sys_cwd() }
         let hostname = if req.hostname.len() > 0u64 { req.hostname } else { sys_host_user() }
         let session = if req.session.len() > 0u64 { req.session } else { uuid_v7_compact() }
+        let author: Option<str> = if req.author.len() > 0u64 { .Some(req.author) } else { .Some(sys_username()) }
+        let intent: Option<str> = if req.intent.len() > 0u64 { .Some(req.intent) } else { .None }
+        let shell: Option<str> = if req.shell.len() > 0u64 { .Some(req.shell) } else { .None }
+        let author_kind: Option<i64> = pb_author_kind_to_db(req.author_kind)
 
         let db_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, false)?) } catch { _ => .None }
         let .Some(db) = db_opt else { return (13i32, "failed to open history.db", []) }
@@ -2145,10 +2665,10 @@ pub fn daemon_dispatch_grpc_rpc(
             session,
             hostname,
             deleted_at: .None,
-            author: .Some(sys_username()),
-            intent: .None,
-            shell: .None,
-            author_kind: .None,
+            author,
+            intent,
+            shell,
+            author_kind,
         }
         let saved = try { history_save(db, entry)?; true } catch { _ => false }
         if !saved { return (13i32, "failed to save history entry", []) }
@@ -2182,6 +2702,36 @@ pub fn daemon_dispatch_grpc_rpc(
         daemon_broadcast_history_event(mut st, "end", updated)
 
         return (0i32, "", pb_encode_end_history_resp(PbEndHistoryResponse { id: updated.id, idx: st.requests }))
+    }
+
+    if rpc_path == "/history.History/CancelHistory" || rpc_path.ends_with("/CancelHistory") {
+        let .Some(req) = pb_decode_cancel_history_req(req_proto) else {
+            return (3i32, "invalid CancelHistoryRequest protobuf", [])
+        }
+        if req.id.len() == 0u64 {
+            return (3i32, "missing id", [])
+        }
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, false)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { return (13i32, "failed to open history.db", []) }
+        defer db.close()
+
+        let existing_opt = try { history_load_by_id(db, req.id)? } catch { _ => .None }
+        let .Some(existing) = existing_opt else {
+            return (5i32, "history id not found", [])
+        }
+
+        let deleted_ok = try {
+            let stmt = db.prepare("DELETE FROM history WHERE id = ?1")?
+            defer stmt.finalize()
+            stmt.bind_text(1i32, req.id)?
+            let _ = stmt.step()?
+            true
+        } catch { _ => false }
+        if !deleted_ok { return (13i32, "failed to cancel history entry", []) }
+
+        let _ = daemon_refresh_index(cfg, mut st)
+        daemon_broadcast_history_event(mut st, "cancelled", existing)
+        return (0i32, "", [])
     }
 
     if rpc_path == "/history.History/Status" || rpc_path.ends_with("/Status") {
@@ -2237,29 +2787,137 @@ pub fn daemon_dispatch_grpc_rpc(
         }
         let _ = daemon_watch_and_refresh_index(cfg, mut st)
         let want: u64 = if req.count > 0i64 { req.count.to_u64() } else { 10u64 }
-        let take = std.num.min(want, st.index_table.rows)
-        let items: Vec<PbHistoryItem> = Vec.with_capacity(take)
-        for row in 0u64..take {
-            items.push(PbHistoryItem {
-                id: st.index_table.id_str(row),
-                command: st.index_table.cmd_str(row),
-                timestamp: st.index_table.timestamp(row),
-                duration: st.index_table.duration(row),
-                exit: st.index_table.exit_code(row),
-                cwd: st.index_table.cwd_str(row),
-                session: st.index_table.session_str(row),
-                hostname: st.index_table.host_str(row),
-            })
+        // Return first TailHistoryReply for unary callers; h2c server streams all `want` entries via `daemon_dispatch_grpc_tail_stream`
+        let replies = daemon_collect_tail_replies(cfg, st, want)
+        if replies.len() > 0u64 {
+            return (0i32, "", pb_encode_tail_history_reply(replies[0]))
         }
-        return (0i32, "", pb_encode_tail_history_resp(PbTailHistoryResponse { items }))
+        return (0i32, "", [])
     }
 
     if rpc_path == "/history.History/Shutdown" || rpc_path.ends_with("/Shutdown") {
         st.stop_requested = true
-        return (0i32, "", [])
+        return (0i32, "", pb_encode_shutdown_resp(PbShutdownResponse { accepted: true }))
     }
 
     (12i32, "unimplemented RPC path: ${rpc_path}", [])
+}
+
+priv fn daemon_collect_tail_replies(cfg: Config, st: DaemonState, want: u64) -> Vec<PbTailHistoryReply> needs { SqliteNative, std.sys.Fs } {
+    let replies: Vec<PbTailHistoryReply> = []
+    let db_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, true)?) } catch { _ => .None }
+    if db_opt is .Some(db) {
+        defer db.close()
+        let stmt_opt: Option<SqliteStmt> = try {
+            .Some(db.prepare(
+                "SELECT id, timestamp, duration, exit, command, cwd, session, hostname, author, intent, shell, author_kind
+                 FROM history WHERE deleted_at IS NULL ORDER BY timestamp DESC LIMIT ?1"
+            )?)
+        } catch { _ => .None }
+        if stmt_opt is .Some(stmt) {
+            defer stmt.finalize()
+            let bound = try { stmt.bind_i64(1i32, want.to_i64())?; true } catch { _ => false }
+            if bound {
+                while true {
+                    let has_row = try { stmt.step()? } catch { _ => false }
+                    if !has_row { break }
+                    let dur = stmt.col_i64(2i32)
+                    let ent = PbHistoryEntry {
+                        timestamp: stmt.col_i64(1i32),
+                        id: stmt.col_text(0i32),
+                        command: stmt.col_text(4i32),
+                        cwd: stmt.col_text(5i32),
+                        session: stmt.col_text(6i32),
+                        hostname: stmt.col_text(7i32),
+                        author: stmt.col_opt_text(8i32) ?? "",
+                        intent: stmt.col_opt_text(9i32) ?? "",
+                        exit: stmt.col_i64(3i32),
+                        duration: dur,
+                        shell: stmt.col_opt_text(10i32) ?? "",
+                        author_kind: pb_db_to_author_kind(stmt.col_opt_i64(11i32)),
+                    }
+                    let kind = if dur >= 0i64 { "ended" } else { "started" }
+                    replies.push(PbTailHistoryReply {
+                        event_kind: kind,
+                        entry: .Some(ent),
+                        lagged_dropped: 0u64,
+                    })
+                }
+                return replies
+            }
+        }
+    }
+
+    let take = std.num.min(want, st.index_table.rows)
+    for row in 0u64..take {
+        let dur = st.index_table.duration(row)
+        let ent = PbHistoryEntry {
+            timestamp: st.index_table.timestamp(row),
+            id: st.index_table.id_str(row),
+            command: st.index_table.cmd_str(row),
+            cwd: st.index_table.cwd_str(row),
+            session: st.index_table.session_str(row),
+            hostname: st.index_table.host_str(row),
+            author: "",
+            intent: "",
+            exit: st.index_table.exit_code(row),
+            duration: dur,
+            shell: "",
+            author_kind: 0i64,
+        }
+        let kind = if dur >= 0i64 { "ended" } else { "started" }
+        replies.push(PbTailHistoryReply {
+            event_kind: kind,
+            entry: .Some(ent),
+            lagged_dropped: 0u64,
+        })
+    }
+    replies
+}
+
+priv fn daemon_write_grpc_response(
+    cfg: Config,
+    dcfg: DaemonConfig,
+    mut st: DaemonState,
+    cfd: i32,
+    stream_id: u32,
+    rpc_path: str,
+    req_build: str,
+    req_pb: [u8],
+) needs {
+    DaemonNative, SqliteNative, SodiumNative, SysNative, OpenSslNative,
+    std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns,
+} {
+    let resp_hdr = hpack_encode_grpc_response_headers_with_build(req_build)
+    let _ = h2_write_frame(cfd, H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, stream_id, resp_hdr.view_of(), 1000i32)
+
+    if rpc_path == "/history.History/TailHistory" || rpc_path.ends_with("/TailHistory") {
+        st.requests += 1u64
+        let .Some(req) = pb_decode_tail_history_req(req_pb) else {
+            let trailers = hpack_encode_grpc_trailers(3i32, "invalid TailHistoryRequest protobuf")
+            let _ = h2_write_frame(cfd, H2_FRAME_HEADERS, H2_FLAG_END_STREAM | H2_FLAG_END_HEADERS, stream_id, trailers.view_of(), 1000i32)
+            return
+        }
+        let _ = daemon_watch_and_refresh_index(cfg, mut st)
+        let want: u64 = if req.count > 0i64 { req.count.to_u64() } else { 10u64 }
+        let replies = daemon_collect_tail_replies(cfg, st, want)
+        for i in 0u64..replies.len() {
+            let enc = pb_encode_tail_history_reply(replies[i])
+            let wrapped = grpc_wrap_message(enc.view_of())
+            let _ = h2_write_frame(cfd, H2_FRAME_DATA, 0x00u8, stream_id, wrapped.view_of(), 1000i32)
+        }
+        let trailers = hpack_encode_grpc_trailers(0i32, "")
+        let _ = h2_write_frame(cfd, H2_FRAME_HEADERS, H2_FLAG_END_STREAM | H2_FLAG_END_HEADERS, stream_id, trailers.view_of(), 1000i32)
+        return
+    }
+
+    let (gstatus, gmsg, resp_pb) = daemon_dispatch_grpc_rpc(cfg, dcfg, mut st, rpc_path, req_pb)
+    if gstatus == 0i32 {
+        let wrapped = grpc_wrap_message(resp_pb.view_of())
+        let _ = h2_write_frame(cfd, H2_FRAME_DATA, 0x00u8, stream_id, wrapped.view_of(), 1000i32)
+    }
+    let trailers = hpack_encode_grpc_trailers(gstatus, gmsg)
+    let _ = h2_write_frame(cfd, H2_FRAME_HEADERS, H2_FLAG_END_STREAM | H2_FLAG_END_HEADERS, stream_id, trailers.view_of(), 1000i32)
 }
 
 /// Handles an HTTP/2 (h2c) gRPC connection over Unix socket after the 24-byte preface has been consumed.
@@ -2281,6 +2939,8 @@ pub fn daemon_handle_h2c_connection(
     let dyn_table: Vec<(str, str)> = []
     let active_stream: u32 = 0u32
     let req_path = ""
+    let req_build = ""
+    let hdr_end_stream = false
     let hdr_accum = std.bytes.Bytes.with_capacity(256u64)
     let data_accum = std.bytes.Bytes.with_capacity(512u64)
     let completed_rpcs: u64 = 0u64
@@ -2319,6 +2979,8 @@ pub fn daemon_handle_h2c_connection(
             if frame.stream_id == active_stream {
                 active_stream = 0u32
                 req_path = ""
+                req_build = ""
+                hdr_end_stream = false
                 hdr_accum.clear()
                 data_accum.clear()
             }
@@ -2330,6 +2992,8 @@ pub fn daemon_handle_h2c_connection(
             hdr_accum.clear()
             data_accum.clear()
             req_path = ""
+            req_build = ""
+            hdr_end_stream = (frame.flags & H2_FLAG_END_STREAM) != 0u8
             let hb = h2_strip_header_block(frame.payload.view_of(), frame.flags)
             hdr_accum.push_bytes(hb)
             if (frame.flags & H2_FLAG_END_HEADERS) != 0u8 {
@@ -2337,23 +3001,18 @@ pub fn daemon_handle_h2c_connection(
                 for hi in 0u64..headers.len() {
                     let (hk, hv) = headers[hi]
                     if hk == ":path" { req_path = hv.clone() }
+                    else if hk == DAEMON_BUILD_HEADER { req_build = hv.clone() }
                 }
-            }
-            if (frame.flags & H2_FLAG_END_STREAM) != 0u8 {
-                let (gstatus, gmsg, resp_pb) = daemon_dispatch_grpc_rpc(cfg, dcfg, mut st, req_path, empty_bytes[0..0])
-                let resp_hdr = hpack_encode_grpc_response_headers()
-                let _ = h2_write_frame(cfd, H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, active_stream, resp_hdr.view_of(), 1000i32)
-                if gstatus == 0i32 {
-                    let wrapped = grpc_wrap_message(resp_pb.view_of())
-                    let _ = h2_write_frame(cfd, H2_FRAME_DATA, 0x00u8, active_stream, wrapped.view_of(), 1000i32)
+                if hdr_end_stream {
+                    daemon_write_grpc_response(cfg, dcfg, mut st, cfd, active_stream, req_path, req_build, empty_bytes[0..0])
+                    completed_rpcs += 1u64
+                    active_stream = 0u32
+                    req_path = ""
+                    req_build = ""
+                    hdr_end_stream = false
+                    hdr_accum.clear()
+                    data_accum.clear()
                 }
-                let trailers = hpack_encode_grpc_trailers(gstatus, gmsg)
-                let _ = h2_write_frame(cfd, H2_FRAME_HEADERS, H2_FLAG_END_STREAM | H2_FLAG_END_HEADERS, active_stream, trailers.view_of(), 1000i32)
-                completed_rpcs += 1u64
-                active_stream = 0u32
-                req_path = ""
-                hdr_accum.clear()
-                data_accum.clear()
             }
             continue
         }
@@ -2365,6 +3024,17 @@ pub fn daemon_handle_h2c_connection(
                 for hi in 0u64..headers.len() {
                     let (hk, hv) = headers[hi]
                     if hk == ":path" { req_path = hv.clone() }
+                    else if hk == DAEMON_BUILD_HEADER { req_build = hv.clone() }
+                }
+                if hdr_end_stream {
+                    daemon_write_grpc_response(cfg, dcfg, mut st, cfd, active_stream, req_path, req_build, empty_bytes[0..0])
+                    completed_rpcs += 1u64
+                    active_stream = 0u32
+                    req_path = ""
+                    req_build = ""
+                    hdr_end_stream = false
+                    hdr_accum.clear()
+                    data_accum.clear()
                 }
             }
             continue
@@ -2390,18 +3060,12 @@ pub fn daemon_handle_h2c_connection(
                     .Some(pb) => pb,
                     .None => [],
                 }
-                let (gstatus, gmsg, resp_pb) = daemon_dispatch_grpc_rpc(cfg, dcfg, mut st, req_path, req_pb.view_of())
-                let resp_hdr = hpack_encode_grpc_response_headers()
-                let _ = h2_write_frame(cfd, H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, active_stream, resp_hdr.view_of(), 1000i32)
-                if gstatus == 0i32 {
-                    let wrapped = grpc_wrap_message(resp_pb.view_of())
-                    let _ = h2_write_frame(cfd, H2_FRAME_DATA, 0x00u8, active_stream, wrapped.view_of(), 1000i32)
-                }
-                let trailers = hpack_encode_grpc_trailers(gstatus, gmsg)
-                let _ = h2_write_frame(cfd, H2_FRAME_HEADERS, H2_FLAG_END_STREAM | H2_FLAG_END_HEADERS, active_stream, trailers.view_of(), 1000i32)
+                daemon_write_grpc_response(cfg, dcfg, mut st, cfd, active_stream, req_path, req_build, req_pb.view_of())
                 completed_rpcs += 1u64
                 active_stream = 0u32
                 req_path = ""
+                req_build = ""
+                hdr_end_stream = false
                 hdr_accum.clear()
                 data_accum.clear()
             }
@@ -2417,7 +3081,9 @@ pub struct GrpcCallResult {
     pub http_status: u16,
     pub grpc_status: i32,
     pub grpc_message: str,
+    pub atuin_build: str,
     pub payload: Vec<u8>,
+    pub stream_payloads: Vec<Vec<u8>>,
 }
 
 /// Sends an HTTP/2 h2c client preface + `SETTINGS` + gRPC `HEADERS` + `DATA(END_STREAM)` over an open socket `fd`.
@@ -2444,7 +3110,9 @@ pub fn daemon_grpc_recv_response(fd: i32, timeout_ms: i32) -> GrpcCallResult nee
         http_status: 0u16,
         grpc_status: -1i32,
         grpc_message: "",
+        atuin_build: "",
         payload: [],
+        stream_payloads: [],
     }
     let dyn_table: Vec<(str, str)> = []
     let data_accum = std.bytes.Bytes.with_capacity(512u64)
@@ -2486,6 +3154,8 @@ pub fn daemon_grpc_recv_response(fd: i32, timeout_ms: i32) -> GrpcCallResult nee
                     if g_opt is .Some(gs) { res.grpc_status = gs.to_i32() }
                 } else if k == "grpc-message" {
                     res.grpc_message = v.clone()
+                } else if k == DAEMON_BUILD_HEADER {
+                    res.atuin_build = v.clone()
                 }
             }
             if (frame.flags & H2_FLAG_END_STREAM) != 0u8 {
@@ -2504,9 +3174,11 @@ pub fn daemon_grpc_recv_response(fd: i32, timeout_ms: i32) -> GrpcCallResult nee
     }
 
     if data_accum.len() >= 5u64 {
-        if grpc_unwrap_message(data_accum.view_of()) is .Some(pb) {
-            res.payload = pb
+        let msgs = grpc_unwrap_messages(data_accum.view_of())
+        if msgs.len() > 0u64 {
+            res.payload = msgs[0].clone()
         }
+        res.stream_payloads = msgs
     }
     res.ok = stream_done && res.http_status == 200u16 && res.grpc_status == 0i32
     res
@@ -2524,7 +3196,9 @@ pub fn daemon_grpc_call(
         http_status: 0u16,
         grpc_status: -1i32,
         grpc_message: "connect failed",
+        atuin_build: "",
         payload: [],
+        stream_payloads: [],
     }
     let sp: [u8] = socket_path
     let fd = DaemonNative.unix_connect(sp, timeout_ms)
@@ -2536,7 +3210,9 @@ pub fn daemon_grpc_call(
             http_status: 0u16,
             grpc_status: -1i32,
             grpc_message: "write failed",
+            atuin_build: "",
             payload: [],
+            stream_payloads: [],
         }
     }
     daemon_grpc_recv_response(fd, timeout_ms)
