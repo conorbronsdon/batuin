@@ -804,3 +804,532 @@ test "track_c_config_diagnostics: malformed config.toml warnings and unimplement
         assert !dcfg.contains("81/81")
     }
 }
+
+test "wave2_track_c_scripts_jinja: comments, nested if/for, loop vars, expressions, chained filters, whitespace control" {
+    provide { std.sys.Host } {
+        // 1. Comments {# ... #} and whitespace-trimmed {#- ... -#}
+        let vars0: Vec<TemplateVar> = [
+            TemplateVar { key: "name", value: "world" },
+        ]
+        let r_comment = try {
+            render_script_template("echo {# hidden comment #}hello {{ name }}!   {#- trimmed -#}   done", vars0.view_of())?
+        } catch { _ => "" }
+        assert r_comment == "echo hello world!done"
+
+        // 2. Nested if / elif / else, truthiness ("" / "false" / "0" falsy), comparisons, in / not in, and / or / not, is defined / is undefined
+        let tpl_if = "{% if env == \"prod\" and count >= 3 %}PROD({{ count }}){% elif env == \"staging\" or force %}STAGE{% else %}DEV{% endif %}|{% if flag %}T{% else %}F{% endif %}|{% if opt is defined %}DEF{% else %}UNDEF{% endif %}|{% if opt is undefined %}YES{% endif %}|{% if \"api\" in roles and \"root\" not in roles %}ROLE_OK{% endif %}"
+        let vars_if1: Vec<TemplateVar> = [
+            TemplateVar { key: "env", value: "prod" },
+            TemplateVar { key: "count", value: "5" },
+            TemplateVar { key: "flag", value: "false" },
+            TemplateVar { key: "roles", value: "web,api,worker" },
+        ]
+        let r_if1 = try { render_script_template(tpl_if, vars_if1.view_of())? } catch { _ => "" }
+        assert r_if1 == "PROD(5)|F|UNDEF|YES|ROLE_OK"
+
+        let vars_if2: Vec<TemplateVar> = [
+            TemplateVar { key: "env", value: "dev" },
+            TemplateVar { key: "count", value: "1" },
+            TemplateVar { key: "force", value: "true" },
+            TemplateVar { key: "flag", value: "0" },
+            TemplateVar { key: "opt", value: "present" },
+            TemplateVar { key: "roles", value: "root" },
+        ]
+        let r_if2 = try { render_script_template(tpl_if, vars_if2.view_of())? } catch { _ => "" }
+        assert r_if2 == "STAGE|F|DEF||"
+
+        let vars_if3: Vec<TemplateVar> = [
+            TemplateVar { key: "env", value: "local" },
+            TemplateVar { key: "count", value: "0" },
+            TemplateVar { key: "flag", value: "" },
+            TemplateVar { key: "roles", value: "api" },
+        ]
+        let r_if3 = try { render_script_template(tpl_if, vars_if3.view_of())? } catch { _ => "" }
+        assert r_if3 == "DEV|F|UNDEF|YES|ROLE_OK"
+
+        // 3. Nested for loops + loop.index / loop.index0 / loop.first / loop.last / loop.length + for..else + list literals & comma/newline/whitespace splitting
+        let tpl_for = "{% for s in services %}{{ loop.index }}:{{ loop.index0 }}:{{ s }}{% if loop.first %}(F){% endif %}{% if loop.last %}(L/{{ loop.length }}){% else %},{% endif %}{% endfor %}"
+        let vars_for1: Vec<TemplateVar> = [
+            TemplateVar { key: "services", value: "api, web, db" },
+        ]
+        let r_for1 = try { render_script_template(tpl_for, vars_for1.view_of())? } catch { _ => "" }
+        assert r_for1 == "1:0:api(F),2:1:web,3:2:db(L/3)"
+
+        // Newline-delimited & whitespace-delimited splitting + for..else on empty
+        let vars_nl: Vec<TemplateVar> = [
+            TemplateVar { key: "items", value: "alpha\nbeta\ngamma" },
+            TemplateVar { key: "ws_items", value: "one   two\tthree" },
+            TemplateVar { key: "empty_items", value: "" },
+        ]
+        let r_nl = try {
+            render_script_template("{% for x in items %}[{{ x }}]{% endfor %}|{% for y in ws_items %}{{ y }}-{% endfor %}|{% for z in empty_items %}{{ z }}{% else %}EMPTY{% endfor %}", vars_nl.view_of())?
+        } catch { _ => "" }
+        assert r_nl == "[alpha][beta][gamma]|one-two-three-|EMPTY"
+
+        // Nested for with list literals
+        let r_nested = try {
+            render_script_template("{% for g in [\"a\", \"b\"] %}{% for n in [1, 2] %}{{ g }}{{ n }}({{ loop.index }}){% if not loop.last %}-{% endif %}{% endfor %}{% if not loop.last %};{% endif %}{% endfor %}", vars0.view_of())?
+        } catch { _ => "" }
+        assert r_nested == "a1(1)-a2(2);b1(1)-b2(2)"
+
+        // 4. Chained filters: default/d, upper, lower, title, trim, replace, length, split, join, first, last, reverse
+        let vars_flt: Vec<TemplateVar> = [
+            TemplateVar { key: "raw", value: "  hello world  " },
+            TemplateVar { key: "csv", value: "c,b,a" },
+        ]
+        let r_flt = try {
+            render_script_template(
+                "{{ missing | d(\"fallback\") | upper }}|{{ raw | trim | title }}|{{ raw | trim | lower | replace(\"world\", \"batuin\") }}|{{ raw | trim | length }}|{{ csv | split(\",\") | reverse | join(\"-\") }}|{{ csv | split(\",\") | first }}:{{ csv | split(\",\") | last }}|{{ \"abc\" | reverse }}",
+                vars_flt.view_of(),
+            )?
+        } catch { _ => "" }
+        assert r_flt == "FALLBACK|Hello World|hello batuin|11|a-b-c|c:a|cba"
+
+        // 5. Whitespace control ({%- -%}, {{- -}})
+        let r_ws = try {
+            render_script_template("start  {%- if true -%}  mid  {%- endif -%}  end|a  {{- \"B\" -}}  c", vars0.view_of())?
+        } catch { _ => "" }
+        assert r_ws == "startmidend|aBc"
+
+        // 6. Backward compatibility with missing unguarded var returning SyncError
+        let missing_failed = try {
+            let _ = render_script_template("echo {{ unprovided }}", vars0.view_of())?
+            false
+        } catch {
+            SyncError { message } => message.contains("unprovided"),
+        }
+        assert missing_failed
+    }
+}
+
+test "wave2_track_c_scripts_prompt: extract_required_template_vars, TTY prompt, and non-TTY error hint" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-w2-scr")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+
+        // 1. Static required variable extraction excludes loop vars, defaulted vars, and if-guarded vars
+        let complex_tpl = "{# comment {{ ignored }} #}echo {{ host }} {{ port | default(\"8080\") }} {{ env | d(\"dev\") | upper }}{% if debug %} {{ debug }} {{ trace_level }}{% endif %}{% if opt is defined %} {{ opt }}{% endif %}{% for svc in services %}{{ loop.index }}:{{ svc }}{% endfor %}{% for x in [\"a\", \"b\"] %}{{ x }}{% endfor %}"
+        let req = extract_required_template_vars(complex_tpl)
+        assert req.len() == 3u64
+        assert req[0] == "host"
+        assert req[1] == "trace_level"
+        assert req[2] == "services"
+
+        // 2. Create a script with 2 required vars + 1 defaulted var in isolated TempDir
+        let cfg = Config.default_with_dirs("${root}/cfg", "${root}/data")
+        let out_file = "${root}/out.txt"
+        let script_body = "printf '%s:%s:%s' '{{ user }}' '{{ env | default(\"prod\") }}' '{{ tag }}' > '${out_file}'"
+        let rec = ScriptRecord {
+            id: uuid_v7_hyphenated(),
+            name: "deploy-msg",
+            description: "Wave 2 prompt test",
+            shebang: "#!/bin/sh",
+            tags: ["test"],
+            script: script_body,
+        }
+        let created = try { script_create(cfg, rec)?; true } catch { _ => false }
+        assert created
+
+        // 3. Non-TTY run with missing required vars -> fails cleanly with exit 1 + helpful `-v <var>=<value>` hint
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.set_tty(false)
+            let empty_vars: Vec<TemplateVar> = []
+            let rc_non_tty = run_scripts_run(cfg, "deploy-msg", empty_vars.view_of())
+            assert rc_non_tty == 1u8
+            let err_txt = try { std.sys.Stdio.Capture.stderr_text()? } catch { _ => "" }
+            assert err_txt.contains("missing required variable(s): user, tag")
+            assert err_txt.contains("-v user=<value>")
+            assert err_txt.contains("-v tag=<value>")
+            assert !err_txt.contains("-v env=<value>")
+        }
+
+        // 4. TTY run with one var supplied via `-v` and one missing -> prompts stderr, reads stdin line, executes!
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.set_tty(true)
+            std.sys.Stdio.Capture.feed_text("v2.4.0\n")
+            let partial_vars: Vec<TemplateVar> = [
+                TemplateVar { key: "user", value: "alice" },
+            ]
+            let rc_tty = run_scripts_run(cfg, "deploy-msg", partial_vars.view_of())
+            assert rc_tty == 0u8
+            let err_tty = try { std.sys.Stdio.Capture.stderr_text()? } catch { _ => "" }
+            assert err_tty.contains("Enter value for tag: ")
+            assert !err_tty.contains("Enter value for user:")
+            assert !err_tty.contains("Enter value for env:")
+        }
+        let ran_out = try { std.sys.Fs.read_text(out_file)? } catch { _ => "" }
+        assert ran_out == "alice:prod:v2.4.0"
+    }
+}
+
+test "wave2_track_c_stats_dates: natural-language dates, relative offsets, weekdays, months, and us/uk dialect" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+        let ns: i64 = 1_000_000_000i64
+        // Fixed reference: Wednesday, 2025-06-18 12:00:00 UTC
+        let day_2025_06_18 = civil_date_to_epoch_secs(2025i64, 6i64, 18i64)
+        let now_s = day_2025_06_18 + 12i64 * 3600i64
+        let now_ns = now_s * ns
+
+        // today / yesterday / now / last hour / this hour
+        let .Some((t_s, t_e)) = parse_natural_date_range("today", now_ns, 0i64, "us") else { assert false; return }
+        assert t_s == day_2025_06_18 * ns && t_e == (day_2025_06_18 + 86400i64) * ns
+
+        let .Some((y_s, y_e)) = parse_natural_date_range("yesterday", now_ns, 0i64, "us") else { assert false; return }
+        assert y_s == civil_date_to_epoch_secs(2025i64, 6i64, 17i64) * ns && y_e == day_2025_06_18 * ns
+
+        let .Some((lh_s, lh_e)) = parse_natural_date_range("last hour", now_ns, 0i64, "us") else { assert false; return }
+        assert lh_s == (now_s - 3600i64) * ns && lh_e == now_ns + 1i64
+
+        let .Some((th_s, th_e)) = parse_natural_date_range("this hour", now_ns, 0i64, "us") else { assert false; return }
+        assert th_s == (day_2025_06_18 + 12i64 * 3600i64) * ns && th_e == (day_2025_06_18 + 13i64 * 3600i64) * ns
+
+        // this week (Monday 2025-06-16 .. Monday 2025-06-23) & last week (2025-06-09 .. 2025-06-16)
+        let .Some((tw_s, tw_e)) = parse_natural_date_range("this week", now_ns, 0i64, "us") else { assert false; return }
+        assert tw_s == civil_date_to_epoch_secs(2025i64, 6i64, 16i64) * ns
+        assert tw_e == civil_date_to_epoch_secs(2025i64, 6i64, 23i64) * ns
+
+        let .Some((lw_s, lw_e)) = parse_natural_date_range("last week", now_ns, 0i64, "us") else { assert false; return }
+        assert lw_s == civil_date_to_epoch_secs(2025i64, 6i64, 9i64) * ns
+        assert lw_e == civil_date_to_epoch_secs(2025i64, 6i64, 16i64) * ns
+
+        // this month / last month / this year / last year
+        let .Some((tm_s, tm_e)) = parse_natural_date_range("this month", now_ns, 0i64, "us") else { assert false; return }
+        assert tm_s == civil_date_to_epoch_secs(2025i64, 6i64, 1i64) * ns
+        assert tm_e == civil_date_to_epoch_secs(2025i64, 7i64, 1i64) * ns
+
+        let .Some((lm_s, lm_e)) = parse_natural_date_range("last month", now_ns, 0i64, "us") else { assert false; return }
+        assert lm_s == civil_date_to_epoch_secs(2025i64, 5i64, 1i64) * ns
+        assert lm_e == civil_date_to_epoch_secs(2025i64, 6i64, 1i64) * ns
+
+        let .Some((ty_s, ty_e)) = parse_natural_date_range("this year", now_ns, 0i64, "us") else { assert false; return }
+        assert ty_s == civil_date_to_epoch_secs(2025i64, 1i64, 1i64) * ns
+        assert ty_e == civil_date_to_epoch_secs(2026i64, 1i64, 1i64) * ns
+
+        let .Some((ly_s, ly_e)) = parse_natural_date_range("last year", now_ns, 0i64, "us") else { assert false; return }
+        assert ly_s == civil_date_to_epoch_secs(2024i64, 1i64, 1i64) * ns
+        assert ly_e == civil_date_to_epoch_secs(2025i64, 1i64, 1i64) * ns
+
+        // Relative offsets: "3 days ago", "2 weeks ago", "a day ago", "an hour ago", "30 minutes ago", "2 months ago", "1 year ago"
+        let .Some((d3_s, _)) = parse_natural_date_range("3 days ago", now_ns, 0i64, "us") else { assert false; return }
+        assert d3_s == (now_s - 3i64 * 86400i64) * ns
+
+        let .Some((w2_s, _)) = parse_natural_date_range("2 weeks ago", now_ns, 0i64, "us") else { assert false; return }
+        assert w2_s == (now_s - 14i64 * 86400i64) * ns
+
+        let .Some((ad_s, _)) = parse_natural_date_range("a day ago", now_ns, 0i64, "us") else { assert false; return }
+        assert ad_s == (now_s - 86400i64) * ns
+
+        let .Some((ah_s, _)) = parse_natural_date_range("an hour ago", now_ns, 0i64, "us") else { assert false; return }
+        assert ah_s == (now_s - 3600i64) * ns
+
+        let .Some((m30_s, _)) = parse_natural_date_range("30 minutes ago", now_ns, 0i64, "us") else { assert false; return }
+        assert m30_s == (now_s - 1800i64) * ns
+
+        let .Some((mo2_s, _)) = parse_natural_date_range("2 months ago", now_ns, 0i64, "us") else { assert false; return }
+        assert mo2_s == (civil_date_to_epoch_secs(2025i64, 4i64, 18i64) + 12i64 * 3600i64) * ns
+
+        let .Some((yr1_s, _)) = parse_natural_date_range("1 year ago", now_ns, 0i64, "us") else { assert false; return }
+        assert yr1_s == (civil_date_to_epoch_secs(2024i64, 6i64, 18i64) + 12i64 * 3600i64) * ns
+
+        // Named weekdays: Wed 2025-06-18 -> "last friday" = 2025-06-13, "last wednesday" = 2025-06-11, "mon" = 2025-06-16
+        let .Some((lf_s, lf_e)) = parse_natural_date_range("last friday", now_ns, 0i64, "us") else { assert false; return }
+        assert lf_s == civil_date_to_epoch_secs(2025i64, 6i64, 13i64) * ns
+        assert lf_e == civil_date_to_epoch_secs(2025i64, 6i64, 14i64) * ns
+
+        let .Some((lwed_s, _)) = parse_natural_date_range("last wed", now_ns, 0i64, "us") else { assert false; return }
+        assert lwed_s == civil_date_to_epoch_secs(2025i64, 6i64, 11i64) * ns
+
+        let .Some((mon_s, _)) = parse_natural_date_range("mon", now_ns, 0i64, "us") else { assert false; return }
+        assert mon_s == civil_date_to_epoch_secs(2025i64, 6i64, 16i64) * ns
+
+        // Named months: "march 15" (2025-03-15), "15 march 2024", "last december" (2024-12)
+        let .Some((mar15_s, mar15_e)) = parse_natural_date_range("march 15", now_ns, 0i64, "us") else { assert false; return }
+        assert mar15_s == civil_date_to_epoch_secs(2025i64, 3i64, 15i64) * ns
+        assert mar15_e == civil_date_to_epoch_secs(2025i64, 3i64, 16i64) * ns
+
+        let .Some((d15m_s, _)) = parse_natural_date_range("15 march 2024", now_ns, 0i64, "us") else { assert false; return }
+        assert d15m_s == civil_date_to_epoch_secs(2024i64, 3i64, 15i64) * ns
+
+        let .Some((ldec_s, ldec_e)) = parse_natural_date_range("last december", now_ns, 0i64, "us") else { assert false; return }
+        assert ldec_s == civil_date_to_epoch_secs(2024i64, 12i64, 1i64) * ns
+        assert ldec_e == civil_date_to_epoch_secs(2025i64, 1i64, 1i64) * ns
+
+        // Ranges: "from 2025-01-01 to 2025-01-31" and "since 2025-06-10"
+        let .Some((rf_s, rf_e)) = parse_natural_date_range("from 2025-01-01 to 2025-01-31", now_ns, 0i64, "us") else { assert false; return }
+        assert rf_s == civil_date_to_epoch_secs(2025i64, 1i64, 1i64) * ns
+        assert rf_e == civil_date_to_epoch_secs(2025i64, 2i64, 1i64) * ns
+
+        let .Some((rs_s, rs_e)) = parse_natural_date_range("since 2025-06-10", now_ns, 0i64, "us") else { assert false; return }
+        assert rs_s == civil_date_to_epoch_secs(2025i64, 6i64, 10i64) * ns
+        assert rs_e == now_ns + 1i64
+
+        // Slash dates honoring dialect: "03/04/2025" -> Mar 4 in "us", Apr 3 in "uk"
+        let .Some((us_s, us_e)) = parse_natural_date_range("03/04/2025", now_ns, 0i64, "us") else { assert false; return }
+        assert us_s == civil_date_to_epoch_secs(2025i64, 3i64, 4i64) * ns
+        assert us_e == civil_date_to_epoch_secs(2025i64, 3i64, 5i64) * ns
+
+        let .Some((uk_s, uk_e)) = parse_natural_date_range("03/04/2025", now_ns, 0i64, "uk") else { assert false; return }
+        assert uk_s == civil_date_to_epoch_secs(2025i64, 4i64, 3i64) * ns
+        assert uk_e == civil_date_to_epoch_secs(2025i64, 4i64, 4i64) * ns
+
+        // End-to-end `cmd_stats_entry` dialect wiring against an isolated SQLite DB
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-w2-stats")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+
+        let cfg = Config.default_with_dirs("${root}/cfg", "${root}/data")
+        cfg.timezone = "UTC"
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, false)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { assert false; return }
+        let mar4_entry = HistoryEntry {
+            id: "w2-mar4",
+            timestamp: (civil_date_to_epoch_secs(2025i64, 3i64, 4i64) + 3600i64) * ns,
+            duration: 1_000_000i64,
+            exit: 0i64,
+            command: "march_cmd",
+            cwd: "/tmp",
+            session: "s-dial",
+            hostname: "h:u",
+            deleted_at: .None,
+            author: .None,
+            intent: .None,
+            shell: .None,
+            author_kind: .None,
+        }
+        let apr3_entry = HistoryEntry {
+            id: "w2-apr3",
+            timestamp: (civil_date_to_epoch_secs(2025i64, 4i64, 3i64) + 3600i64) * ns,
+            duration: 1_000_000i64,
+            exit: 0i64,
+            command: "april_cmd",
+            cwd: "/tmp",
+            session: "s-dial",
+            hostname: "h:u",
+            deleted_at: .None,
+            author: .None,
+            intent: .None,
+            shell: .None,
+            author_kind: .None,
+        }
+        let _ = try { history_save(db, mar4_entry)? } catch { _ => () }
+        let _ = try { history_save(db, apr3_entry)? } catch { _ => () }
+        db.close()
+
+        provide { std.sys.Stdio.Capture } {
+            cfg.dialect = "us"
+            let args_us: [str; 3] = ["batuin", "stats", "03/04/2025"]
+            assert cmd_stats_entry(cfg, args_us[0..3]) == 0u8
+            let out_us = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => "" }
+            assert out_us.contains("march_cmd")
+            assert !out_us.contains("april_cmd")
+
+            std.sys.Stdio.CaptureControl.clear_stdout()
+            cfg.dialect = "uk"
+            let args_uk: [str; 3] = ["batuin", "stats", "03/04/2025"]
+            assert cmd_stats_entry(cfg, args_uk[0..3]) == 0u8
+            let out_uk = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => "" }
+            assert out_uk.contains("april_cmd")
+            assert !out_uk.contains("march_cmd")
+        }
+    }
+}
+
+test "wave2_track_c_completions: full 6-shell completions with all 36 commands, nested subcommands, flags, and enums" {
+    provide { std.sys.Host } {
+        let shells: [str; 6] = ["zsh", "bash", "fish", "nu", "powershell", "elvish"]
+        let expected_files: [str; 6] = [
+            "_batuin",
+            "batuin.bash",
+            "batuin.fish",
+            "batuin.nu",
+            "_batuin.ps1",
+            "batuin.elv",
+        ]
+        // All 36 top-level commands, nested subcommands, key flags, and enum values that MUST exist in all 6 shells
+        let must_have: [str; 36] = [
+            "search",
+            "output",
+            "stats",
+            "history",
+            "wrapped",
+            "ai",
+            "threads",
+            "resume",
+            "mcp",
+            "sync",
+            "login",
+            "logout",
+            "register",
+            "status",
+            "account",
+            "kv",
+            "store",
+            "dotfiles",
+            "scripts",
+            "setup",
+            "init",
+            "import",
+            "doctor",
+            "update",
+            "config",
+            "gen-completions",
+            "key",
+            "hook",
+            "default-config",
+            "info",
+            "daemon",
+            "pty-proxy",
+            "hex",
+            "contributors",
+            "uuid",
+            "help",
+        ]
+        let nested_and_enums: [str; 21] = [
+            "daemon-fuzzy",
+            "workspace",
+            "session-preload",
+            "vim-insert",
+            "vim-normal",
+            "claude-code",
+            "opencode",
+            "kiro",
+            "zsh-hist-db",
+            "resh",
+            "powershell",
+            "elvish",
+            "prune",
+            "dedup",
+            "init-store",
+            "rekey",
+            "compact",
+            "rebuild",
+            "change-password",
+            "output-capture",
+            "2025-11-25",
+        ]
+        let key_flags: [str; 10] = [
+            "interactive",
+            "cmd-only",
+            "reverse",
+            "search-mode",
+            "filter-mode",
+            "keymap-mode",
+            "hub",
+            "chat",
+            "protocol",
+            "force",
+        ]
+
+        for si in 0u64..6u64 {
+            let .Some((fname, body)) = generate_completions(shells[si]) else {
+                assert false
+                return
+            }
+            assert fname == expected_files[si]
+            assert body.len() > 2000u64
+            for mi in 0u64..36u64 {
+                assert body.contains(must_have[mi])
+            }
+            for ni in 0u64..21u64 {
+                assert body.contains(nested_and_enums[ni])
+            }
+            for fi in 0u64..10u64 {
+                let flag_pat = if shells[si] == "fish" { "-l ${key_flags[fi]}" } else { "--${key_flags[fi]}" }
+                assert body.contains(flag_pat)
+            }
+        }
+
+        // Verify nushell/pwsh aliases also work cleanly
+        assert generate_completions("nushell").is_some()
+        assert generate_completions("pwsh").is_some()
+        assert generate_completions("unknown-shell").is_none()
+    }
+}
+
+test "wave2_track_c_pty_proxy_init: pty_proxy.enabled guarded preamble in zsh/bash/fish/nu and config.toml wiring" {
+    provide { std.sys.Host } {
+        // 1. Default pty_proxy_enabled = false omits the auto-exec preamble across all shells
+        let cfg_off = Config.default()
+        assert !cfg_off.pty_proxy_enabled
+        let z_off = generate_init_shell_with_config(cfg_off, "zsh", InitOptions.default()) ?? ""
+        let b_off = generate_init_shell_with_config(cfg_off, "bash", InitOptions.default()) ?? ""
+        let f_off = generate_init_shell_with_config(cfg_off, "fish", InitOptions.default()) ?? ""
+        let nu_off = generate_init_shell_with_config(cfg_off, "nu", InitOptions.default()) ?? ""
+        assert !z_off.contains("exec batuin pty-proxy")
+        assert !b_off.contains("exec batuin pty-proxy")
+        assert !f_off.contains("exec batuin pty-proxy")
+        assert !nu_off.contains("exec batuin pty-proxy")
+
+        // 2. When pty_proxy_enabled = true, zsh/bash/fish/nu emit guarded preamble at the top
+        let cfg_on = Config.default()
+        cfg_on.pty_proxy_enabled = true
+        let opts_atuin = InitOptions {
+            disable_ctrl_r: false,
+            disable_up_arrow: false,
+            disable_ai: false,
+            bind_ai_resume: false,
+            bin_name: "atuin",
+            pty_proxy_enabled: false,
+        }
+
+        let z_on = generate_init_shell_with_config(cfg_on, "zsh", opts_atuin) ?? ""
+        assert z_on.starts_with("# atuin pty-proxy auto-init (zsh)\n")
+        assert z_on.contains("BATUIN_PTY_PROXY")
+        assert z_on.contains("ATUIN_PTY_PROXY")
+        assert z_on.contains("ATUIN_PTY_PROXY_ACTIVE")
+        assert z_on.contains("exec atuin pty-proxy --shell")
+        assert z_on.contains("add-zsh-hook")
+
+        let b_on = generate_init_shell_with_config(cfg_on, "bash", opts_atuin) ?? ""
+        assert b_on.starts_with("# atuin pty-proxy auto-init (bash)\n")
+        assert b_on.contains("BATUIN_PTY_PROXY")
+        assert b_on.contains("ATUIN_PTY_PROXY")
+        assert b_on.contains("exec atuin pty-proxy --shell")
+        assert b_on.contains("_batuin_preexec")
+
+        let f_on = generate_init_shell_with_config(cfg_on, "fish", opts_atuin) ?? ""
+        assert f_on.starts_with("# atuin pty-proxy auto-init (fish)\n")
+        assert f_on.contains("status is-interactive")
+        assert f_on.contains("not set -q BATUIN_PTY_PROXY")
+        assert f_on.contains("not set -q ATUIN_PTY_PROXY")
+        assert f_on.contains("exec atuin pty-proxy")
+
+        let nu_on = generate_init_shell_with_config(cfg_on, "nu", opts_atuin) ?? ""
+        assert nu_on.starts_with("# atuin pty-proxy auto-init (nu)\n")
+        assert nu_on.contains("'BATUIN_PTY_PROXY' not-in $$env")
+        assert nu_on.contains("'ATUIN_PTY_PROXY' not-in $$env")
+        assert nu_on.contains("exec atuin pty-proxy")
+
+        // Unsupported shells (xonsh, powershell) remain untouched
+        let x_on = generate_init_shell_with_config(cfg_on, "xonsh", opts_atuin) ?? ""
+        assert !x_on.contains("pty-proxy auto-init")
+        let ps_on = generate_init_shell_with_config(cfg_on, "powershell", opts_atuin) ?? ""
+        assert !ps_on.contains("pty-proxy auto-init")
+
+        // 3. End-to-end `cmd_init_entry_loaded` reads `[pty_proxy]\nenabled = true` from config.toml
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-w2-pty")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let cfg_dir = "${root}/cfg"
+        let cfg_file = "${cfg_dir}/config.toml"
+        ensure_parent_dir(cfg_file)
+        let wrote = try { std.sys.write_text(cfg_file, "[pty_proxy]\nenabled = true\n")?; true } catch { _ => false }
+        assert wrote
+        let ep = std.sys.EnvPatch.new()
+        let ep1 = try { ep.set("ATUIN_CONFIG_DIR", cfg_dir)? } catch { _ => std.sys.EnvPatch.new() }
+        let ep2 = try { ep1.set("XDG_DATA_HOME", "${root}/data")? } catch { _ => std.sys.EnvPatch.new() }
+        provide { std.sys.Env.Overlay(move ep2), std.sys.Stdio.Capture } {
+            let args_ld: [str; 3] = ["batuin", "init", "zsh"]
+            assert cmd_init_entry_loaded(args_ld[0..3]) == 0u8
+            let out_ld = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => "" }
+            assert out_ld.starts_with("# batuin pty-proxy auto-init (zsh)\n")
+            assert out_ld.contains("exec batuin pty-proxy --shell")
+        }
+    }
+}
