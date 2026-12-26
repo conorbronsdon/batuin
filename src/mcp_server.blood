@@ -812,19 +812,155 @@ pub fn generate_mcp_install_json(exe_path: str) -> str {
     merge_mcp_install_json("", exe_path) ?? "{}"
 }
 
-priv fn mcp_install_agent(agent_raw: str) -> u8 needs { DaemonNative, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+/// Canonical list of all supported MCP agents for `batuin mcp install`.
+pub fn supported_mcp_agents() -> Vec<str> {
+    [
+        "claude-code", "cursor", "codex", "copilot", "amp", "kiro",
+        "opencode", "gemini", "windsurf", "grok", "pi", "omp",
+    ]
+}
+
+priv fn mcp_toml_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    let sb: [u8] = s
+    for i in 0u64..sb.len() {
+        let c = sb[i]
+        if c == '\\' { out.push_str("\\\\") }
+        else if c == '"' { out.push_str("\\\"") }
+        else { out.push_byte(c) }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Merges OpenCode's `mcp.atuin` entry into `~/.config/opencode/opencode.json`
+/// (`{"type":"local","command":["<exe>","mcp"],"enabled":true}`), preserving existing config.
+pub fn merge_mcp_opencode_json(existing_json: str, exe_path: str) -> Option<str> {
+    let base = if existing_json.trim().len() == 0u64 {
+        "{\"$$schema\":\"https://opencode.ai/config.json\"}"
+    } else {
+        existing_json
+    }
+    let entry = std.bytes.Bytes.with_capacity(192u64)
+    entry.push_str("{\"type\":\"local\",\"command\":[")
+    std.json.push_str(mut entry, exe_path)
+    entry.push_str(",\"mcp\"],\"enabled\":true}")
+    let entry_str = try { entry.to_str()? } catch { _ => return .None }
+    json_merge_nested_object_key(base, "mcp", "atuin", entry_str)
+}
+
+/// Merges Amp's `amp.mcpServers.atuin` entry into `~/.config/amp/settings.json`,
+/// preserving sibling top-level keys and existing MCP servers.
+pub fn merge_mcp_amp_json(existing_json: str, exe_path: str) -> Option<str> {
+    let entry = std.bytes.Bytes.with_capacity(160u64)
+    entry.push_str("{\"command\":")
+    std.json.push_str(mut entry, exe_path)
+    entry.push_str(",\"args\":[\"mcp\"]}")
+    let entry_str = try { entry.to_str()? } catch { _ => return .None }
+    json_merge_nested_object_key(existing_json, "amp.mcpServers", "atuin", entry_str)
+}
+
+/// Merges Kiro's `mcpServers.atuin` entry into `~/.kiro/settings/mcp.json`.
+pub fn merge_mcp_kiro_json(existing_json: str, exe_path: str) -> Option<str> {
+    let entry = std.bytes.Bytes.with_capacity(160u64)
+    entry.push_str("{\"command\":")
+    std.json.push_str(mut entry, exe_path)
+    entry.push_str(",\"args\":[\"mcp\"],\"env\":{}}")
+    let entry_str = try { entry.to_str()? } catch { _ => return .None }
+    json_merge_nested_object_key(existing_json, "mcpServers", "atuin", entry_str)
+}
+
+/// Merges TOML `[mcp_servers.atuin]` for Codex (`~/.codex/config.toml`) and Grok (`~/.grok/config.toml`).
+pub fn merge_mcp_toml_config(existing_toml: str, exe_path: str) -> str {
+    let esc = mcp_toml_escape(exe_path)
+    let lines: [str; 2] = [
+        "command = \"${esc}\"",
+        "args = [\"mcp\"]",
+    ]
+    toml_upsert_table(existing_toml, "mcp_servers.atuin", lines[0..2])
+}
+
+/// Detects installed coding-agent config directories/files under `home`.
+pub fn detect_installed_mcp_agents(home_raw: str) -> Vec<str> needs { std.sys.Fs } {
+    let h = home_raw.trim()
+    while h.len() > 1u64 && h.ends_with("/") { h = h[0..(h.len() - 1u64)].clone() }
+
+    let out: Vec<str> = []
+    let checks: [(str, str, str); 12] = [
+        ("claude-code", "${h}/.claude", "${h}/.claude.json"),
+        ("cursor", "${h}/.cursor", ""),
+        ("codex", "${h}/.codex", ""),
+        ("copilot", "${h}/.copilot", ""),
+        ("amp", "${h}/.config/amp", "${h}/.amp"),
+        ("kiro", "${h}/.kiro", ""),
+        ("opencode", "${h}/.config/opencode", "${h}/.local/share/opencode"),
+        ("gemini", "${h}/.gemini", ""),
+        ("windsurf", "${h}/.codeium/windsurf", ""),
+        ("grok", "${h}/.grok", ""),
+        ("pi", "${h}/.pi", ""),
+        ("omp", "${h}/.omp", ""),
+    ]
+    for c in checks {
+        let (name, p1, p2) = c
+        let e1 = try { std.sys.Fs.exists(p1)? } catch { _ => false }
+        let e2 = if p2.len() > 0u64 { try { std.sys.Fs.exists(p2)? } catch { _ => false } } else { false }
+        if e1 || e2 { out.push(name.clone()) }
+    }
+    out
+}
+
+/// Installs the Batuin MCP server entry for `agent_raw` under `home_raw` without clobbering
+/// existing config keys or sibling MCP servers. Returns `Some(config_path)` on success.
+pub fn mcp_install_for_home(home_raw: str, agent_raw: str, exe_path: str) -> Option<str> needs { std.sys.Fs } {
     let agent = normalize_harness_name(agent_raw)
-    let home = std.sys.Env.var("HOME") ?? "/tmp"
-    let exe = daemon_self_exe_path()
+    let home = home_raw.trim()
+    while home.len() > 1u64 && home.ends_with("/") { home = home[0..(home.len() - 1u64)].clone() }
+
+    if agent == "codex" || agent == "grok" {
+        let target = if agent == "codex" { "${home}/.codex/config.toml" } else { "${home}/.grok/config.toml" }
+        ensure_parent_dir(target)
+        let existing = try { std.sys.Fs.read_text(target)? } catch { _ => "" }
+        let content = merge_mcp_toml_config(existing, exe_path)
+        let ok = try { std.sys.write_text(target, content)?; true } catch { _ => false }
+        return if ok { .Some(target) } else { .None }
+    }
+
+    if agent == "opencode" {
+        let target = "${home}/.config/opencode/opencode.json"
+        ensure_parent_dir(target)
+        let existing = try { std.sys.Fs.read_text(target)? } catch { _ => "" }
+        let .Some(content) = merge_mcp_opencode_json(existing, exe_path) else { return .None }
+        let ok = try { std.sys.write_text(target, content)?; true } catch { _ => false }
+        return if ok { .Some(target) } else { .None }
+    }
+
+    if agent == "amp" {
+        let target = "${home}/.config/amp/settings.json"
+        ensure_parent_dir(target)
+        let existing = try { std.sys.Fs.read_text(target)? } catch { _ => "" }
+        let .Some(content) = merge_mcp_amp_json(existing, exe_path) else { return .None }
+        let ok = try { std.sys.write_text(target, content)?; true } catch { _ => false }
+        return if ok { .Some(target) } else { .None }
+    }
+
+    if agent == "kiro" {
+        let target = "${home}/.kiro/settings/mcp.json"
+        ensure_parent_dir(target)
+        let existing = try { std.sys.Fs.read_text(target)? } catch { _ => "" }
+        let .Some(content) = merge_mcp_kiro_json(existing, exe_path) else { return .None }
+        let ok = try { std.sys.write_text(target, content)?; true } catch { _ => false }
+        return if ok { .Some(target) } else { .None }
+    }
 
     let target = if agent == "claude-code" {
         "${home}/.claude.json"
-    } else if agent == "codex" {
-        "${home}/.codex/mcp.json"
-    } else if agent == "opencode" {
-        "${home}/.config/opencode/mcp.json"
-    } else if agent == "grok" {
-        "${home}/.grok/mcp.json"
+    } else if agent == "cursor" {
+        "${home}/.cursor/mcp.json"
+    } else if agent == "copilot" {
+        "${home}/.copilot/mcp-config.json"
+    } else if agent == "gemini" {
+        "${home}/.gemini/settings.json"
+    } else if agent == "windsurf" {
+        "${home}/.codeium/windsurf/mcp_config.json"
     } else if agent == "pi" {
         "${home}/.pi/agent/mcp.json"
     } else if agent == "omp" {
@@ -832,28 +968,65 @@ priv fn mcp_install_agent(agent_raw: str) -> u8 needs { DaemonNative, std.sys.En
     } else {
         ""
     }
-    if target.len() == 0u64 {
-        std.sys.Stdio.eprintln("batuin mcp install: unsupported agent '${agent}' (expected claude-code|codex|grok|opencode|pi|omp)")
-        return 2u8
-    }
+    if target.len() == 0u64 { return .None }
+
     ensure_parent_dir(target)
     let existing = try { std.sys.Fs.read_text(target)? } catch { _ => "" }
-    let merged_opt = merge_mcp_install_json(existing, exe)
-    let .Some(content) = merged_opt else {
-        std.sys.Stdio.eprintln("batuin mcp install: refusing to overwrite invalid JSON in ${target}")
-        return 1u8
+    let .Some(content) = merge_mcp_install_json(existing, exe_path) else { return .None }
+    let ok = try { std.sys.write_text(target, content)?; true } catch { _ => false }
+    if ok { .Some(target) } else { .None }
+}
+
+priv fn mcp_install_agent(agent_raw: str) -> u8 needs { DaemonNative, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let agent = normalize_harness_name(agent_raw)
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let exe = daemon_self_exe_path()
+
+    let supported = false
+    for sa in supported_mcp_agents() {
+        if sa == agent { supported = true; break }
     }
-    try { std.sys.write_text(target, content)? } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("batuin mcp install: failed to write ${target}")
-            return 1u8
-        },
+    if !supported {
+        std.sys.Stdio.eprintln("batuin mcp install: unsupported agent '${agent}' (expected claude-code|cursor|codex|copilot|amp|kiro|opencode|gemini|windsurf|grok|pi|omp|auto)")
+        return 2u8
+    }
+
+    let .Some(target) = mcp_install_for_home(home, agent, exe) else {
+        std.sys.Stdio.eprintln("batuin mcp install: failed to merge or write MCP config for ${agent}")
+        return 1u8
     }
     io_println("Added stdio MCP server atuin (command: ${exe} mcp) -> ${target}")
     0u8
 }
 
-/// Entry point for `batuin mcp [install [AGENT]]`.
+/// Auto-detects all installed agents under `$HOME` and installs the Batuin MCP server into each.
+/// When `fallback_claude` is `true` and zero agents are detected, installs into `claude-code`.
+priv fn mcp_install_auto(fallback_claude: bool) -> u8 needs { DaemonNative, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let exe = daemon_self_exe_path()
+    let detected = detect_installed_mcp_agents(home)
+    if detected.len() == 0u64 {
+        if fallback_claude {
+            return mcp_install_agent("claude-code")
+        }
+        io_println("No installed coding-agent directories detected under ${home}. Pass an agent explicitly (e.g. `batuin mcp install claude-code`).")
+        return 0u8
+    }
+    let installed: u64 = 0u64
+    let failed: u64 = 0u64
+    for agent in detected {
+        if mcp_install_for_home(home, agent, exe) is .Some(target) {
+            io_println("Added stdio MCP server atuin (${agent}) -> ${target}")
+            installed += 1u64
+        } else {
+            std.sys.Stdio.eprintln("batuin mcp install: failed to install for ${agent}")
+            failed += 1u64
+        }
+    }
+    if failed > 0u64 && installed == 0u64 { 1u8 } else { 0u8 }
+}
+
+/// Entry point for `batuin mcp [install [AGENT|auto]]`.
 pub fn cmd_mcp(cfg: Config, args: [str]) -> u8 needs {
     DaemonNative, SqliteNative, SysNative, std.sys.Env, std.sys.Fs, std.sys.Stdio,
 } {
@@ -861,14 +1034,19 @@ pub fn cmd_mcp(cfg: Config, args: [str]) -> u8 needs {
         let sub = args[2]
         if sub == "-h" || sub == "--help" {
             io_println("Start an MCP server exposing history, output, threads, and stats to AI tools (JSON-RPC 2.0 stdio)\n")
-            io_println("Usage: batuin mcp [install [AGENT]]")
+            io_println("Usage: batuin mcp [install [AGENT|auto]]")
+            io_println("Supported agents: claude-code, cursor, codex, copilot, amp, kiro, opencode, gemini, windsurf, grok, pi, omp")
             return 0u8
         }
         if sub == "install" {
             if args.len() >= 4u64 {
+                let a = normalize_harness_name(args[3])
+                if a == "auto" || a == "all" {
+                    return mcp_install_auto(false)
+                }
                 return mcp_install_agent(args[3])
             }
-            return mcp_install_agent("claude-code")
+            return mcp_install_auto(true)
         }
     }
 
