@@ -799,3 +799,1002 @@ pub fn decode_thread_delete_msgpack(buf: [u8]) -> ThreadDeleteRecord fails { Cry
     let thread_id = read_str_mp(mut r)?
     ThreadDeleteRecord { thread_id, deleted_at: 0i64 }
 }
+
+// ---------- UUID 16-byte binary <-> hyphenated string helpers ----------
+
+priv fn rc_hex_nibble(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { return .Some(c - '0') }
+    if c >= 'a' && c <= 'f' { return .Some(c - 'a' + 10u8) }
+    if c >= 'A' && c <= 'F' { return .Some(c - 'A' + 10u8) }
+    .None
+}
+
+priv fn rc_hex_char(v: u8) -> u8 {
+    let d = v & 0x0fu8
+    if d < 10u8 { '0' + d } else { 'a' + (d - 10u8) }
+}
+
+/// Converts a hyphenated (36-char) or compact (32-char) hex UUID string to 16 raw bytes.
+pub fn uuid_str_to_bytes(s: str) -> [u8; 16] fails { CryptoError } {
+    let b: [u8] = s
+    let out: [u8; 16] = [0u8; 16]
+    let hi_opt: Option<u8> = .None
+    let idx: u64 = 0u64
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == '-' { continue }
+        let .Some(nib) = rc_hex_nibble(c) else {
+            fail CryptoError { message: "invalid hex digit in UUID: ${s}" }
+        }
+        match hi_opt {
+            .None => { hi_opt = .Some(nib) },
+            .Some(hi) => {
+                if idx >= 16u64 {
+                    fail CryptoError { message: "UUID too long: ${s}" }
+                }
+                out[idx] = (hi << 4u8) | nib
+                idx += 1u64
+                hi_opt = .None
+            },
+        }
+    }
+    if idx != 16u64 || hi_opt.is_some() {
+        fail CryptoError { message: "UUID must contain 32 hex digits: ${s}" }
+    }
+    out
+}
+
+/// Formats 16 raw UUID bytes into lowercase hyphenated `8-4-4-4-12` form.
+pub fn uuid_bytes_to_str(b: [u8]) -> str fails { CryptoError } {
+    if b.len() != 16u64 {
+        fail CryptoError { message: "expected 16 UUID bytes, got ${b.len()}" }
+    }
+    let out = std.bytes.Bytes.with_capacity(36u64)
+    for i in 0u64..16u64 {
+        if i == 4u64 || i == 6u64 || i == 8u64 || i == 10u64 {
+            out.push_byte('-')
+        }
+        out.push_byte(rc_hex_char(b[i] >> 4u8))
+        out.push_byte(rc_hex_char(b[i] & 0x0fu8))
+    }
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => fail CryptoError { message: "uuid utf8 error" },
+    }
+}
+
+// ---------- Sync v2 Packfile Manifest & Packfile Blob Codec (Atuin 18.24.5) ----------
+
+pub struct PackManifestV1 {
+    pub host: str,
+    pub tag: str,
+    pub start_idx: i64,
+    pub end_idx: i64,
+}
+
+/// Escapes `s` as a JSON string literal byte-for-byte identical to `serde_json`
+/// (escaping control bytes < 0x20 including `\0` as `\u0000` and `\n` as `\n`).
+priv fn rc_push_json_str(mut out: std.bytes.Bytes, s: str) {
+    let b: [u8] = s
+    out.push_byte('"')
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == 0x08u8 {
+            out.push_str("\\b")
+        } else if c == 0x0cu8 {
+            out.push_str("\\f")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c < 0x20u8 {
+            out.push_str("\\u00")
+            out.push_byte(rc_hex_char(c >> 4u8))
+            out.push_byte(rc_hex_char(c & 0x0fu8))
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Builds Atuin's exact `PackIA` implicit assertion JSON for packfile PASETO v4.local encryption.
+/// Key order matches `packfile/record.rs` byte-for-byte:
+/// `{"manifest_id":"...","manifest_idx":N,"manifest_version":"...","host":"...","tag":"..."}`
+pub fn build_pack_ia(
+    manifest_id: str,
+    manifest_idx: u64,
+    manifest_version: str,
+    host: str,
+    tag: str,
+) -> str {
+    let norm_id = normalize_uuid_hyphenated(manifest_id)
+    let norm_host = normalize_uuid_hyphenated(host)
+    let out = std.bytes.Bytes.with_capacity(200u64)
+    out.push_str("{\"manifest_id\":")
+    rc_push_json_str(mut out, norm_id)
+    out.push_str(",\"manifest_idx\":${manifest_idx},\"manifest_version\":")
+    rc_push_json_str(mut out, manifest_version)
+    out.push_str(",\"host\":")
+    rc_push_json_str(mut out, norm_host)
+    out.push_str(",\"tag\":")
+    rc_push_json_str(mut out, tag)
+    out.push_byte('}')
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+/// Encodes a `PackManifestV1` plaintext payload: ASCII `"001"` + JSON `{"host":...,"tag":...,"start_idx":...,"end_idx":...}`.
+pub fn encode_pack_manifest_v1(m: PackManifestV1) -> Vec<u8> fails { CryptoError } {
+    if m.start_idx < 0i64 || m.end_idx < m.start_idx {
+        fail CryptoError { message: "invalid packfile manifest range ${m.start_idx}..=${m.end_idx}" }
+    }
+    let norm_host = normalize_uuid_hyphenated(m.host)
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    out.push_str("001{\"host\":")
+    rc_push_json_str(mut out, norm_host)
+    out.push_str(",\"tag\":")
+    rc_push_json_str(mut out, m.tag)
+    out.push_str(",\"start_idx\":")
+    out.push_i64(m.start_idx)
+    out.push_str(",\"end_idx\":")
+    out.push_i64(m.end_idx)
+    out.push_byte('}')
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Parses an Atuin Sync v2 `packfile` manifest record (`"001"` + JSON).
+pub fn parse_pack_manifest_v1(rec: StoreRecord) -> PackManifestV1 fails { CryptoError } {
+    if rec.tag != "packfile" {
+        fail CryptoError { message: "expected tag 'packfile', got '${rec.tag}'" }
+    }
+    if rec.data.len() < 4u64 || !std.bytes.eq(rec.data[0..3], b"001") {
+        fail CryptoError { message: "unsupported packfile manifest prefix (expected '001')" }
+    }
+    let json_str = try { std.text.from_utf8_slice(rec.data[3..rec.data.len()])? } catch {
+        std.Malformed { .. } => fail CryptoError { message: "packfile manifest is not valid UTF-8" },
+    }
+    let v = try { std.json.Value.parse(json_str)? } catch {
+        _ => fail CryptoError { message: "packfile manifest JSON parse failed" },
+    }
+    let host = match v.get_view("host") {
+        .Some(hv) => hv.as_str() ?? "",
+        .None => "",
+    }
+    let tag = match v.get_view("tag") {
+        .Some(tv) => tv.as_str() ?? "",
+        .None => "",
+    }
+    let start_idx = match v.get_view("start_idx") {
+        .Some(sv) => match sv.as_i64() {
+            .Some(n) => n,
+            .None => fail CryptoError { message: "packfile manifest missing start_idx" },
+        },
+        .None => fail CryptoError { message: "packfile manifest missing start_idx" },
+    }
+    let end_idx = match v.get_view("end_idx") {
+        .Some(ev) => match ev.as_i64() {
+            .Some(n) => n,
+            .None => fail CryptoError { message: "packfile manifest missing end_idx" },
+        },
+        .None => fail CryptoError { message: "packfile manifest missing end_idx" },
+    }
+    if host.len() == 0u64 || tag.len() == 0u64 {
+        fail CryptoError { message: "packfile manifest missing host or tag" }
+    }
+    if start_idx < 0i64 || end_idx < start_idx {
+        fail CryptoError { message: "packfile manifest invalid range ${start_idx}..=${end_idx}" }
+    }
+    PackManifestV1 {
+        host: normalize_uuid_hyphenated(host),
+        tag,
+        start_idx,
+        end_idx,
+    }
+}
+
+/// Packs `records` into an Atuin 18.24.5 Sync v2 encrypted zstd packfile blob:
+/// 1. Inner MessagePack array of N records (each written sequentially as 8 fields matching `packfile/record.rs`:
+///    `id(bin16), idx(u64), host(bin16), host_name(""), timestamp(u64), version(str), tag(str), data(bin)`).
+/// 2. zstd compress at level 12 (`ZstdNative`).
+/// 3. Encrypt compressed payload with PASETO v4.local + PASERK wrapped CEK using `PackIA` as implicit assertion.
+/// 4. Outer MessagePack: `str(raw_token)` immediately followed by `str(cek_json)`.
+pub fn pack_records_blob(
+    manifest: StoreRecord,
+    records: [StoreRecord],
+    master_key: [u8],
+) -> Vec<u8> needs { SodiumNative } fails { CryptoError } {
+    if master_key.len() != 32u64 {
+        fail CryptoError { message: "pack_records_blob requires 32-byte master key" }
+    }
+    let m = parse_pack_manifest_v1(manifest.clone())?
+
+    let inner = msgpack.Writer.with_capacity(records.len() * 256u64 + 32u64)
+    inner.write_array_len(records.len().to_u32())
+    for i in 0u64..records.len() {
+        let rec = records[i]
+        let pt: Vec<u8> = if is_plaintext_tag(rec.tag) {
+            rec.data.clone()
+        } else {
+            decrypt_store_record(rec.clone(), master_key)?
+        }
+        let id_bytes = uuid_str_to_bytes(rec.id)?
+        let host_bytes = uuid_str_to_bytes(rec.host)?
+        let idx_u64 = if rec.idx >= 0i64 { rec.idx.to_u64() } else { 0u64 }
+        let ts_u64 = if rec.timestamp >= 0i64 { rec.timestamp.to_u64() } else { 0u64 }
+        try {
+            inner.write_bin(id_bytes[0..16])?
+            write_writer_msgpack_u64(mut inner, idx_u64)
+            inner.write_bin(host_bytes[0..16])?
+            inner.write_str("")?
+            write_writer_msgpack_u64(mut inner, ts_u64)
+            inner.write_str(rec.version)?
+            inner.write_str(rec.tag)?
+            inner.write_bin(pt.view_of())?
+        } catch {
+            _ => fail CryptoError { message: "msgpack encode packfile inner record failed" },
+        }
+    }
+
+    let compressed = std.compress.zstd.compress(inner.view_of())
+
+    let cek = sodium_random_32()?
+    let wpk_raw = paserk_wrap_pie_raw(cek[0..32], master_key)?
+    let kid_raw = paserk_k4_lid_raw(master_key)?
+    let wpk_str = "k4.local-wrap.pie.${base64_url_nopad_encode(wpk_raw[0..96])}"
+    let kid_str = "k4.lid.${base64_url_nopad_encode(kid_raw[0..33])}"
+    let cek_json = "{\"wpk\":\"${wpk_str}\",\"kid\":\"${kid_str}\"}"
+
+    let b64_comp = base64_url_nopad_encode(compressed.view_of())
+    let json_pt = "{\"data\":\"${b64_comp}\"}"
+    let manifest_idx_u64 = if manifest.idx >= 0i64 { manifest.idx.to_u64() } else { 0u64 }
+    let ia = build_pack_ia(manifest.id, manifest_idx_u64, manifest.version, m.host, m.tag)
+    let pt_bytes: [u8] = json_pt
+    let ia_bytes: [u8] = ia
+    let raw_paseto = paseto_v4_local_encrypt_raw(pt_bytes, cek[0..32], ia_bytes)?
+    let raw_token = "v4.local.${base64_url_nopad_encode(raw_paseto.view_of())}"
+
+    let outer = msgpack.Writer.with_capacity(raw_token.len() + cek_json.len() + 32u64)
+    try {
+        outer.write_str(raw_token)?
+        outer.write_str(cek_json)?
+    } catch {
+        _ => fail CryptoError { message: "msgpack encode packfile outer failed" },
+    }
+    let out = std.bytes.Bytes.with_capacity(outer.view_of().len())
+    out.push_bytes(outer.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Unpacks an Atuin 18.24.5 Sync v2 packfile blob using `manifest` (`PackIA` AAD) and `master_key`,
+/// validating every unpacked record against the manifest's `(host, tag, start_idx..=end_idx)`
+/// and re-encrypting each record into a compact local `StoreRecord`.
+pub fn unpack_records_blob(
+    manifest: StoreRecord,
+    packed_bytes: [u8],
+    master_key: [u8],
+) -> Vec<StoreRecord> needs { SodiumNative } fails { CryptoError } {
+    if master_key.len() != 32u64 {
+        fail CryptoError { message: "unpack_records_blob requires 32-byte master key" }
+    }
+    let m = parse_pack_manifest_v1(manifest.clone())?
+
+    let outer = try { msgpack.Reader.new(packed_bytes)? } catch {
+        _ => fail CryptoError { message: "invalid packfile outer msgpack" },
+    }
+    let raw_token = read_str_mp(mut outer)?
+    let cek_json = read_str_mp(mut outer)?
+
+    let cek_bytes: [u8] = cek_json
+    let (wpk_raw, _kid_raw) = parse_cek_blob(cek_bytes)?
+    let cek = paserk_unwrap_pie_raw(wpk_raw[0..96], master_key)?
+
+    let tok_bytes: [u8] = raw_token
+    let p_raw = parse_data_blob(tok_bytes)?
+    let manifest_idx_u64 = if manifest.idx >= 0i64 { manifest.idx.to_u64() } else { 0u64 }
+    let ia = build_pack_ia(manifest.id, manifest_idx_u64, manifest.version, m.host, m.tag)
+    let ia_bytes: [u8] = ia
+    let pt_json = paseto_v4_local_decrypt_raw(p_raw.view_of(), cek[0..32], ia_bytes)?
+
+    let cur = std.json.Cursor.new(pt_json.view_of())
+    let b64_comp = try { cur.field("data")?.as_str()? } catch {
+        _ => fail CryptoError { message: "missing data field in decrypted packfile json" },
+    }
+    let compressed = base64_decode_any(b64_comp)?
+
+    let inner_mp = try {
+        std.compress.zstd.decompress(compressed.view_of(), std.compress.zstd.DEFAULT_MAX_OUT)?
+    } catch {
+        e => fail CryptoError { message: "packfile zstd decompress failed: ${e}" },
+    }
+
+    let r = try { msgpack.Reader.new(inner_mp.view_of())? } catch {
+        _ => fail CryptoError { message: "invalid packfile inner msgpack" },
+    }
+    let n = try { r.read_array_len()? } catch {
+        _ => fail CryptoError { message: "expected packfile inner record array" },
+    }
+    let out: Vec<StoreRecord> = Vec.with_capacity(n.to_u64())
+    for _i in 0u32..n {
+        let id_bin = try { r.read_bin()? } catch {
+            _ => fail CryptoError { message: "packfile record missing id bin" },
+        }
+        let rec_id = uuid_bytes_to_str(id_bin)?
+        let idx_u64 = try { r.read_uint64()? } catch {
+            _ => fail CryptoError { message: "packfile record missing idx" },
+        }
+        let host_bin = try { r.read_bin()? } catch {
+            _ => fail CryptoError { message: "packfile record missing host bin" },
+        }
+        let rec_host = uuid_bytes_to_str(host_bin)?
+        let _host_name = read_str_mp(mut r)?
+        let ts_u64 = try { r.read_uint64()? } catch {
+            _ => fail CryptoError { message: "packfile record missing timestamp" },
+        }
+        let rec_ver = read_str_mp(mut r)?
+        let rec_tag = read_str_mp(mut r)?
+        let rec_pt = try { r.read_bin()? } catch {
+            _ => fail CryptoError { message: "packfile record missing data bin" },
+        }
+
+        let rec_idx = idx_u64.to_i64()
+        let rec_ts = ts_u64.to_i64()
+        if rec_host != m.host || rec_tag != m.tag || rec_idx < m.start_idx || rec_idx > m.end_idx {
+            fail CryptoError {
+                message: "packfile record (${rec_host}/${rec_tag}/${rec_idx}) outside manifest (${m.host}/${m.tag}/${m.start_idx}..=${m.end_idx})",
+            }
+        }
+        if is_plaintext_tag(rec_tag) {
+            let data_vec: Vec<u8> = Vec.with_capacity(rec_pt.len())
+            for j in 0u64..rec_pt.len() { data_vec.push(rec_pt[j]) }
+            out.push(StoreRecord {
+                id: rec_id,
+                idx: rec_idx,
+                host: rec_host,
+                tag: rec_tag,
+                timestamp: rec_ts,
+                version: rec_ver,
+                data: data_vec,
+                cek: [],
+            })
+        } else {
+            let sr = encrypt_store_record(rec_id, rec_idx, rec_host, rec_tag, rec_ts, rec_ver, rec_pt, master_key)?
+            out.push(sr)
+        }
+    }
+    out
+}
+
+// ---------- Atuin `ai-session` Record Codec (v1 raw msgpack, v2..v5 zstd level 3) ----------
+
+pub struct AiSessionMessage {
+    pub id: str,
+    pub harness: str,
+    pub session_id: str,
+    pub source_id: str,
+    pub parent_harness: Option<str>,
+    pub parent_session_id: Option<str>,
+    pub parent_kind: Option<str>,
+    pub parent_source_id: Option<str>,
+    pub timestamp_ns: i64,
+    pub role: str,
+    pub text_content: str,
+    pub content_json: str,
+    pub cwd: Option<str>,
+    pub git_branch: Option<str>,
+    pub model: Option<str>,
+    pub session_title: Option<str>,
+    pub turn_id: Option<str>,
+    pub atuin_id: Option<str>,
+    pub provider: Option<str>,
+}
+
+pub enum AiSessionDecodeResult {
+    Message { msg: AiSessionMessage },
+    Held { reason: str },
+    Skipped { reason: str },
+}
+
+priv fn rc_is_leap_year(y: i64) -> bool {
+    (y % 4i64 == 0i64 && y % 100i64 != 0i64) || (y % 400i64 == 0i64)
+}
+
+priv fn rc_days_from_civil(y_in: i64, m_in: i64, d: i64) -> i64 {
+    let y = if m_in <= 2i64 { y_in - 1i64 } else { y_in }
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe = y - era * 400i64
+    let m_adj = if m_in > 2i64 { m_in - 3i64 } else { m_in + 9i64 }
+    let doy = (153i64 * m_adj + 2i64) / 5i64 + d - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    era * 146097i64 + doe - 719468i64
+}
+
+priv fn rc_unix_ns_to_time_tuple(ts_ns: i64) -> (i64, i64, i64, i64, i64, i64) {
+    let secs = if ts_ns >= 0i64 { ts_ns / 1_000_000_000i64 } else { (ts_ns - 999_999_999i64) / 1_000_000_000i64 }
+    let nanos = ts_ns - secs * 1_000_000_000i64
+    let days = if secs >= 0i64 { secs / 86400i64 } else { (secs - 86399i64) / 86400i64 }
+    let rem = secs - days * 86400i64
+    let hour = rem / 3600i64
+    let minute = (rem % 3600i64) / 60i64
+    let second = rem % 60i64
+
+    // Civil date from days since 1970-01-01 (Howard Hinnant algorithm)
+    let z = days + 719468i64
+    let era = if z >= 0i64 { z / 146097i64 } else { (z - 146096i64) / 146097i64 }
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let year = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let day = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let month = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let eff_year = if month <= 2i64 { year + 1i64 } else { year }
+
+    let jan1_days = rc_days_from_civil(eff_year, 1i64, 1i64)
+    let ordinal = (days - jan1_days) + 1i64
+    (eff_year, ordinal, hour, minute, second, nanos)
+}
+
+priv fn rc_time_tuple_to_unix_ns(
+    year: i64,
+    ordinal: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+    nanos: i64,
+    off_h: i64,
+    off_m: i64,
+    off_s: i64,
+) -> i64 {
+    let jan1_days = rc_days_from_civil(year, 1i64, 1i64)
+    let days = jan1_days + (ordinal - 1i64)
+    let off_total = off_h * 3600i64 + off_m * 60i64 + off_s
+    let secs = days * 86400i64 + hour * 3600i64 + minute * 60i64 + second - off_total
+    secs * 1_000_000_000i64 + nanos
+}
+
+priv fn rc_harness_to_atuin_variant(h: str) -> str {
+    let norm = normalize_harness_name(h)
+    if norm == "claude-code" { return "ClaudeCode" }
+    if norm == "codex" { return "Codex" }
+    if norm == "copilot" { return "Copilot" }
+    if norm == "opencode" { return "Opencode" }
+    if norm == "pi" { return "Pi" }
+    if norm == "omp" { return "Omp" }
+    if norm == "grok" { return "Grok" }
+    if norm == "amp" { return "Amp" }
+    if norm == "kiro" { return "Kiro" }
+    "Unknown"
+}
+
+priv fn rc_atuin_variant_to_harness(v: str) -> str {
+    if v == "ClaudeCode" { return "claude-code" }
+    if v == "Codex" { return "codex" }
+    if v == "Copilot" { return "copilot" }
+    if v == "Opencode" { return "opencode" }
+    if v == "Pi" { return "pi" }
+    if v == "Omp" { return "omp" }
+    if v == "Grok" { return "grok" }
+    if v == "Amp" { return "amp" }
+    if v == "Kiro" { return "kiro" }
+    if v == "Unknown" { return "unknown" }
+    normalize_harness_name(v)
+}
+
+priv fn rc_read_uuid_mp(mut r: msgpack.Reader) -> str fails { CryptoError } {
+    let b = try { r.peek_byte()? } catch { _ => fail CryptoError { message: "unexpected eof reading uuid" } }
+    if b == 0xc4u8 || b == 0xc5u8 || b == 0xc6u8 {
+        let bin = try { r.read_bin()? } catch { _ => fail CryptoError { message: "failed reading uuid bin" } }
+        if bin.len() == 16u64 {
+            return uuid_bytes_to_str(bin)?
+        }
+        return try { std.text.from_utf8_slice(bin)? } catch {
+            std.Malformed { .. } => fail CryptoError { message: "invalid uuid bin len ${bin.len()}" },
+        }
+    }
+    let s = read_str_mp(mut r)?
+    let norm = normalize_uuid_hyphenated(s)
+    if norm.len() > 0u64 { norm } else { s }
+}
+
+priv fn rc_read_opt_uuid_mp(mut r: msgpack.Reader) -> Option<str> fails { CryptoError } {
+    let b = try { r.peek_byte()? } catch { _ => fail CryptoError { message: "unexpected eof reading opt uuid" } }
+    if b == 0xc0u8 {
+        try { r.read_nil()? } catch { _ => fail CryptoError { message: "expected nil" } }
+        return .None
+    }
+    .Some(rc_read_uuid_mp(mut r)?)
+}
+
+priv fn rc_read_harness_session_mp(mut r: msgpack.Reader) -> (str, str) fails { CryptoError } {
+    let n = try { r.read_array_len()? } catch { _ => fail CryptoError { message: "expected HarnessSession array" } }
+    if n < 2u32 { fail CryptoError { message: "HarnessSession array too short" } }
+    let h_raw = read_str_mp(mut r)?
+    let sid = read_str_mp(mut r)?
+    for _extra in 2u32..n {
+        try { r.skip_value()? } catch { _ => fail CryptoError { message: "skip extra HarnessSession field failed" } }
+    }
+    (rc_atuin_variant_to_harness(h_raw), sid)
+}
+
+priv fn rc_read_role_mp(mut r: msgpack.Reader) -> str fails { CryptoError } {
+    let b = try { r.peek_byte()? } catch { _ => fail CryptoError { message: "unexpected eof reading role" } }
+    if (b >= 0x80u8 && b <= 0x8fu8) || b == 0xdeu8 || b == 0xdfu8 {
+        let n = try { r.read_map_len()? } catch { _ => fail CryptoError { message: "expected role map" } }
+        let out = "other"
+        for i in 0u32..n {
+            let k = read_str_mp(mut r)?
+            if i == 0u32 && k == "Other" {
+                out = read_str_mp(mut r)?
+            } else {
+                try { r.skip_value()? } catch { _ => fail CryptoError { message: "skip role value failed" } }
+            }
+        }
+        return out
+    }
+    let s = read_str_mp(mut r)?
+    if s == "User" || s == "user" { return "user" }
+    if s == "Assistant" || s == "assistant" { return "assistant" }
+    if s == "System" || s == "system" { return "system" }
+    if s == "Tool" || s == "tool" { return "tool" }
+    s
+}
+
+priv fn rc_read_timestamp_ns_mp(mut r: msgpack.Reader) -> i64 fails { CryptoError } {
+    let b = try { r.peek_byte()? } catch { _ => fail CryptoError { message: "unexpected eof reading timestamp" } }
+    if (b >= 0x90u8 && b <= 0x9fu8) || b == 0xdcu8 || b == 0xddu8 {
+        let n = try { r.read_array_len()? } catch { _ => fail CryptoError { message: "expected OffsetDateTime tuple" } }
+        if n < 6u32 { fail CryptoError { message: "OffsetDateTime tuple too short (${n})" } }
+        let year = try { r.read_int64()? } catch { _ => fail CryptoError { message: "bad ts year" } }
+        let ordinal = try { r.read_int64()? } catch { _ => fail CryptoError { message: "bad ts ordinal" } }
+        let hour = try { r.read_int64()? } catch { _ => fail CryptoError { message: "bad ts hour" } }
+        let minute = try { r.read_int64()? } catch { _ => fail CryptoError { message: "bad ts minute" } }
+        let second = try { r.read_int64()? } catch { _ => fail CryptoError { message: "bad ts second" } }
+        let nanos = try { r.read_int64()? } catch { _ => fail CryptoError { message: "bad ts nanos" } }
+        let off_h = if n >= 7u32 { try { r.read_int64()? } catch { _ => 0i64 } } else { 0i64 }
+        let off_m = if n >= 8u32 { try { r.read_int64()? } catch { _ => 0i64 } } else { 0i64 }
+        let off_s = if n >= 9u32 { try { r.read_int64()? } catch { _ => 0i64 } } else { 0i64 }
+        for _extra in 9u32..n {
+            try { r.skip_value()? } catch { _ => fail CryptoError { message: "skip extra ts field failed" } }
+        }
+        return rc_time_tuple_to_unix_ns(year, ordinal, hour, minute, second, nanos, off_h, off_m, off_s)
+    }
+    if (b >= 0xa0u8 && b <= 0xbfu8) || b == 0xd9u8 || b == 0xdau8 || b == 0xdbu8 {
+        let s = read_str_mp(mut r)?
+        return parse_time_filter_ns(s, 0i64, 0i64) ?? 0i64
+    }
+    try { r.read_int64()? } catch { _ => fail CryptoError { message: "bad timestamp integer" } }
+}
+
+priv fn rc_read_content_array_mp(mut r: msgpack.Reader) -> (str, str) fails { CryptoError } {
+    let n = try { r.read_array_len()? } catch { _ => fail CryptoError { message: "expected content array" } }
+    let text_buf = std.bytes.Bytes.with_capacity(128u64)
+    let json_buf = std.bytes.Bytes.with_capacity(256u64)
+    json_buf.push_byte('[')
+    let emitted: u64 = 0u64
+
+    for _i in 0u32..n {
+        let b = try { r.peek_byte()? } catch { _ => fail CryptoError { message: "unexpected eof in content" } }
+        if (b >= 0x80u8 && b <= 0x8fu8) || b == 0xdeu8 || b == 0xdfu8 {
+            let mlen = try { r.read_map_len()? } catch { _ => fail CryptoError { message: "expected content variant map" } }
+            for _j in 0u32..mlen {
+                let variant = read_str_mp(mut r)?
+                if variant == "Text" || variant == "Reasoning" || variant == "Summary" || variant == "Error" {
+                    let s = read_str_mp(mut r)?
+                    if text_buf.len() > 0u64 && s.len() > 0u64 { text_buf.push_byte('\n') }
+                    text_buf.push_str(s)
+                    let btype = if variant == "Text" {
+                        "text"
+                    } else if variant == "Reasoning" {
+                        "reasoning"
+                    } else if variant == "Summary" {
+                        "summary"
+                    } else {
+                        "error"
+                    }
+                    if emitted > 0u64 { json_buf.push_byte(',') }
+                    json_buf.push_str("{\"type\":\"${btype}\",\"text\":")
+                    rc_push_json_str(mut json_buf, s)
+                    json_buf.push_byte('}')
+                    emitted += 1u64
+                } else if variant == "ToolUse" {
+                    let tn = try { r.read_array_len()? } catch { _ => fail CryptoError { message: "expected ToolUse array" } }
+                    let _call_id = if tn >= 1u32 { read_str_mp(mut r)? } else { "" }
+                    let tname = if tn >= 2u32 { read_str_mp(mut r)? } else { "tool" }
+                    for _k in 2u32..tn {
+                        try { r.skip_value()? } catch { _ => fail CryptoError { message: "skip ToolUse field failed" } }
+                    }
+                    if emitted > 0u64 { json_buf.push_byte(',') }
+                    json_buf.push_str("{\"type\":\"tool_use\",\"name\":")
+                    rc_push_json_str(mut json_buf, tname)
+                    json_buf.push_byte('}')
+                    emitted += 1u64
+                } else if variant == "ToolResult" {
+                    let rn = try { r.read_array_len()? } catch { _ => fail CryptoError { message: "expected ToolResult array" } }
+                    let _call_id = if rn >= 1u32 { read_str_mp(mut r)? } else { "" }
+                    let out_str = ""
+                    if rn >= 2u32 {
+                        let ob = try { r.peek_byte()? } catch { _ => 0xc0u8 }
+                        if (ob >= 0xa0u8 && ob <= 0xbfu8) || ob == 0xd9u8 || ob == 0xdau8 || ob == 0xdbu8 {
+                            out_str = read_str_mp(mut r)?
+                        } else {
+                            try { r.skip_value()? } catch { _ => fail CryptoError { message: "skip ToolResult output failed" } }
+                        }
+                    }
+                    for _k in 2u32..rn {
+                        try { r.skip_value()? } catch { _ => fail CryptoError { message: "skip ToolResult field failed" } }
+                    }
+                    if out_str.len() > 0u64 {
+                        if text_buf.len() > 0u64 { text_buf.push_byte('\n') }
+                        text_buf.push_str(out_str)
+                    }
+                    if emitted > 0u64 { json_buf.push_byte(',') }
+                    json_buf.push_str("{\"type\":\"tool_result\",\"output\":")
+                    rc_push_json_str(mut json_buf, out_str)
+                    json_buf.push_byte('}')
+                    emitted += 1u64
+                } else if variant == "Patch" {
+                    try { r.skip_value()? } catch { _ => fail CryptoError { message: "skip Patch failed" } }
+                    if text_buf.len() > 0u64 { text_buf.push_byte('\n') }
+                    text_buf.push_str("[patch]")
+                    if emitted > 0u64 { json_buf.push_byte(',') }
+                    json_buf.push_str("{\"type\":\"patch\"}")
+                    emitted += 1u64
+                } else {
+                    try { r.skip_value()? } catch { _ => fail CryptoError { message: "skip unknown content variant failed" } }
+                }
+            }
+        } else {
+            try { r.skip_value()? } catch { _ => fail CryptoError { message: "skip non-map content item failed" } }
+        }
+    }
+    json_buf.push_byte(']')
+    let text_str = try { text_buf.to_str()? } catch { std.Malformed { .. } => "" }
+    let json_str = try { json_buf.to_str()? } catch { std.Malformed { .. } => "[]" }
+    (text_str, json_str)
+}
+
+/// Encodes an `AiSessionMessage` in Atuin 18.24.5 `ai-session` wire format:
+/// leading kind byte `0u8` + positional MessagePack array (raw for `"v1"`, zstd level 3 for `"v2"`..`"v5"`).
+pub fn encode_ai_session_record(msg: AiSessionMessage, version: str) -> Vec<u8> fails { CryptoError } {
+    if version != "v1" && version != "v2" && version != "v3" && version != "v4" && version != "v5" {
+        fail CryptoError { message: "unsupported ai-session encode version '${version}'" }
+    }
+    let has_provider = match msg.provider {
+        .Some(p) => p.len() > 0u64,
+        .None => false,
+    }
+    let field_count: u32 = if has_provider { 20u32 } else { 19u32 }
+    let w = msgpack.Writer.with_capacity(256u64)
+    try {
+        w.write_array_len(field_count)
+        // 0: id (16-byte bin UUID or str fallback)
+        let id_bin_opt: Option<[u8; 16]> = try { .Some(uuid_str_to_bytes(msg.id)?) } catch { _ => .None }
+        match id_bin_opt {
+            .Some(ib) => w.write_bin(ib[0..16])?,
+            .None => w.write_str(msg.id)?,
+        }
+        // 1: session = [HarnessKind, NativeSessionId]
+        w.write_array_len(2u32)
+        w.write_str(rc_harness_to_atuin_variant(msg.harness))?
+        w.write_str(msg.session_id)?
+        // 2: source_id
+        w.write_str(msg.source_id)?
+        // 3: parent
+        match (msg.parent_harness, msg.parent_session_id) {
+            (.Some(ph), .Some(ps)) => {
+                w.write_array_len(2u32)
+                w.write_str(rc_harness_to_atuin_variant(ph))?
+                w.write_str(ps)?
+            },
+            _ => w.write_nil(),
+        }
+        // 4: parent_kind
+        match msg.parent_kind {
+            .Some(pk) => w.write_str(pk)?,
+            .None => w.write_nil(),
+        }
+        // 5: parent_source_id
+        match msg.parent_source_id {
+            .Some(psid) => w.write_str(psid)?,
+            .None => w.write_nil(),
+        }
+        // 6: timestamp (time::OffsetDateTime 9-element tuple in UTC)
+        let (yr, ord, hr, mn, sc, ns) = rc_unix_ns_to_time_tuple(msg.timestamp_ns)
+        w.write_array_len(9u32)
+        w.write_int64(yr)
+        w.write_int64(ord)
+        w.write_int64(hr)
+        w.write_int64(mn)
+        w.write_int64(sc)
+        w.write_int64(ns)
+        w.write_int64(0i64)
+        w.write_int64(0i64)
+        w.write_int64(0i64)
+        // 7: role
+        if msg.role == "user" || msg.role == "User" {
+            w.write_str("User")?
+        } else if msg.role == "assistant" || msg.role == "Assistant" {
+            w.write_str("Assistant")?
+        } else if msg.role == "system" || msg.role == "System" {
+            w.write_str("System")?
+        } else if msg.role == "tool" || msg.role == "Tool" {
+            w.write_str("Tool")?
+        } else {
+            w.write_map_len(1u32)
+            w.write_str("Other")?
+            w.write_str(msg.role)?
+        }
+        // 8: content
+        if msg.text_content.len() > 0u64 {
+            w.write_array_len(1u32)
+            w.write_map_len(1u32)
+            w.write_str("Text")?
+            w.write_str(msg.text_content)?
+        } else {
+            w.write_array_len(0u32)
+        }
+        // 9: cwd
+        match msg.cwd { .Some(c) => w.write_str(c)?, .None => w.write_nil() }
+        // 10: git_branch
+        match msg.git_branch { .Some(g) => w.write_str(g)?, .None => w.write_nil() }
+        // 11: model
+        match msg.model { .Some(m) => w.write_str(m)?, .None => w.write_nil() }
+        // 12: usage
+        w.write_nil()
+        // 13: stop_reason
+        w.write_nil()
+        // 14: session_title
+        match msg.session_title { .Some(t) => w.write_str(t)?, .None => w.write_nil() }
+        // 15: session_title_source
+        w.write_nil()
+        // 16: title_change
+        w.write_nil()
+        // 17: turn_id
+        match msg.turn_id { .Some(tid) => w.write_str(tid)?, .None => w.write_nil() }
+        // 18: atuin_id
+        match msg.atuin_id {
+            .Some(aid) => {
+                let ab_opt: Option<[u8; 16]> = try { .Some(uuid_str_to_bytes(aid)?) } catch { _ => .None }
+                match ab_opt {
+                    .Some(ab) => w.write_bin(ab[0..16])?,
+                    .None => w.write_str(aid)?,
+                }
+            },
+            .None => w.write_nil(),
+        }
+        // 19: provider (optional, v3+)
+        if has_provider {
+            if msg.provider is .Some(p) { w.write_str(p)? }
+        }
+    } catch {
+        _ => fail CryptoError { message: "msgpack encode ai-session failed" },
+    }
+
+    if version == "v1" {
+        let out = std.bytes.Bytes.with_capacity(1u64 + w.view_of().len())
+        out.push_byte(0u8)
+        out.push_bytes(w.view_of())
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    let comp = std.compress.zstd.compress(w.view_of())
+    let out = std.bytes.Bytes.with_capacity(1u64 + comp.len())
+    out.push_byte(0u8)
+    out.push_bytes(comp.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes an Atuin 18.24.5 `ai-session` record payload (`v1` raw msgpack, `v2..v5` zstd-compressed msgpack).
+/// - `v0` (retired) returns `Skipped`.
+/// - Unknown future versions (`v6+`) or unknown kind bytes return `Held` so forward-compat rebuild never fails.
+pub fn decode_ai_session_record(buf: [u8], version: str) -> AiSessionDecodeResult fails { CryptoError } {
+    if buf.len() == 0u64 {
+        return AiSessionDecodeResult.Skipped { reason: "empty ai-session record" }
+    }
+    let kind = buf[0]
+    if kind != 0u8 {
+        return AiSessionDecodeResult.Held { reason: "unknown ai-session record kind ${kind}" }
+    }
+    if version == "v0" {
+        return AiSessionDecodeResult.Skipped { reason: "retired ai-session record version v0" }
+    }
+    let body_vec: Vec<u8> = if version == "v1" {
+        let v: Vec<u8> = Vec.with_capacity(buf.len() - 1u64)
+        for i in 1u64..buf.len() { v.push(buf[i]) }
+        v
+    } else if version == "v2" || version == "v3" || version == "v4" || version == "v5" {
+        try {
+            std.compress.zstd.decompress(buf[1..buf.len()], std.compress.zstd.DEFAULT_MAX_OUT)?
+        } catch {
+            e => fail CryptoError { message: "ai-session zstd decompress failed: ${e}" },
+        }
+    } else {
+        return AiSessionDecodeResult.Held { reason: "unknown ai-session record version ${version}" }
+    }
+
+    let r = try { msgpack.Reader.new(body_vec.view_of())? } catch {
+        _ => fail CryptoError { message: "invalid ai-session msgpack body" },
+    }
+    let n = try { r.read_array_len()? } catch {
+        _ => fail CryptoError { message: "expected ai-session positional array" },
+    }
+    if n < 9u32 {
+        fail CryptoError { message: "ai-session message array too short (${n})" }
+    }
+
+    let id = rc_read_uuid_mp(mut r)?
+    let (harness, session_id) = rc_read_harness_session_mp(mut r)?
+    let source_id = read_str_mp(mut r)?
+
+    // 3: parent
+    let parent_harness: Option<str> = .None
+    let parent_session_id: Option<str> = .None
+    let pb = try { r.peek_byte()? } catch { _ => 0xc0u8 }
+    if pb == 0xc0u8 {
+        try { r.read_nil()? } catch { _ => fail CryptoError { message: "expected nil parent" } }
+    } else {
+        let (ph, ps) = rc_read_harness_session_mp(mut r)?
+        parent_harness = .Some(ph)
+        parent_session_id = .Some(ps)
+    }
+
+    // 4: parent_kind
+    let parent_kind = read_opt_str_mp(mut r)?
+    // 5: parent_source_id
+    let parent_source_id = read_opt_str_mp(mut r)?
+    // 6: timestamp
+    let timestamp_ns = rc_read_timestamp_ns_mp(mut r)?
+    // 7: role
+    let role = rc_read_role_mp(mut r)?
+    // 8: content
+    let (text_content, content_json) = rc_read_content_array_mp(mut r)?
+
+    // 9..19 optional trailing fields
+    let cwd: Option<str> = if n > 9u32 { read_opt_str_mp(mut r)? } else { .None }
+    let git_branch: Option<str> = if n > 10u32 { read_opt_str_mp(mut r)? } else { .None }
+    let model: Option<str> = if n > 11u32 { read_opt_str_mp(mut r)? } else { .None }
+    if n > 12u32 { try { r.skip_value()? } catch { _ => fail CryptoError { message: "skip usage failed" } } }
+    if n > 13u32 { try { r.skip_value()? } catch { _ => fail CryptoError { message: "skip stop_reason failed" } } }
+    let session_title: Option<str> = if n > 14u32 { read_opt_str_mp(mut r)? } else { .None }
+    if n > 15u32 { try { r.skip_value()? } catch { _ => fail CryptoError { message: "skip session_title_source failed" } } }
+    if n > 16u32 { try { r.skip_value()? } catch { _ => fail CryptoError { message: "skip title_change failed" } } }
+    let turn_id: Option<str> = if n > 17u32 { read_opt_str_mp(mut r)? } else { .None }
+    let atuin_id: Option<str> = if n > 18u32 { rc_read_opt_uuid_mp(mut r)? } else { .None }
+    let provider: Option<str> = if n > 19u32 { read_opt_str_mp(mut r)? } else { .None }
+    for _extra in 20u32..n {
+        try { r.skip_value()? } catch { _ => fail CryptoError { message: "skip extra ai-session field failed" } }
+    }
+
+    // Match Atuin `is_api_request_blob` filter: synthetic Claude Code API request blob without parent
+    if harness == "claude-code" && source_id.starts_with("syn-") && parent_source_id.is_none()
+        && (role == "user" || role == "assistant" || role == "system" || role == "tool") {
+        return AiSessionDecodeResult.Skipped { reason: "claude-code api-request-blob" }
+    }
+
+    AiSessionDecodeResult.Message {
+        msg: AiSessionMessage {
+            id,
+            harness,
+            session_id,
+            source_id,
+            parent_harness,
+            parent_session_id,
+            parent_kind,
+            parent_source_id,
+            timestamp_ns,
+            role,
+            text_content,
+            content_json,
+            cwd,
+            git_branch,
+            model,
+            session_title,
+            turn_id,
+            atuin_id,
+            provider,
+        },
+    }
+}
+
+/// Converts a decoded `AiSessionMessage` to the JSON object shape accepted by `threads_upsert_message`.
+pub fn ai_session_message_to_upsert_json(msg: AiSessionMessage) -> str {
+    let out = std.bytes.Bytes.with_capacity(256u64)
+    out.push_str("{\"id\":")
+    let eff_id = if msg.source_id.len() > 0u64 { msg.source_id } else { msg.id }
+    rc_push_json_str(mut out, eff_id)
+    out.push_str(",\"role\":")
+    rc_push_json_str(mut out, msg.role)
+    out.push_str(",\"time\":")
+    out.push_i64(msg.timestamp_ns)
+    if msg.cwd is .Some(c) {
+        out.push_str(",\"cwd\":")
+        rc_push_json_str(mut out, c)
+    }
+    if msg.git_branch is .Some(gb) {
+        out.push_str(",\"branch\":")
+        rc_push_json_str(mut out, gb)
+    }
+    if msg.model is .Some(m) {
+        out.push_str(",\"model\":")
+        rc_push_json_str(mut out, m)
+    }
+    if msg.provider is .Some(p) {
+        out.push_str(",\"provider\":")
+        rc_push_json_str(mut out, p)
+    }
+    if msg.parent_source_id is .Some(pid) {
+        out.push_str(",\"parent\":")
+        rc_push_json_str(mut out, pid)
+    }
+    if msg.parent_session_id is .Some(ps) {
+        out.push_str(",\"parent_session\":")
+        rc_push_json_str(mut out, ps)
+    }
+    if msg.parent_kind is .Some(pk) {
+        out.push_str(",\"parent_kind\":")
+        rc_push_json_str(mut out, pk)
+    }
+    if msg.session_title is .Some(t) {
+        out.push_str(",\"title\":")
+        rc_push_json_str(mut out, t)
+    }
+    out.push_str(",\"content\":")
+    if msg.content_json.len() >= 2u64 && msg.content_json.starts_with("[") {
+        out.push_str(msg.content_json)
+    } else if msg.text_content.len() > 0u64 {
+        out.push_str("[{\"type\":\"text\",\"text\":")
+        rc_push_json_str(mut out, msg.text_content)
+        out.push_str("}]")
+    } else {
+        out.push_str("[]")
+    }
+    out.push_byte('}')
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+/// Decoded `ai-thread` deletion tombstone supporting both `[1, thread_id, harness, session_id, deleted_at]`
+/// (`ai_threads.blood`) and `0xcc 0x01 + [thread_id, deleted_at]` (`record_codec.blood`).
+pub struct AiThreadTombstone {
+    pub thread_id: str,
+    pub harness: str,
+    pub session_id: str,
+    pub deleted_at: i64,
+}
+
+pub fn decode_ai_thread_tombstone(buf: [u8]) -> AiThreadTombstone fails { CryptoError } {
+    if buf.len() == 0u64 {
+        fail CryptoError { message: "empty ai-thread tombstone" }
+    }
+    let b0 = buf[0]
+    if (b0 >= 0x90u8 && b0 <= 0x9fu8) || b0 == 0xdcu8 || b0 == 0xddu8 {
+        let r = try { msgpack.Reader.new(buf)? } catch {
+            _ => fail CryptoError { message: "invalid ai-thread array msgpack" },
+        }
+        let n = try { r.read_array_len()? } catch {
+            _ => fail CryptoError { message: "expected ai-thread array" },
+        }
+        if n < 5u32 { fail CryptoError { message: "ai-thread tombstone array too short (${n})" } }
+        let kind = try { r.read_uint64()? } catch {
+            _ => fail CryptoError { message: "missing ai-thread tombstone kind" },
+        }
+        if kind != 1u64 { fail CryptoError { message: "unsupported ai-thread tombstone kind ${kind}" } }
+        let thread_id = read_str_mp(mut r)?
+        let harness = read_str_mp(mut r)?
+        let session_id = read_str_mp(mut r)?
+        let deleted_at = try { r.read_int64()? } catch {
+            _ => fail CryptoError { message: "bad ai-thread deleted_at" },
+        }
+        return AiThreadTombstone { thread_id, harness, session_id, deleted_at }
+    }
+    let td = decode_thread_delete_msgpack(buf)?
+    AiThreadTombstone {
+        thread_id: td.thread_id,
+        harness: "",
+        session_id: "",
+        deleted_at: td.deleted_at,
+    }
+}

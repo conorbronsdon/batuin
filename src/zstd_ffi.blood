@@ -1,0 +1,57 @@
+/// Thin C11 libzstd FFI wrapper for Atuin Sync v2 packfiles & compressed ai-session records.
+namespace batuin
+
+pub struct ZstdError {
+    pub message: str,
+}
+
+pub extern service ZstdNative {
+    fn compress(src: [u8], level: i32, mut dst: [u8], mut out_len: u64) -> i32 = "batuin_zstd_compress"
+    fn compress_bound(src_len: u64) -> u64 = "batuin_zstd_compress_bound"
+    fn decompress(src: [u8], mut dst: [u8], mut out_len: u64) -> i32 = "batuin_zstd_decompress"
+}
+
+pub fn zstd_compress(data: [u8], level: i32) -> Vec<u8> needs { ZstdNative } fails { ZstdError } {
+    let bound = ZstdNative.compress_bound(data.len())
+    let cap = if bound < 64u64 { 64u64 } else { bound }
+    let buf: Vec<u8> = Vec.with_capacity(cap)
+    for _ in 0u64..cap { buf.push(0u8) }
+    let out_len: u64 = 0u64
+    let rc = ZstdNative.compress(data, level, mut buf[0..cap], mut out_len)
+    if rc != 0i32 {
+        fail ZstdError { message: "zstd compress failed (rc=${rc})" }
+    }
+    let out: Vec<u8> = Vec.with_capacity(out_len)
+    for i in 0u64..out_len { out.push(buf[i]) }
+    out
+}
+
+pub fn zstd_decompress(data: [u8]) -> Vec<u8> needs { ZstdNative } fails { ZstdError } {
+    if data.len() == 0u64 {
+        fail ZstdError { message: "zstd decompress: empty input" }
+    }
+    let cap = data.len() * 4u64
+    if cap < 4096u64 { cap = 4096u64 }
+    let max_cap: u64 = 67_108_864u64
+    while cap <= max_cap {
+        let buf: Vec<u8> = Vec.with_capacity(cap)
+        for _ in 0u64..cap { buf.push(0u8) }
+        let out_len: u64 = 0u64
+        let rc = ZstdNative.decompress(data, mut buf[0..cap], mut out_len)
+        if rc == 0i32 {
+            let out: Vec<u8> = Vec.with_capacity(out_len)
+            for i in 0u64..out_len { out.push(buf[i]) }
+            return out
+        }
+        if rc == -2i32 {
+            if cap >= max_cap {
+                fail ZstdError { message: "zstd decompress exceeded 64 MiB limit" }
+            }
+            let next_cap = cap * 2u64
+            cap = if next_cap > max_cap { max_cap } else { next_cap }
+            continue
+        }
+        fail ZstdError { message: "zstd decompress failed (rc=${rc})" }
+    }
+    fail ZstdError { message: "zstd decompress exceeded 64 MiB limit" }
+}

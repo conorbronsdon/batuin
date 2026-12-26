@@ -499,7 +499,7 @@ priv fn cmd_history(cfg: Config, args: [str]) -> u8 needs { DaemonNative, Sqlite
 
 priv fn cmd_search(cfg: Config, args: [str]) -> u8 needs {
     DaemonNative, SqliteNative, SodiumNative, SysNative, RegexNative,
-    std.sys.Env, std.sys.Fs, std.sys.Stdio,
+    std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio,
     terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
 } {
     if args.len() >= 3u64 && (args[2] == "-h" || args[2] == "--help") {
@@ -528,6 +528,18 @@ priv fn cmd_search(cfg: Config, args: [str]) -> u8 needs {
         io_println("      --delete                 Delete matching history rows")
         io_println("      --delete-it-all          Delete all matching rows (including empty query)")
         return 0u8
+    }
+    let is_interactive = false
+    for i in 2u64..args.len() {
+        if args[i] == "-i" || args[i] == "--interactive" {
+            is_interactive = true
+            break
+        }
+    }
+    if is_interactive && cfg.tmux_enabled {
+        if maybe_run_in_tmux_popup(cfg, args) is .Some(rc) {
+            return rc
+        }
     }
     cmd_search_entry(cfg, args)
 }
@@ -593,18 +605,23 @@ priv fn cmd_login(cfg: Config, args: [str]) -> u8
     let pass = ""
     let key = ""
     let totp = ""
+    let use_hub = false
     let i: u64 = 2u64
     while i < args.len() {
         let a = args[i]
         if a == "-h" || a == "--help" {
-            io_println("Usage: batuin login [-u USERNAME] [-p PASSWORD] [-k KEY] [-t TOTP_CODE]")
+            io_println("Usage: batuin login [--hub] [-u USERNAME] [-p PASSWORD] [-k KEY] [-t TOTP_CODE]")
             return 0u8
         }
+        if a == "--hub" { use_hub = true; i += 1u64; continue }
         if (a == "-u" || a == "--username") && i + 1u64 < args.len() { user = args[i + 1u64].clone(); i += 2u64; continue }
         if (a == "-p" || a == "--password") && i + 1u64 < args.len() { pass = args[i + 1u64].clone(); i += 2u64; continue }
         if (a == "-k" || a == "--key") && i + 1u64 < args.len() { key = args[i + 1u64].clone(); i += 2u64; continue }
         if (a == "-t" || a == "--totp-code") && i + 1u64 < args.len() { totp = args[i + 1u64].clone(); i += 2u64; continue }
         i += 1u64
+    }
+    if use_hub {
+        return run_hub_login_flow(cfg, hub_endpoint_for_config(cfg), key)
     }
     run_login_interactive(cfg, user, pass, key, totp)
 }
@@ -668,6 +685,7 @@ pub fn main() -> u8 {
         SysNative,
         RegexNative,
         DaemonNative,
+        ZstdNative,
     } {
         let _ = SodiumNative.init()
         let raw_args = std.os.args()

@@ -732,11 +732,16 @@ test "track_c_config_diagnostics: malformed config.toml warnings and unimplement
         assert cw_v is std.json.Value.List { items } && items.len() == 1u64
 
         // 2. Unimplemented key classification & non-default audit in doctor + config get/set stderr notes
-        assert is_unimplemented_config_key("theme.name")
-        assert is_unimplemented_config_key("tmux.enabled")
-        assert is_unimplemented_config_key("preview.strategy")
+        // Wave 1 implemented keys are no longer flagged unimplemented:
+        assert !is_unimplemented_config_key("theme.name")
+        assert !is_unimplemented_config_key("tmux.enabled")
+        assert !is_unimplemented_config_key("preview.strategy")
+        assert !is_unimplemented_config_key("ui.columns")
+        assert !is_unimplemented_config_key("search.shells")
+        // Still-pending keys remain transparently flagged:
         assert is_unimplemented_config_key("daemon.tcp_port")
-        assert is_unimplemented_config_key("ui.columns")
+        assert is_unimplemented_config_key("daemon.systemd_socket")
+        assert is_unimplemented_config_key("pty_proxy.enabled")
         assert is_unimplemented_config_key("prefers_reduced_motion")
         assert !is_unimplemented_config_key("bind_ctrl_r")
         assert !is_unimplemented_config_key("bind_up_arrow")
@@ -753,9 +758,9 @@ test "track_c_config_diagnostics: malformed config.toml warnings and unimplement
 
         // Non-default unimplemented settings show up in audit helper + doctor JSON
         let custom_cfg = Config.default_with_dirs("${root}/custom-cfg", data_dir)
-        custom_cfg.theme_name = "autumn"
-        custom_cfg.tmux_enabled = true
         custom_cfg.daemon_tcp_port = 9999u64
+        custom_cfg.pty_proxy_enabled = true
+        custom_cfg.prefers_reduced_motion = true
         let unimpl = collect_unimplemented_active_settings(custom_cfg)
         assert unimpl.len() == 3u64
 
@@ -764,24 +769,24 @@ test "track_c_config_diagnostics: malformed config.toml warnings and unimplement
         let .Some(cv) = parsed_c else { assert false; return }
         let .Some(ua_v) = cv.get_view("unimplemented_active_settings") else { assert false; return }
         assert ua_v is std.json.Value.List { items } && items.len() == 3u64
-        assert doc_custom_json.contains("theme.name")
-        assert doc_custom_json.contains("tmux.enabled")
         assert doc_custom_json.contains("daemon.tcp_port")
+        assert doc_custom_json.contains("pty_proxy.enabled")
+        assert doc_custom_json.contains("prefers_reduced_motion")
 
         // Verify `config set` and `config get` emit stderr note for parsed-only keys (and keep stdout clean)
         provide { std.sys.Stdio.Capture } {
-            let set_args: [str; 5] = ["batuin", "config", "set", "theme.name", "autumn"]
+            let set_args: [str; 5] = ["batuin", "config", "set", "daemon.tcp_port", "9999"]
             assert cmd_config_entry(custom_cfg, set_args[0..5]) == 0u8
             let err_set = try { std.sys.Stdio.Capture.stderr_text()? } catch { _ => "" }
             assert err_set.contains("not yet implemented at runtime in batuin")
 
             std.sys.Stdio.CaptureControl.clear_stdout()
             std.sys.Stdio.CaptureControl.clear_stderr()
-            let get_args: [str; 4] = ["batuin", "config", "get", "theme.name"]
+            let get_args: [str; 4] = ["batuin", "config", "get", "daemon.tcp_port"]
             assert cmd_config_entry(custom_cfg, get_args[0..4]) == 0u8
             let out_get = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => "" }
             let err_get = try { std.sys.Stdio.Capture.stderr_text()? } catch { _ => "" }
-            assert out_get.trim() == "autumn"
+            assert out_get.trim() == "9999"
             assert err_get.contains("not yet implemented at runtime in batuin")
 
             // Active key should NOT emit unimplemented note

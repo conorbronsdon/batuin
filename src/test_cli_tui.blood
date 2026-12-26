@@ -1615,3 +1615,566 @@ test "cli_tui: Track A Atuin search operators (r/regex/, |, ^, $, ', !, smart-ca
         assert rc_rev == 0u8
     }
 }
+
+// ---------- Wave 1 Track A: Custom TOML Theme Engine ----------
+
+test "cli_tui: Wave 1A TOML theme engine, built-ins, parent inheritance, cycle/depth guard, colors & TUI render" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+
+        // 1. All 6 built-in themes + fallback chain (`Title -> Important`, `SyntaxComment -> Annotation`, etc.)
+        let t_def = builtin_theme("default")
+        assert t_def.name == "default"
+        assert t_def.as_style(ThemeMeaning.Title).fg == t_def.as_style(ThemeMeaning.Important).fg
+        assert t_def.as_style(ThemeMeaning.Title).bold
+        assert t_def.color(ThemeMeaning.AlertError) == tui.Color.palette(1u8)
+        assert t_def.color(ThemeMeaning.AlertInfo) == tui.Color.palette(2u8)
+        assert t_def.color(ThemeMeaning.AlertWarn) == tui.Color.palette(3u8)
+        assert t_def.color(ThemeMeaning.Guidance) == tui.Color.palette(4u8)
+        assert t_def.color(ThemeMeaning.SyntaxCommand) == tui.Color.palette(10u8)
+        assert t_def.color(ThemeMeaning.SyntaxFlag) == tui.Color.palette(6u8)
+
+        let t_none = builtin_theme("(none)")
+        assert t_none.color(ThemeMeaning.AlertError) == tui.Color.default()
+        assert t_none.color(ThemeMeaning.SyntaxCommand) == tui.Color.default()
+
+        let t_autumn = builtin_theme("autumn")
+        assert t_autumn.color(ThemeMeaning.AlertError) == tui.Color.rgb(139u8, 69u8, 19u8)
+        assert t_autumn.color(ThemeMeaning.AlertWarn) == tui.Color.rgb(255u8, 140u8, 0u8)
+        assert t_autumn.color(ThemeMeaning.AlertInfo) == tui.Color.rgb(255u8, 215u8, 0u8)
+
+        let t_marine = builtin_theme("marine")
+        assert t_marine.color(ThemeMeaning.AlertInfo) == tui.Color.rgb(64u8, 224u8, 208u8)
+        assert t_marine.color(ThemeMeaning.Base) == tui.Color.rgb(176u8, 196u8, 222u8)
+        assert t_marine.color(ThemeMeaning.Guidance) == tui.Color.rgb(0u8, 128u8, 128u8)
+
+        let t_pumpkin = builtin_theme("pumpkin")
+        assert t_pumpkin.color(ThemeMeaning.AlertError) == tui.Color.rgb(0xffu8, 0x55u8, 0x55u8)
+        assert t_pumpkin.color(ThemeMeaning.SyntaxCommand) == tui.Color.rgb(0xffu8, 0xb8u8, 0x6cu8)
+        assert t_pumpkin.color(ThemeMeaning.SyntaxFlag) == tui.Color.rgb(0xbdu8, 0x93u8, 0xf9u8)
+        assert t_pumpkin.color(ThemeMeaning.SyntaxString) == tui.Color.rgb(0x50u8, 0xfau8, 0x7bu8)
+        assert t_pumpkin.color(ThemeMeaning.SyntaxVariable) == tui.Color.rgb(0xffu8, 0x79u8, 0xc6u8)
+        assert t_pumpkin.color(ThemeMeaning.SyntaxComment) == tui.Color.rgb(0x62u8, 0x72u8, 0xa4u8)
+
+        let t_ps = builtin_theme("default-powershell")
+        assert t_ps.color(ThemeMeaning.SyntaxCommand) == tui.Color.palette(11u8)
+        assert t_ps.color(ThemeMeaning.SyntaxFlag) == tui.Color.palette(8u8)
+
+        // 2. Color parser: #RRGGBB, @AnsiName, CSS/X11 names, invalid diagnostics
+        assert parse_theme_color("#12abEF") == .Some(tui.Color.rgb(0x12u8, 0xabu8, 0xefu8))
+        assert parse_theme_color("@DarkRed") == .Some(tui.Color.palette(1u8))
+        assert parse_theme_color("@dark_grey") == .Some(tui.Color.palette(8u8))
+        assert parse_theme_color("@Cyan") == .Some(tui.Color.palette(14u8))
+        assert parse_theme_color("@White") == .Some(tui.Color.palette(15u8))
+        assert parse_theme_color("@ansi(208)") == .Some(tui.Color.palette(208u8))
+        assert parse_theme_color("@rgb(10, 20, 30)") == .Some(tui.Color.rgb(10u8, 20u8, 30u8))
+        assert parse_theme_color("saddlebrown") == .Some(tui.Color.rgb(139u8, 69u8, 19u8))
+        assert parse_theme_color("DodgerBlue") == .Some(tui.Color.rgb(30u8, 144u8, 255u8))
+        assert parse_theme_color("crimson") == .Some(tui.Color.rgb(220u8, 20u8, 60u8))
+        let (bad_c, bad_err) = parse_theme_color_diag("not-a-color")
+        assert bad_c.is_none() && bad_err.len() > 0u64
+
+        // 3. Custom TOML theme loading, parent inheritance, cycle & max_depth guard, debug warnings
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-thm")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let themes_dir = "${root}/themes"
+        let _ = try { std.sys.Fs.make_dir_all(themes_dir)? } catch { _ => assert false }
+
+        let parent_toml = "[theme]\nname = \"my-parent\"\nparent = \"marine\"\n\n[colors]\nAlertInfo = \"#00ff88\"\nTitle = \"coral\"\n"
+        let child_toml = "[theme]\nname = \"my-child\"\nparent = \"my-parent\"\n\n[colors]\nAlertError = \"#ff1122\"\nGuidance = \"@Cyan\"\n"
+        let bad_toml = "[theme]\nname = \"bad-colors\"\n\n[colors]\nAlertWarn = \"totally_invalid\"\nUnknownSlot = \"red\"\n"
+        let cyc_a = "[theme]\nname = \"cyc-a\"\nparent = \"cyc-b\"\n"
+        let cyc_b = "[theme]\nname = \"cyc-b\"\nparent = \"cyc-a\"\n"
+        let _ = try { std.sys.write_text("${themes_dir}/my-parent.toml", parent_toml)? } catch { _ => assert false }
+        let _ = try { std.sys.write_text("${themes_dir}/my-child.toml", child_toml)? } catch { _ => assert false }
+        let _ = try { std.sys.write_text("${themes_dir}/bad-colors.toml", bad_toml)? } catch { _ => assert false }
+        let _ = try { std.sys.write_text("${themes_dir}/cyc-a.toml", cyc_a)? } catch { _ => assert false }
+        let _ = try { std.sys.write_text("${themes_dir}/cyc-b.toml", cyc_b)? } catch { _ => assert false }
+
+        let loaded = load_theme_from_dir(themes_dir, "my-child", 10u64, true)
+        assert loaded.name == "my-child"
+        assert loaded.warnings.len() == 0u64
+        assert loaded.color(ThemeMeaning.AlertError) == tui.Color.rgb(0xffu8, 0x11u8, 0x22u8)
+        assert loaded.color(ThemeMeaning.Guidance) == tui.Color.palette(14u8)
+        assert loaded.color(ThemeMeaning.AlertInfo) == tui.Color.rgb(0x00u8, 0xffu8, 0x88u8) // inherited from my-parent
+        assert loaded.color(ThemeMeaning.Title) == tui.Color.rgb(255u8, 127u8, 80u8)        // coral from my-parent
+        assert loaded.color(ThemeMeaning.Base) == tui.Color.rgb(176u8, 196u8, 222u8)        // inherited from marine
+
+        // max_depth=1 blocks child->parent->marine (depth 2 > 1) cleanly with warning
+        let depth_lim = load_theme_from_dir(themes_dir, "my-child", 1u64, true)
+        assert depth_lim.warnings.len() > 0u64
+
+        // Cycle detection does not hang/crash and records warning
+        let cyc = load_theme_from_dir(themes_dir, "cyc-a", 10u64, true)
+        assert cyc.warnings.len() > 0u64
+
+        // Invalid color + unknown slot in debug=true records warnings without crashing
+        let bad = load_theme_from_dir(themes_dir, "bad-colors", 10u64, true)
+        assert bad.warnings.len() >= 2u64
+        assert bad.color(ThemeMeaning.AlertWarn) == tui.Color.default()
+
+        // Missing theme file falls back cleanly to `(none)` with warning
+        let missing = load_theme_from_dir(themes_dir, "does-not-exist", 10u64, true)
+        assert missing.name == "(none)" && missing.warnings.len() > 0u64
+
+        // 4. Wiring into TUI render actually changes rendered cell RGB colors!
+        let db_path = "${root}/history.db"
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db(db_path, false)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { assert false; return }
+        defer db.close()
+        let base_ts: i64 = 1_750_000_000_000_000_000i64
+        let e1 = HistoryEntry {
+            id: "th1", timestamp: base_ts, duration: 5_000_000i64, exit: 0i64,
+            command: "echo -n 'hello' $$USER # note", cwd: "/proj", session: "s1", hostname: "box:u",
+            deleted_at: .None, author: .Some("u"), intent: .None, shell: .Some("zsh"), author_kind: .None,
+        }
+        let e2 = HistoryEntry {
+            id: "th2", timestamp: base_ts + 1_000_000_000i64, duration: 5_000_000i64, exit: 0i64,
+            command: "git status", cwd: "/proj", session: "s1", hostname: "box:u",
+            deleted_at: .None, author: .Some("u"), intent: .None, shell: .Some("zsh"), author_kind: .None,
+        }
+        let _ = try { history_save(db, e1)? } catch { _ => assert false }
+        let _ = try { history_save(db, e2)? } catch { _ => assert false }
+        let tbl = try { history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, true, 0u64)? } catch { _ => HistoryTable.empty() }
+
+        let st = BatuinTuiState.new(
+            move tbl, "", FilterMode.Global, SearchMode.Fuzzy,
+            "box:u", "s1", "/proj", "", false,
+            base_ts + 10_000_000_000i64, 0i64, false, "return-original",
+        )
+        st.configure(KeymapMode.Emacs, false, "full", db_path)
+        let app = tui.TestApp.new<TuiMsg>(90u16, 20u16)
+        app.rt.set_theme(tui.Theme {})
+
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        let def_sel_fg = terminal.cell_style(app.rt.grid, 21u64, 16u64).fg
+        assert def_sel_fg == terminal.Color.Palette { idx: 1u8 }
+
+        // Switch to pumpkin (Dracula RGB) and confirm rendered cell colors actually change to RGB!
+        st.set_theme(builtin_theme("pumpkin"))
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
+        let pump_sel_fg = terminal.cell_style(app.rt.grid, 21u64, 16u64).fg
+        assert pump_sel_fg == terminal.rgb(0xffu8, 0x55u8, 0x55u8)
+        // Row 15 is unselected `echo -n 'hello' $USER # note`: "echo" at col 21 is `#ffb86c`
+        let pump_cmd_fg = terminal.cell_style(app.rt.grid, 21u64, 15u64).fg
+        assert pump_cmd_fg == terminal.rgb(0xffu8, 0xb8u8, 0x6cu8)
+    }
+}
+
+// ---------- Wave 1 Track A: Mouse Support & Clipboard Fallback ----------
+
+test "cli_tui: Wave 1A mouse scroll, click select, double-click accept, no_mouse=true & clipboard fallback" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative, RegexNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-ms")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = "${std.r#test.TempDir.path(td)}/history.db"
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db(db_path, false)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { assert false; return }
+        defer db.close()
+
+        let base_ts: i64 = 1_750_000_000_000_000_000i64
+        let cmds: [str; 4] = ["cmd_oldest", "cmd_two", "cmd_three", "cmd_newest"]
+        for i in 0u64..4u64 {
+            let e = HistoryEntry {
+                id: "m_${i}", timestamp: base_ts + i.to_i64() * 1_000_000_000i64,
+                duration: 5_000_000i64, exit: 0i64, command: cmds[i].clone(),
+                cwd: "/proj", session: "s1", hostname: "box:u",
+                deleted_at: .None, author: .Some("u"), intent: .None, shell: .Some("zsh"), author_kind: .None,
+            }
+            let _ = try { history_save(db, e)? } catch { _ => assert false }
+        }
+        let tbl = try { history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, true, 0u64)? } catch { _ => HistoryTable.empty() }
+
+        let st = BatuinTuiState.new(
+            move tbl, "", FilterMode.Global, SearchMode.Fuzzy,
+            "box:u", "s1", "/proj", "", false,
+            base_ts + 10_000_000_000i64, 0i64, false, "return-original",
+        )
+        st.configure(KeymapMode.Emacs, false, "full", db_path)
+        st.set_viewport_size(20u64, 80u64)
+
+        // Normal layout (`invert=false`): scroll up moves toward older (selected+1), scroll down moves back
+        assert st.selected == 0u64
+        let a_up = handle_tui_event(mut st, terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_UP, button: 0u8, col: 10u32, row: 15u32, mods: 0u8 })
+        assert a_up == tui.Action.Redraw && st.selected == 1u64
+        let a_dn = handle_tui_event(mut st, terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0u8, col: 10u32, row: 15u32, mods: 0u8 })
+        assert a_dn == tui.Action.Redraw && st.selected == 0u64
+
+        // In 20-row full layout (header=1, tabs=1, border=1, list_rows=14, divider=1, prompt=1, border=1):
+        // list starts at row 3, 4 hits sit at rows 13 (hit 3), 14 (hit 2), 15 (hit 1), 16 (hit 0)
+        assert tui_mouse_row_to_hit_index(st, 16u64) == .Some(0u64)
+        assert tui_mouse_row_to_hit_index(st, 15u64) == .Some(1u64)
+        assert tui_mouse_row_to_hit_index(st, 14u64) == .Some(2u64)
+        assert tui_mouse_row_to_hit_index(st, 13u64) == .Some(3u64)
+
+        // Single left-click on row 14 selects hit 2 ("cmd_two")
+        let a_c1 = handle_tui_event(mut st, terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: 25u32, row: 14u32, mods: 0u8 })
+        assert a_c1 == tui.Action.Redraw && st.selected == 2u64
+
+        // Second left-click on same row 14 immediately (<400ms) accepts/executes "cmd_two"
+        let a_c2 = handle_tui_event(mut st, terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: 25u32, row: 14u32, mods: 0u8 })
+        assert a_c2 == tui.Action.Quit
+        match st.outcome {
+            TuiOutcome.Execute { cmd } => assert cmd == "cmd_two",
+            _ => assert false,
+        }
+
+        // Inverted layout: scroll down moves to older (selected+1), row 3 is hit 0
+        st.outcome = TuiOutcome.Cancel
+        st.invert = true
+        st.selected = 0u64
+        st.last_mouse_click_hit = .None
+        st.set_viewport_size(20u64, 80u64)
+        assert tui_mouse_row_to_hit_index(st, 3u64) == .Some(0u64)
+        assert tui_mouse_row_to_hit_index(st, 4u64) == .Some(1u64)
+        let _ = handle_tui_event(mut st, terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0u8, col: 10u32, row: 4u32, mods: 0u8 })
+        assert st.selected == 1u64
+
+        // `no_mouse = true` ignores all mouse events
+        st.no_mouse = true
+        let a_ign1 = handle_tui_event(mut st, terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0u8, col: 10u32, row: 4u32, mods: 0u8 })
+        let a_ign2 = handle_tui_event(mut st, terminal.Event.Mouse { kind: terminal.MOUSE_PRESS, button: 0u8, col: 10u32, row: 3u32, mods: 0u8 })
+        assert a_ign1 == tui.Action.None && a_ign2 == tui.Action.None && st.selected == 1u64
+
+        // Clipboard Ctrl+Y updates last_copied, copy_seq, status_msg & fallback never errors in headless CI
+        let seq0 = st.copy_seq
+        let a_cp = handle_tui_event(mut st, terminal.Event.Key { code: 121u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert a_cp == tui.Action.Redraw
+        assert st.last_copied == "cmd_three"
+        assert st.copy_seq == seq0 + 1u64
+        assert st.status_msg == "Copied to clipboard"
+        let (_native_ok, _osc_ok) = copy_to_clipboard_with_fallback(st.last_copied)
+    }
+}
+
+// ---------- Wave 1 Track A: ui.columns, preview.strategy & [tmux] Popup ----------
+
+test "cli_tui: Wave 1A ui.columns, preview.strategy (auto/static/full) & build_tmux_popup_args" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-col")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = "${std.r#test.TempDir.path(td)}/history.db"
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db(db_path, false)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { assert false; return }
+        defer db.close()
+
+        let base_ts: i64 = 1_750_000_000_000_000_000i64
+        let multi6 = "line_one\nline_two\nline_three\nline_four\nline_five\nline_six"
+        let e1 = HistoryEntry {
+            id: "c1", timestamp: base_ts, duration: 42_000_000i64, exit: 2i64,
+            command: multi6.clone(), cwd: "/very/deep/nested/workspace/project/src", session: "s1", hostname: "devbox:alice",
+            deleted_at: .None, author: .Some("claude"), intent: .None, shell: .Some("zsh"), author_kind: .Some(1i64),
+        }
+        let e2 = HistoryEntry {
+            id: "c2", timestamp: base_ts + 2_000_000_000i64, duration: 12_000_000i64, exit: 0i64,
+            command: "echo short", cwd: "/tmp", session: "s1", hostname: "devbox:alice",
+            deleted_at: .None, author: .Some("alice"), intent: .None, shell: .Some("fish"), author_kind: .Some(0i64),
+        }
+        let _ = try { history_save(db, e1)? } catch { _ => assert false }
+        let _ = try { history_save(db, e2)? } catch { _ => assert false }
+        let tbl = try { history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, true, 0u64)? } catch { _ => HistoryTable.empty() }
+
+        let st = BatuinTuiState.new(
+            move tbl, "", FilterMode.Global, SearchMode.Fuzzy,
+            "devbox:alice", "s1", "/tmp", "", false,
+            base_ts + 10_000_000_000i64, 0i64, true, "return-original",
+        )
+        st.configure(KeymapMode.Emacs, false, "full", db_path)
+        st.max_preview_height = 3u64
+
+        // 1. ui.columns with all column types + custom width + expand + SQLite extra meta
+        let custom_cols: Vec<UiColumnSpec> = [
+            UiColumnSpec { col_type: "exit", width: .Some(3u64), expand: false },
+            UiColumnSpec { col_type: "datetime", width: .Some(16u64), expand: false },
+            UiColumnSpec { col_type: "host", width: .Some(8u64), expand: false },
+            UiColumnSpec { col_type: "user", width: .Some(6u64), expand: false },
+            UiColumnSpec { col_type: "shell", width: .Some(5u64), expand: false },
+            UiColumnSpec { col_type: "author", width: .Some(7u64), expand: false },
+            UiColumnSpec { col_type: "directory", width: .Some(14u64), expand: false },
+            UiColumnSpec { col_type: "command", width: .None, expand: true },
+        ]
+        st.set_ui_columns(custom_cols.view_of())
+        tui_load_extra_column_meta(mut st, db)
+
+        let app = tui.TestApp.new<TuiMsg>(120u16, 20u16)
+        app.rt.set_theme(tui.Theme {})
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
+        assert app.contains("devbox")
+        assert app.contains("alice")
+        assert app.contains("fish")
+        assert app.contains("claude")
+        assert app.contains("zsh")
+        assert app.contains("…") // left-elided long directory
+
+        // 2. preview.strategy: auto vs static vs full
+        // Hit 0 is short 1-line "echo short"
+        st.selected = 0u64
+        st.preview_strategy = "auto"
+        assert compute_tui_preview_rows(st, 22u64, 100u64) == 0u64
+
+        st.preview_strategy = "static"
+        assert compute_tui_preview_rows(st, 22u64, 100u64) == 3u64
+        let list_h_short = compute_tui_list_rows_for(st, 22u64, 100u64)
+        st.selected = 1u64 // multiline 6-line cmd
+        assert compute_tui_preview_rows(st, 22u64, 100u64) == 3u64
+        assert compute_tui_list_rows_for(st, 22u64, 100u64) == list_h_short // zero jitter!
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
+
+        st.preview_strategy = "full"
+        assert compute_tui_preview_rows(st, 22u64, 100u64) == 6u64 // expands past max_preview_height=3!
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert app.contains("line_six")
+        assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
+
+        // 3. [tmux] build_tmux_popup_args
+        let tcfg = Config.default()
+        tcfg.tmux_enabled = true
+        tcfg.tmux_width = "90%"
+        tcfg.tmux_height = "70%"
+        let pargs = build_tmux_popup_args(
+            tcfg,
+            "/usr/local/bin/batuin",
+            ["search", "-i", "git commit -m 'hi'"],
+            "/tmp/out.txt",
+        )
+        assert pargs.len() == 9u64
+        assert pargs[0] == "display-popup"
+        assert pargs[1] == "-E"
+        assert pargs[2] == "-w" && pargs[3] == "90%"
+        assert pargs[4] == "-h" && pargs[5] == "70%"
+        assert pargs[6] == "-d" && pargs[7] == "#{pane_current_path}"
+        assert pargs[8].contains("BATUIN_TMUX_POPUP=1")
+        assert pargs[8].contains("'/usr/local/bin/batuin'")
+        assert pargs[8].contains("'git commit -m '\\''hi'\\'''")
+        assert pargs[8].contains("2>'/tmp/out.txt'")
+
+        let tcfg_off = Config.default()
+        assert maybe_run_in_tmux_popup(tcfg_off, ["batuin", "search", "-i"]).is_none()
+    }
+}
+
+// ---------- Wave 1 Track A: [keymap.*] Overrides & keymap_mode = "auto" ----------
+
+test "cli_tui: Wave 1A [keymap.*] unconditional/when overrides and keymap_mode=auto resolution" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+
+        // 1. resolve_keymap_mode("auto")
+        let cfg_auto = Config.default()
+        cfg_auto.keymap_mode = "auto"
+        cfg_auto.keymap_mode_shell = "auto"
+        assert resolve_keymap_mode(cfg_auto, "vicmd") == KeymapMode.VimNormal
+        assert resolve_keymap_mode(cfg_auto, "viins") == KeymapMode.VimInsert
+        assert resolve_keymap_mode(cfg_auto, "emacs") == KeymapMode.Emacs
+        assert resolve_keymap_mode(cfg_auto, "") == KeymapMode.Emacs
+        cfg_auto.keymap_mode_shell = "vim-insert"
+        assert resolve_keymap_mode(cfg_auto, "") == KeymapMode.VimInsert
+        cfg_auto.keymap_mode = "vim-normal"
+        assert resolve_keymap_mode(cfg_auto, "viins") == KeymapMode.VimNormal
+
+        // 2. [keymap.*] rules parsed from TOML and dispatched before defaults
+        let km_toml = "
+[keymap.emacs]
+\"ctrl-k\" = \"noop\"
+\"alt-x\" = \"clear-query\"
+\"ctrl-e\" = [
+  { when = \"cursor-at-end\", action = \"return-query\" },
+  { when = \"!cursor-at-end\", action = \"cursor-end\" },
+]
+\"ctrl-l\" = [
+  { when = \"query-empty && list-at-start\", action = \"cycle-filter-mode\" },
+  { when = \"query-non-empty\", action = \"copy\" },
+]
+[keymap.vim-normal]
+\"z\" = \"toggle-inspector\"
+\"Z\" = \"accept\"
+[keymap.inspector]
+\"x\" = \"return-selection\"
+"
+        let kcfg = Config.default()
+        parse_config_toml_into(mut kcfg, km_toml, "/tmp")
+        assert kcfg.keymap_rules.len() >= 8u64
+
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-km")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = "${std.r#test.TempDir.path(td)}/history.db"
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db(db_path, false)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { assert false; return }
+        defer db.close()
+        let base_ts: i64 = 1_750_000_000_000_000_000i64
+        let _ = try { history_save(db, HistoryEntry { id: "k1", timestamp: base_ts, duration: 10i64, exit: 0i64, command: "git status", cwd: "/p", session: "s1", hostname: "h:u", deleted_at: .None, author: .None, intent: .None, shell: .None, author_kind: .None })? } catch { _ => assert false }
+        let _ = try { history_save(db, HistoryEntry { id: "k2", timestamp: base_ts + 1_000_000_000i64, duration: 10i64, exit: 0i64, command: "git log", cwd: "/p", session: "s1", hostname: "h:u", deleted_at: .None, author: .None, intent: .None, shell: .None, author_kind: .None })? } catch { _ => assert false }
+        let tbl = try { history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, true, 0u64)? } catch { _ => HistoryTable.empty() }
+
+        let st = BatuinTuiState.new(
+            move tbl, "", FilterMode.Global, SearchMode.Fuzzy,
+            "h:u", "s1", "/p", "", false,
+            base_ts + 5_000_000_000i64, 0i64, false, "return-original",
+        )
+        st.keymap_rules = kcfg.keymap_rules
+
+        // Unconditional `noop` suppresses default Ctrl+K navigation
+        let a_noop = handle_tui_event(mut st, terminal.Event.Key { code: 107u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert a_noop == tui.Action.None && st.selected == 0u64
+
+        // Conditional `query-empty && list-at-start` -> cycle-filter-mode (Global -> Host)
+        let a_flt = handle_tui_event(mut st, terminal.Event.Key { code: 108u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert a_flt == tui.Action.Redraw && st.filter_mode == FilterMode.Host
+
+        // Set query = "git", cursor = 1 (!cursor-at-end) -> Ctrl+E jumps to cursor-end first
+        st.query = "git"
+        st.cursor = 1u64
+        st.requery()
+        let a_ce1 = handle_tui_event(mut st, terminal.Event.Key { code: 101u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert a_ce1 == tui.Action.Redraw && st.cursor == 3u64
+
+        // Conditional `query-non-empty` -> Ctrl+L copies selected command
+        let a_cp = handle_tui_event(mut st, terminal.Event.Key { code: 108u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert a_cp == tui.Action.Redraw && st.last_copied == "git log"
+
+        // Now cursor == 3 (cursor-at-end) -> Ctrl+E dispatches `return-query`!
+        let a_ce2 = handle_tui_event(mut st, terminal.Event.Key { code: 101u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert a_ce2 == tui.Action.Quit
+        match st.outcome {
+            TuiOutcome.Edit { cmd } => assert cmd == "git",
+            _ => assert false,
+        }
+
+        // Alt+X clears query
+        st.outcome = TuiOutcome.Cancel
+        let a_clr = handle_tui_event(mut st, terminal.Event.Key { code: 120u32, mods: terminal.MOD_ALT, kind: terminal.KEY_PRESS })
+        assert a_clr == tui.Action.Redraw && st.query == ""
+
+        // VimNormal rule `z` opens inspector, then Inspector rule `x` returns selection!
+        st.keymap_mode = KeymapMode.VimNormal
+        let a_insp = handle_tui_event(mut st, terminal.Event.Key { code: 122u32, mods: 0u8, kind: terminal.KEY_PRESS })
+        assert a_insp == tui.Action.Redraw && st.show_inspector
+        let a_ix = handle_tui_event(mut st, terminal.Event.Key { code: 120u32, mods: 0u8, kind: terminal.KEY_PRESS })
+        assert a_ix == tui.Action.Quit
+        match st.outcome {
+            TuiOutcome.Edit { cmd } => assert cmd == "git log",
+            _ => assert false,
+        }
+    }
+}
+
+// ---------- Wave 1 Track A: Frecency (smart_sort), search.shells & Daemon Live Search Fallback ----------
+
+test "cli_tui: Wave 1A frecency smart_sort multipliers, search.shells & tui_search_via_daemon fallback" {
+    provide { std.sys.Host, DaemonNative, SqliteNative, SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+
+        // 1. Pure compute_frecency_bonus verification
+        let b_recent_1 = compute_frecency_bonus(1u64, 60i64, 1.0, 1.0, 1.0)
+        let b_old_1 = compute_frecency_bonus(1u64, 40i64 * 86400i64, 1.0, 1.0, 1.0)
+        let b_old_50 = compute_frecency_bonus(50u64, 40i64 * 86400i64, 1.0, 1.0, 1.0)
+        assert b_recent_1 == 100i64
+        assert b_old_1 == 5i64
+        assert b_old_50 > b_old_1
+        // Zero frecency multiplier yields 0 bonus
+        assert compute_frecency_bonus(100u64, 0i64, 1.0, 1.0, 0.0) == 0i64
+        // Frequency-weighted multiplier boosts frequent command above a once-run command
+        let b_freq_heavy = compute_frecency_bonus(100u64, 10i64 * 3600i64, 0.5, 3.0, 1.0)
+        let b_rec_only = compute_frecency_bonus(1u64, 60i64, 0.5, 3.0, 1.0)
+        assert b_freq_heavy > b_rec_only
+
+        // 2. SearchEngine smart_sort with real SQLite frequency counts
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-fr")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = "${std.r#test.TempDir.path(td)}/history.db"
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db(db_path, false)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { assert false; return }
+        defer db.close()
+
+        let now_ns: i64 = 1_750_000_000_000_000_000i64
+        let sec: i64 = 1_000_000_000i64
+        // Save `git status` 15 times (2 hours ago -> recency=90, freq=ln(15)*20~54)
+        for i in 0u64..15u64 {
+            let _ = try {
+                history_save(db, HistoryEntry {
+                    id: "gs_${i}", timestamp: now_ns - (7200i64 + i.to_i64() * 10i64) * sec,
+                    duration: 10i64, exit: 0i64, command: "git status",
+                    cwd: "/p", session: "s1", hostname: "h:u",
+                    deleted_at: .None, author: .Some("u"), intent: .None, shell: .Some("zsh"), author_kind: .None,
+                })?
+            } catch { _ => assert false }
+        }
+        // Save `git stash` ONCE (30 seconds ago -> recency=100, freq=0)
+        let _ = try {
+            history_save(db, HistoryEntry {
+                id: "gt_1", timestamp: now_ns - 30i64 * sec,
+                duration: 10i64, exit: 0i64, command: "git stash",
+                cwd: "/p", session: "s1", hostname: "h:u",
+                deleted_at: .None, author: .Some("u"), intent: .None, shell: .Some("bash"), author_kind: .None,
+            })?
+        } catch { _ => assert false }
+        // Save an untagged (NULL shell) row
+        let _ = try {
+            history_save(db, HistoryEntry {
+                id: "gn_1", timestamp: now_ns - 600i64 * sec,
+                duration: 10i64, exit: 0i64, command: "git diff",
+                cwd: "/p", session: "s1", hostname: "h:u",
+                deleted_at: .None, author: .Some("u"), intent: .None, shell: .None, author_kind: .None,
+            })?
+        } catch { _ => assert false }
+
+        let tbl = try { history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, true, 0u64)? } catch { _ => HistoryTable.empty() }
+        assert tbl.rows == 3u64
+
+        // Without smart_sort: empty query returns newest first (`git stash`)
+        let eng_plain = SearchEngine.new()
+        let h_plain = eng_plain.search_table(tbl, "", SearchMode.Fuzzy, FilterMode.Global, "", "", "", "", 10u64)
+        assert tbl.cmd_str(h_plain[0].row) == "git stash"
+
+        // With smart_sort=true + DB frequency counts: `git status` (90+54=144) outranks `git stash` (100+0=100)!
+        let eng_smart = SearchEngine.new()
+        eng_smart.configure_frecency(true, 1.0, 1.0, 1.0, now_ns)
+        eng_smart.load_command_counts_from_db(db)
+        let h_smart = eng_smart.search_table(tbl, "", SearchMode.Fuzzy, FilterMode.Global, "", "", "", "", 10u64)
+        assert tbl.cmd_str(h_smart[0].row) == "git status"
+        // Also holds on non-empty query `"git st"`
+        let h_smart_q = eng_smart.search_table(tbl, "git st", SearchMode.Fuzzy, FilterMode.Global, "", "", "", "", 10u64)
+        assert h_smart_q.len() == 2u64
+        assert tbl.cmd_str(h_smart_q[0].row) == "git status"
+
+        // 3. resolve_search_shells + SQL filtering
+        let empty_in: Vec<str> = []
+        assert resolve_search_shells(empty_in.view_of(), .Some("zsh")).len() == 0u64
+        assert resolve_search_shells(["all"], .Some("zsh")).len() == 0u64
+        assert resolve_search_shells(["zsh", "all"], .Some("zsh")).len() == 0u64
+        assert resolve_search_shells(["auto"], .None).len() == 0u64
+        let sh_auto = resolve_search_shells(["auto"], .Some("zsh"))
+        assert sh_auto.len() == 2u64 && sh_auto[0] == "zsh" && sh_auto[1] == ""
+        let f_auto = SearchSqlFilter.empty()
+        f_auto.shells = sh_auto
+        let tbl_auto = try { history_load_filtered(db, f_auto, 0u64)? } catch { _ => HistoryTable.empty() }
+        // Keeps zsh (`git status`) + NULL shell (`git diff`), excludes bash (`git stash`)!
+        assert tbl_auto.rows == 2u64
+
+        let f_bash = SearchSqlFilter.empty()
+        f_bash.shells = resolve_search_shells(["bash"], .Some("zsh"))
+        let tbl_bash = try { history_load_filtered(db, f_bash, 0u64)? } catch { _ => HistoryTable.empty() }
+        assert tbl_bash.rows == 1u64 && tbl_bash.cmd_str(0u64) == "git stash"
+
+        // 4. tui_search_via_daemon graceful fallback when daemon is disabled or socket is absent
+        let dcfg = Config.default()
+        dcfg.daemon_enabled = false
+        assert tui_search_via_daemon(dcfg, "git", FilterMode.Global, SearchMode.Fuzzy, "h:u", "s1", "/p", 20u64).is_none()
+        dcfg.daemon_enabled = true
+        dcfg.daemon_socket_path = "${std.r#test.TempDir.path(td)}/missing-daemon.sock"
+        assert tui_search_via_daemon(dcfg, "git", FilterMode.Global, SearchMode.DaemonFuzzy, "h:u", "s1", "/p", 20u64).is_none()
+        assert tui_search_via_daemon_table(dcfg, tbl, "git", FilterMode.Global, SearchMode.DaemonFuzzy, "h:u", "s1", "/p", 20u64).is_none()
+    }
+}
+

@@ -193,13 +193,277 @@ priv fn bytes_contains_smart(hay: [u8], needle: [u8], sensitive: bool) -> Option
     .None
 }
 
+/// Pure-Blood IEEE-754 natural logarithm `ln(x)` for positive `x` (returns `0.0` for `x <= 1.0`).
+/// Accurate to ~1e-11 via power-of-two range reduction and area-hyperbolic series.
+priv fn ln_f64_pos(x: f64) -> f64 {
+    if x <= 1.0 { return 0.0 }
+    let m = x
+    let k: i64 = 0i64
+    while m >= 1.5 {
+        m = m * 0.5
+        k += 1i64
+    }
+    while m < 0.75 {
+        m = m * 2.0
+        k -= 1i64
+    }
+    let y = (m - 1.0) / (m + 1.0)
+    let y2 = y * y
+    let term = y
+    let sum = term
+    term = term * y2
+    sum = sum + term / 3.0
+    term = term * y2
+    sum = sum + term / 5.0
+    term = term * y2
+    sum = sum + term / 7.0
+    term = term * y2
+    sum = sum + term / 9.0
+    term = term * y2
+    sum = sum + term / 11.0
+    (k.to_f64() * 0.6931471805599453) + (2.0 * sum)
+}
+
+/// Computes Atuin 18.24.5 frecency bonus score from execution frequency (`count`) and age in seconds (`age_secs`),
+/// weighted by `[search]` `recency_score_multiplier`, `frequency_score_multiplier`, and `frecency_score_multiplier`.
+pub fn compute_frecency_bonus(
+    count: u64,
+    age_secs: i64,
+    recency_mult: f64,
+    freq_mult: f64,
+    frecency_mult: f64,
+) -> i64 {
+    let clamped_age = if age_secs < 0i64 { 0i64 } else { age_secs }
+    let age_hours = clamped_age / 3600i64
+    let recency_score: f64 = if age_hours <= 0i64 {
+        100.0
+    } else if age_hours <= 6i64 {
+        90.0
+    } else if age_hours <= 24i64 {
+        70.0
+    } else if age_hours <= 72i64 {
+        50.0
+    } else if age_hours <= 168i64 {
+        30.0
+    } else if age_hours <= 720i64 {
+        15.0
+    } else {
+        5.0
+    }
+    let eff_count = if count < 1u64 { 1u64 } else { count }
+    let raw_freq = ln_f64_pos(eff_count.to_f64()) * 20.0
+    let freq_score: f64 = if raw_freq > 100.0 { 100.0 } else { raw_freq }
+
+    let rm = if recency_mult > 0.0 { recency_mult } else { 0.0 }
+    let fm = if freq_mult > 0.0 { freq_mult } else { 0.0 }
+    let frm = if frecency_mult > 0.0 { frecency_mult } else { 0.0 }
+    let combined = (recency_score * rm + freq_score * fm) * frm
+    if combined <= 0.0 { return 0i64 }
+    (combined + 0.5).to_i64()
+}
+
+/// Resolves `[search] shells` config into an effective SQL shell filter list.
+/// - Empty or containing `"all"` -> returns `[]` (all shells, no filter).
+/// - Containing `"auto"` -> expands to `[current_shell, ""]` (current shell + unknown/NULL rows)
+///   when `current_shell` is non-empty, or returns `[]` (no filter) if `current_shell` is unset.
+/// - Explicit shell names (e.g. `["zsh", "bash"]`) -> returns deduplicated filter list.
+pub fn resolve_search_shells(configured: [str], current_shell: Option<str>) -> Vec<str> {
+    if configured.len() == 0u64 { return [] }
+    for i in 0u64..configured.len() {
+        let s = configured[i].trim()
+        if s == "all" || s == "ALL" { return [] }
+    }
+    let out: Vec<str> = []
+    for i in 0u64..configured.len() {
+        let s = configured[i].trim()
+        if s == "auto" || s == "AUTO" {
+            match current_shell {
+                .Some(cur) => {
+                    let ct = cur.trim()
+                    if ct.len() == 0u64 { return [] }
+                    let has_cur = false
+                    let has_empty = false
+                    for j in 0u64..out.len() {
+                        if out[j] == ct { has_cur = true }
+                        if out[j].len() == 0u64 { has_empty = true }
+                    }
+                    if !has_cur { out.push(ct.clone()) }
+                    if !has_empty { out.push("") }
+                },
+                .None => return [],
+            }
+        } else {
+            let dup = false
+            for j in 0u64..out.len() {
+                if out[j] == s { dup = true; break }
+            }
+            if !dup { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
 /// Reusable search scratchpad so interactive TUI keystrokes allocate almost zero memory.
 pub struct SearchEngine {
     pub matcher: fuzzy.Matcher,
+    pub smart_sort: bool = false,
+    pub recency_mult: f64 = 1.0,
+    pub frequency_mult: f64 = 1.0,
+    pub frecency_mult: f64 = 1.0,
+    pub now_ns: i64 = 0i64,
+    pub cmd_counts: Map<str, u64>,
 }
 
 pub fn SearchEngine.new() -> SearchEngine {
-    SearchEngine { matcher: fuzzy.Matcher.new(fuzzy.CaseMode.Smart) }
+    SearchEngine {
+        matcher: fuzzy.Matcher.new(fuzzy.CaseMode.Smart),
+        smart_sort: false,
+        recency_mult: 1.0,
+        frequency_mult: 1.0,
+        frecency_mult: 1.0,
+        now_ns: 0i64,
+        cmd_counts: Map.new<str, u64>(),
+    }
+}
+
+pub fn SearchEngine.configure_frecency(
+    mut eng: SearchEngine,
+    smart_sort: bool,
+    recency_mult: f64,
+    frequency_mult: f64,
+    frecency_mult: f64,
+    now_ns: i64,
+) {
+    eng.smart_sort = smart_sort
+    eng.recency_mult = recency_mult
+    eng.frequency_mult = frequency_mult
+    eng.frecency_mult = frecency_mult
+    eng.now_ns = now_ns
+}
+
+pub fn SearchEngine.configure_from_config(mut eng: SearchEngine, cfg: Config, now_ns: i64) {
+    eng.configure_frecency(
+        cfg.smart_sort,
+        cfg.search_recency_score_multiplier,
+        cfg.search_frequency_score_multiplier,
+        cfg.search_frecency_score_multiplier,
+        now_ns,
+    )
+}
+
+pub fn SearchEngine.set_command_count(mut eng: SearchEngine, cmd: str, count: u64) {
+    eng.cmd_counts.insert(cmd.clone(), count)
+}
+
+/// Populates per-command frequency counts from all rows in `table`.
+pub fn SearchEngine.index_command_counts_from_table(mut eng: SearchEngine, table: HistoryTable) {
+    let counts = Map.new<str, u64>()
+    for i in 0u64..table.rows {
+        let c = table.cmd_str(i)
+        let prev = counts.lookup(c) ?? 0u64
+        counts.insert(move c, prev + 1u64)
+    }
+    eng.cmd_counts = counts
+}
+
+/// Loads true per-command frequency counts from SQLite (`GROUP BY command`),
+/// preserving real frequency counts even when `HistoryTable` is loaded with `dedup = true`.
+pub fn SearchEngine.load_command_counts_from_db(mut eng: SearchEngine, db: SqliteDb) needs { SqliteNative } {
+    let counts = Map.new<str, u64>()
+    let stmt_opt: Option<SqliteStmt> = try {
+        .Some(db.prepare("SELECT command, COUNT(*) FROM history WHERE deleted_at IS NULL GROUP BY command")?)
+    } catch { _ => .None }
+    let .Some(stmt) = stmt_opt else { return }
+    defer stmt.finalize()
+    while true {
+        let has_row = try { stmt.step()? } catch { _ => false }
+        if !has_row { break }
+        let cmd = stmt.col_text(0i32)
+        let cnt = stmt.col_i64(1i32)
+        if cnt > 0i64 {
+            counts.insert(move cmd, cnt.to_u64())
+        }
+    }
+    eng.cmd_counts = counts
+}
+
+/// Queries the running daemon search RPC for interactive TUI live search.
+/// Returns `.None` cleanly whenever daemon search is disabled, unreachable, or unimplemented
+/// so callers seamlessly fall back to the local in-memory `SearchEngine` with zero crash/latency penalty.
+pub fn tui_search_via_daemon(
+    cfg: Config,
+    query: str,
+    filter_mode: FilterMode,
+    search_mode: SearchMode,
+    host: str,
+    session: str,
+    cwd: str,
+    limit: u64,
+) -> Option<Vec<SearchHit>> needs { DaemonNative, std.sys.Env, std.sys.Fs } {
+    if !cfg.daemon_enabled && search_mode != SearchMode.DaemonFuzzy {
+        return .None
+    }
+    let dhits_opt = daemon_try_search(
+        cfg,
+        query,
+        search_mode_name(search_mode),
+        filter_mode_name(filter_mode),
+        host,
+        session,
+        cwd,
+        limit,
+    )
+    let .Some(dhits) = dhits_opt else { return .None }
+    let n = dhits.len()
+    let out: Vec<SearchHit> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push(SearchHit { row: i, score: (n - i).to_i64() })
+    }
+    .Some(out)
+}
+
+/// Queries the running daemon search RPC and maps returned hit IDs onto row indices of `table`.
+/// Returns `.None` whenever daemon is disabled/unreachable or returns rows absent from `table`.
+pub fn tui_search_via_daemon_table(
+    cfg: Config,
+    table: HistoryTable,
+    query: str,
+    filter_mode: FilterMode,
+    search_mode: SearchMode,
+    host: str,
+    session: str,
+    cwd: str,
+    limit: u64,
+) -> Option<Vec<SearchHit>> needs { DaemonNative, std.sys.Env, std.sys.Fs } {
+    if !cfg.daemon_enabled && search_mode != SearchMode.DaemonFuzzy {
+        return .None
+    }
+    let dhits_opt = daemon_try_search(
+        cfg,
+        query,
+        search_mode_name(search_mode),
+        filter_mode_name(filter_mode),
+        host,
+        session,
+        cwd,
+        limit,
+    )
+    let .Some(dhits) = dhits_opt else { return .None }
+    let id_to_row = Map.new<str, u64>()
+    for r in 0u64..table.rows {
+        id_to_row.insert(table.id_str(r), r)
+    }
+    let n = dhits.len()
+    let out: Vec<SearchHit> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        if id_to_row.lookup(dhits[i].id) is .Some(row_idx) {
+            out.push(SearchHit { row: row_idx, score: (n - i).to_i64() })
+        }
+    }
+    if n > 0u64 && out.len() == 0u64 {
+        return .None
+    }
+    .Some(out)
 }
 
 priv fn is_fuzzy_like(m: SearchMode) -> bool {
@@ -1168,7 +1432,31 @@ pub fn SearchEngine.search_table(
     let single_needle: [u8] = if single_fuzzy_fast { groups[0].tokens[0].text } else { qb }
     let prefix_simple = mode == SearchMode.Prefix && !query_has_prefix_operators(groups.view_of())
 
-    let use_topk = has_query && limit > 0u64 && fuzzy_mode
+    let use_smart = eng.smart_sort
+    let eff_now_ns: i64 = if eng.now_ns > 0i64 {
+        eng.now_ns
+    } else if use_smart && nrows > 0u64 {
+        let max_ts = table.timestamp(0u64)
+        for r in 1u64..nrows {
+            let ts = table.timestamp(r)
+            if ts > max_ts { max_ts = ts }
+        }
+        max_ts
+    } else {
+        0i64
+    }
+    let use_eng_counts = use_smart && eng.cmd_counts.len() > 0u64
+    let auto_counts = Map.new<str, u64>()
+    if use_smart && !use_eng_counts {
+        for r in 0u64..nrows {
+            let c = table.cmd_str(r)
+            let prev = auto_counts.lookup(c) ?? 0u64
+            auto_counts.insert(move c, prev + 1u64)
+        }
+    }
+
+    let need_sort = use_smart || (has_query && fuzzy_mode)
+    let use_topk = limit > 0u64 && need_sort
     let init_cap = if limit > 0u64 && limit < 4096u64 { limit } else { 256u64 }
     let hits: Vec<SearchHit> = Vec.with_capacity(init_cap)
     let session_start_ts: i64 = if filter_mode == FilterMode.SessionPreload {
@@ -1214,10 +1502,33 @@ pub fn SearchEngine.search_table(
         }
         if !scope_ok { continue }
 
-        // 2. Empty query: already ordered by timestamp DESC!
+        // 2. Empty query: already ordered by timestamp DESC unless smart_sort is enabled
         if !has_query {
-            hits.push(SearchHit { row: i, score: 0i64 })
-            if limit > 0u64 && hits.len() >= limit { break }
+            if !use_smart {
+                hits.push(SearchHit { row: i, score: 0i64 })
+                if limit > 0u64 && hits.len() >= limit { break }
+                continue
+            }
+            let cmd_s = table.cmd_str(i)
+            let cnt = if use_eng_counts {
+                eng.cmd_counts.lookup(cmd_s) ?? 1u64
+            } else {
+                auto_counts.lookup(cmd_s) ?? 1u64
+            }
+            let age_secs = (eff_now_ns - table.timestamp(i)) / 1_000_000_000i64
+            let fscore = compute_frecency_bonus(cnt, age_secs, eng.recency_mult, eng.frequency_mult, eng.frecency_mult)
+            if !use_topk {
+                hits.push(SearchHit { row: i, score: fscore })
+            } else {
+                let h = SearchHit { row: i, score: fscore }
+                if hits.len() < limit {
+                    hits.push(h)
+                    sift_up_worst(mut hits, hits.len() - 1u64)
+                } else if hit_better(h, hits[0]) {
+                    hits[0] = h
+                    sift_down_worst(mut hits, 0u64)
+                }
+            }
             continue
         }
 
@@ -1231,15 +1542,27 @@ pub fn SearchEngine.search_table(
         }
 
         let .Some(raw_score) = score_opt else { continue }
-        let final_score = if fuzzy_mode {
+        let base_score = if fuzzy_mode {
             rank_fuzzy_score(raw_score, cmd, single_needle, sensitive, single_fuzzy_fast)
         } else {
             raw_score
         }
+        let final_score = if use_smart {
+            let cmd_s = table.cmd_str(i)
+            let cnt = if use_eng_counts {
+                eng.cmd_counts.lookup(cmd_s) ?? 1u64
+            } else {
+                auto_counts.lookup(cmd_s) ?? 1u64
+            }
+            let age_secs = (eff_now_ns - table.timestamp(i)) / 1_000_000_000i64
+            base_score + compute_frecency_bonus(cnt, age_secs, eng.recency_mult, eng.frequency_mult, eng.frecency_mult)
+        } else {
+            base_score
+        }
 
         if !use_topk {
             hits.push(SearchHit { row: i, score: final_score })
-            if (mode == SearchMode.Prefix || mode == SearchMode.Fulltext) && limit > 0u64 && hits.len() >= limit {
+            if !need_sort && (mode == SearchMode.Prefix || mode == SearchMode.Fulltext) && limit > 0u64 && hits.len() >= limit {
                 break
             }
         } else {
@@ -1254,7 +1577,7 @@ pub fn SearchEngine.search_table(
         }
     }
 
-    if has_query && fuzzy_mode {
+    if need_sort {
         hits.sort_by({ a, b =>
             if a.score > b.score { std.Ordering.Less }
             else if a.score < b.score { std.Ordering.Greater }
@@ -1629,6 +1952,7 @@ pub struct ParsedSearchArgs {
     pub shell_up_key_binding: bool,
     pub inline_height_override: Option<u64>,
     pub keymap_mode: KeymapMode,
+    pub keymap_mode_explicit: bool = false,
     pub enter_accept: bool,
     pub query: str,
 }
@@ -1656,6 +1980,7 @@ pub fn parse_search_cli_args(cfg: Config, args: [str], now_ns: i64) -> ParsedSea
     let shell_up_key_binding = false
     let inline_height_override: Option<u64> = .None
     let keymap_mode = parse_keymap_mode(cfg.keymap_mode)
+    let keymap_mode_explicit = false
     let query_parts: Vec<str> = []
     let before_raw: Option<str> = .None
     let after_raw: Option<str> = .None
@@ -1831,11 +2156,13 @@ pub fn parse_search_cli_args(cfg: Config, args: [str], now_ns: i64) -> ParsedSea
             }
             if a == "--keymap-mode" && i + 1u64 < args.len() {
                 keymap_mode = parse_keymap_mode(args[i + 1u64])
+                keymap_mode_explicit = true
                 i += 2u64
                 continue
             }
             if a.starts_with("--keymap-mode=") {
                 keymap_mode = parse_keymap_mode(a[14..a.len()])
+                keymap_mode_explicit = true
                 i += 1u64
                 continue
             }
@@ -1926,6 +2253,7 @@ pub fn parse_search_cli_args(cfg: Config, args: [str], now_ns: i64) -> ParsedSea
         shell_up_key_binding,
         inline_height_override,
         keymap_mode,
+        keymap_mode_explicit,
         enter_accept: cfg.enter_accept,
         query,
     }
@@ -1940,6 +2268,17 @@ pub fn cmd_search_entry(cfg: Config, args: [str]) -> u8 needs {
     let now_ns = sys_wall_time_ns()
     let parsed = parse_search_cli_args(cfg, args, now_ns)
     let flt = parsed.filter
+    // Apply `[search].shells` config when CLI `--shell` was not explicitly provided
+    if flt.shells.len() == 0u64 && cfg.search_shells.len() > 0u64 {
+        let cur_sh = std.sys.Env.var("ATUIN_SHELL")
+        flt.shells = resolve_search_shells(cfg.search_shells.view_of(), cur_sh)
+    }
+    let eff_keymap_mode = if parsed.keymap_mode_explicit {
+        parsed.keymap_mode
+    } else {
+        let shell_km = std.sys.Env.var("ATUIN_SHELL_KEYMAP") ?? ""
+        resolve_keymap_mode(cfg, shell_km)
+    }
     let query = if parsed.query.len() > 0u64 {
         parsed.query.clone()
     } else if parsed.interactive {
@@ -1962,7 +2301,7 @@ pub fn cmd_search_entry(cfg: Config, args: [str]) -> u8 needs {
             flt.session_opt ?? cur_sess,
             flt.cwd_opt ?? cur_cwd,
             flt,
-            parsed.keymap_mode,
+            eff_keymap_mode,
             parsed.inline_height_override,
             parsed.enter_accept,
         )
@@ -2077,6 +2416,10 @@ pub fn cmd_search_entry(cfg: Config, args: [str]) -> u8 needs {
 
     let ws_root = if parsed.filter_mode == FilterMode.Workspace { find_workspace_root(cur_cwd) ?? "" } else { "" }
     let eng = SearchEngine.new()
+    eng.configure_from_config(cfg, now_ns)
+    if cfg.smart_sort {
+        eng.load_command_counts_from_db(db)
+    }
     // Fetch enough rows to honor offset + limit
     let fetch_limit: u64 = if parsed.limit > 0u64 { parsed.limit + parsed.offset } else { 0u64 }
     let all_hits = eng.search_table(

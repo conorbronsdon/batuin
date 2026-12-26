@@ -28,6 +28,7 @@ jobs:
             libsqlite3-dev \
             libsodium-dev \
             libssl-dev \
+            libzstd-dev \
             pkg-config \
             python3
 

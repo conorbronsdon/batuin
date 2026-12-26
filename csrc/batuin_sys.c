@@ -9,6 +9,8 @@
 #include <regex.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
+#include <signal.h>
 
 int64_t batuin_sys_wall_time_ns(void) {
     struct timespec ts;
@@ -160,4 +162,138 @@ int32_t batuin_sys_write_tty(const uint8_t *data, size_t len) {
     }
     close(fd);
     return 0;
+}
+
+static int run_pipe_stdin_cmd(char *const argv[], const uint8_t *data, size_t len) {
+    int pipefd[2];
+    if (pipe(pipefd) != 0) return -1;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        close(pipefd[1]);
+        dup2(pipefd[0], STDIN_FILENO);
+        close(pipefd[0]);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) {
+            dup2(devnull, STDOUT_FILENO);
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        execvp(argv[0], argv);
+        _exit(127);
+    }
+
+    close(pipefd[0]);
+    struct sigaction sa_ign, sa_old;
+    memset(&sa_ign, 0, sizeof(sa_ign));
+    sa_ign.sa_handler = SIG_IGN;
+    int sig_ok = (sigaction(SIGPIPE, &sa_ign, &sa_old) == 0);
+
+    size_t off = 0;
+    int write_err = 0;
+    while (off < len) {
+        ssize_t w = write(pipefd[1], data + off, len - off);
+        if (w <= 0) {
+            write_err = 1;
+            break;
+        }
+        off += (size_t)w;
+    }
+    close(pipefd[1]);
+    if (sig_ok) sigaction(SIGPIPE, &sa_old, NULL);
+
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) return -1;
+    if (write_err) return -1;
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return 0;
+    return -1;
+}
+
+/*
+ * Copies UTF-8 text to the native OS clipboard via wl-copy / xclip / xsel / pbcopy.
+ * Returns 0 on success, -1 if no native clipboard tool succeeded.
+ */
+int32_t batuin_sys_copy_clipboard(const uint8_t *data, size_t len) {
+    if (len > 0 && !data) return -1;
+#ifdef __APPLE__
+    {
+        char *argv_pb[] = { "pbcopy", NULL };
+        if (run_pipe_stdin_cmd(argv_pb, data, len) == 0) return 0;
+    }
+#else
+    const char *wl = getenv("WAYLAND_DISPLAY");
+    if (wl && wl[0]) {
+        char *argv_wl[] = { "wl-copy", NULL };
+        if (run_pipe_stdin_cmd(argv_wl, data, len) == 0) return 0;
+    }
+    const char *disp = getenv("DISPLAY");
+    if (disp && disp[0]) {
+        char *argv_xclip[] = { "xclip", "-selection", "clipboard", NULL };
+        if (run_pipe_stdin_cmd(argv_xclip, data, len) == 0) return 0;
+        char *argv_xsel[] = { "xsel", "--clipboard", "--input", NULL };
+        if (run_pipe_stdin_cmd(argv_xsel, data, len) == 0) return 0;
+    }
+#endif
+    return -1;
+}
+
+/*
+ * Best-effort non-blocking browser opener matching Atuin hub.rs:
+ * Skips when SSH_CONNECTION or SSH_TTY is set, or when no GUI display is present on Linux.
+ * Returns 1 if spawned, 0 if skipped/failed.
+ */
+int32_t batuin_sys_open_browser(const uint8_t *url, size_t url_len) {
+    if (!url || url_len == 0) return 0;
+    const char *ssh_conn = getenv("SSH_CONNECTION");
+    const char *ssh_tty = getenv("SSH_TTY");
+    if ((ssh_conn && ssh_conn[0]) || (ssh_tty && ssh_tty[0])) return 0;
+
+    const char *prog = NULL;
+#ifdef __APPLE__
+    prog = "open";
+#else
+    const char *disp = getenv("DISPLAY");
+    const char *wl = getenv("WAYLAND_DISPLAY");
+    if ((disp && disp[0]) || (wl && wl[0])) {
+        prog = "xdg-open";
+    }
+#endif
+    if (!prog) return 0;
+
+    char *u = (char *)malloc(url_len + 1);
+    if (!u) return 0;
+    memcpy(u, url, url_len);
+    u[url_len] = '\0';
+
+    /* Double-fork so the launcher never lingers as a zombie while polling Hub auth. */
+    pid_t pid = fork();
+    if (pid < 0) {
+        free(u);
+        return 0;
+    }
+    if (pid == 0) {
+        pid_t pid2 = fork();
+        if (pid2 == 0) {
+            int devnull = open("/dev/null", O_RDWR);
+            if (devnull >= 0) {
+                dup2(devnull, STDIN_FILENO);
+                dup2(devnull, STDOUT_FILENO);
+                dup2(devnull, STDERR_FILENO);
+                close(devnull);
+            }
+            char *argv[] = { (char *)prog, u, NULL };
+            execvp(prog, argv);
+            _exit(127);
+        }
+        _exit(0);
+    }
+    int status = 0;
+    (void)waitpid(pid, &status, 0);
+    free(u);
+    return 1;
 }

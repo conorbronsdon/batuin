@@ -44,9 +44,9 @@ Measured on Linux `x86_64` against a real `67.4 MiB` / `126,418`-row `history.db
 
 | Status | Subsystems & Details |
 | --- | --- |
-| **Solid / Interoperable** | `history.db` schema; `records.db` PASETO v4.local + PASERK PIE + Sync v1/v2 (self-hosted); interactive `Ctrl+R` search & query operators (`r/regex/`, `\|`, `^`, `$`, `'`, `!`); 12 shell importers; 6 shell `init` scripts; `kv`; `stats` (with `command_chaining`); `wrapped`; `update`; basic `mcp` tools; `output` capture with secret redaction & bounds. |
-| **Simplified / Partial** | `daemon` (core `history.proto` + HPACK Huffman wired, 7 RPCs vs. Atuin's full 4-service daemon & systemd/launchd); `scripts` (`{{ var }}` + `default()`, not full `minijinja`); `threads`/`resume` (manual import/push/picker, no live file watcher or thread sync); `hook` (Claude Code only); `ai` (single-shot OpenAI-compatible command generator, not Atuin's full multi-turn tool-calling agent); `output`/`pty-proxy` (SQLite+FTS5 with ANSI stripping & secret redaction, not `vt100`+`fjall`); `config.toml` (core runtime keys wired; theme/tmux/custom-keymap keys parsed for compatibility with clear warnings in `config get`/`set`/`print` and `doctor`). |
-| **Not Implemented** | Atuin Hub OAuth (`hub.atuin.sh`); Tree-sitter syntax highlighting; custom TOML themes; custom `[keymap]` rules; mouse support; native OS clipboard (`arboard` — uses OSC-52); Windows builds. |
+| **Solid / Interoperable** | `history.db` schema; `records.db` PASETO v4.local + PASERK PIE + Sync v1/v2 (self-hosted + Atuin Hub OAuth/Bearer + zstd Packfiles + `ai-session` record sync); interactive `Ctrl+R` search & query operators (`r/regex/`, `\|`, `^`, `$`, `'`, `!`), Frecency (`smart_sort`), custom TOML themes, mouse support, native OS clipboard (`wl-copy`/`xclip`/`xsel`/`pbcopy` + OSC-52), `ui.columns`, `preview.strategy`, `[tmux]` popups, custom `[keymap.*]`; 12 shell importers; 6 shell `init` scripts; `kv`; `stats` (with `command_chaining`); `wrapped`; `update`; basic `mcp` tools; `output` capture with secret redaction & bounds. |
+| **Simplified / Partial** | `daemon` (core `history.proto` + HPACK Huffman wired, 7 RPCs vs. Atuin's full 4-service daemon & systemd/launchd); `scripts` (`{{ var }}` + `default()`, not full `minijinja`); `threads`/`resume` (manual import/push/picker + `ai-session` record sync/rebuild, no live file watcher yet); `hook` (Claude Code only); `ai` (single-shot OpenAI-compatible command generator, not Atuin's full multi-turn tool-calling agent); `output`/`pty-proxy` (SQLite+FTS5 with ANSI stripping & secret redaction, not `vt100`+`fjall`); `config.toml` (core/TUI/theme/tmux/keymap keys wired; remaining daemon/threads/pty-proxy keys parsed for compatibility with clear warnings in `config get`/`set`/`print` and `doctor`). |
+| **Not Implemented** | Tree-sitter syntax highlighting (uses lightweight lexer-based syntax highlighting); Windows builds. |
 
 ## Quick Install (Prebuilt Binary)
 
@@ -64,7 +64,7 @@ batuin --version
 ### Prerequisites
 
 - Blood compiler (`blood 0.0.22+`) + `clang` (16+) & `lld`
-- System C libraries: `libsqlite3`, `libsodium`, `libssl`, `libcrypto`
+- System C libraries: `libsqlite3`, `libsodium`, `libssl`, `libcrypto`, `libzstd`
 
 ### Build & Test
 
@@ -82,7 +82,7 @@ blood test --show-output
 ## Supported Commands
 
 - **Core**:
-  - `batuin search [-i|--interactive] [--cmd-only] [-r|--reverse] [--limit N] [--offset N] [--search-mode fuzzy|prefix|fulltext|skim|daemon-fuzzy] [--filter-mode global|host|session|directory|workspace] [--cwd ...] [--exclude-cwd ...] [-e|--exit N] [--exclude-exit N] [--author ...] [--shell ...] [--before ...] [--after ...] [--human] [--tz ...] [--keymap-mode emacs|vim-normal|vim-insert] [--inline-height N] [--include-duplicates] [--delete|--delete-it-all]` (TUI supports matched-character highlighting, Vim/Emacs keymaps, `Alt+1..9` quick-select, `Ctrl+O` inspector, `Ctrl+Y` OSC-52 clipboard copy)
+  - `batuin search [-i|--interactive] [--cmd-only] [-r|--reverse] [--limit N] [--offset N] [--search-mode fuzzy|prefix|fulltext|skim|daemon-fuzzy] [--filter-mode global|host|session|directory|workspace] [--cwd ...] [--exclude-cwd ...] [-e|--exit N] [--exclude-exit N] [--author ...] [--shell ...] [--before ...] [--after ...] [--human] [--tz ...] [--keymap-mode emacs|vim-normal|vim-insert|auto] [--inline-height N] [--include-duplicates] [--delete|--delete-it-all]` (TUI supports custom TOML themes, mouse wheel/click/double-click, `ui.columns`, `preview.strategy`, `[tmux]` popups, custom `[keymap.*]`, Frecency `smart_sort`, matched-character highlighting, `Alt+1..9` quick-select, `Ctrl+O` inspector, `Ctrl+Y` native OS clipboard + OSC-52 fallback)
   - `batuin history start|end|last|list|prune|dedup|init-store|tail` (with POSIX ERE `history_filter`/`cwd_filter` & non-blocking `auto_sync`)
   - `batuin output search|show|list|capture|clean` (local `output.db` with SQLite FTS5 search, ANSI stripping, secret redaction & line-range slicing)
   - `batuin stats [-c N] [-n N] [--filter-mode ...] [PERIOD...]` (supports `command_chaining`, `common_subcommands`, `common_prefix`, `ignored_commands`) & `batuin wrapped [YEAR]`
@@ -91,9 +91,9 @@ blood test --show-output
   - `batuin threads list|show|search|push|tail|import|resume|enable` & `batuin resume [--print] [--in HARNESS] [--fork] [--filter-mode ...]` (manual import/push/picker)
   - `batuin mcp [install [AGENT]]` (JSON-RPC 2.0 stdio server exposing `atuin_history`, `atuin_output`, `atuin_output_search`, `atuin_threads_list`, `atuin_threads_search`, `atuin_threads_read`, `atuin_stats`)
   - `batuin hook [install claude-code | claude-code]` (Claude Code JSON settings merge + PreToolUse/PostToolUse capture)
-- **Sync v1/v2 & Account (self-hosted)**:
-  - `batuin register`, `batuin login`, `batuin logout`, `batuin status`, `batuin sync [--force]`
-  - `batuin account login|register|logout|delete|change-password|link` (flag, env, stdin, and POSIX termios no-echo TTY prompt paths)
+- **Sync v1/v2 & Account (self-hosted & Atuin Hub)**:
+  - `batuin register`, `batuin login [--hub]`, `batuin logout`, `batuin status`, `batuin sync [--force]` (supports Atuin Hub browser/device-code OAuth + `Bearer` tokens, Sync v2 zstd Packfiles, and `ai-session` records)
+  - `batuin account login [--hub]|register|logout|delete|change-password|link` (flag, env, stdin, and POSIX termios no-echo TTY prompt paths)
 - **Synced Data Stores**:
   - `batuin kv set|get|delete|list|rebuild` (`kv.db` + encrypted `records.db`)
   - `batuin store status|rebuild|rekey|compact|purge|verify|push|pull` (`history|kv|dotfiles|scripts|all`, 129B compact binary CEK & PASETO v4)

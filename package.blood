@@ -24,6 +24,7 @@ Package {
             "batuin_tls_*",
             "batuin_sys_*",
             "batuin_daemon_*",
+            "batuin_zstd_*",
         ]
         linux: Link {
             c_sources: [
@@ -32,9 +33,10 @@ Package {
                 "csrc/batuin_openssl.c",
                 "csrc/batuin_sys.c",
                 "csrc/batuin_daemon.c",
+                "csrc/batuin_zstd.c",
             ]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-D_POSIX_C_SOURCE=200809L"]
-            libs: ["sqlite3", "sodium", "ssl", "crypto"]
+            libs: ["sqlite3", "sodium", "ssl", "crypto", "zstd"]
         }
         macos: Link {
             c_sources: [
@@ -43,9 +45,10 @@ Package {
                 "csrc/batuin_openssl.c",
                 "csrc/batuin_sys.c",
                 "csrc/batuin_daemon.c",
+                "csrc/batuin_zstd.c",
             ]
             c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2", "-I/opt/homebrew/include", "-I/usr/local/include"]
-            libs: ["sqlite3", "sodium", "ssl", "crypto"]
+            libs: ["sqlite3", "sodium", "ssl", "crypto", "zstd"]
             ld_flags: ["-L/opt/homebrew/lib", "-L/usr/local/lib"]
         }
     }
