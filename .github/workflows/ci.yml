@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  BLOOD_VERSION: "0.0.22"
+
+jobs:
+  check-test-build:
+    name: Check, Test & Build (Linux x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install native C dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            clang \
+            lld \
+            libsqlite3-dev \
+            libsodium-dev \
+            libssl-dev \
+            pkg-config \
+            python3
+
+      - name: Cache Blood toolchain
+        id: blood-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/blood-${{ env.BLOOD_VERSION }}
+          key: blood-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        if: steps.blood-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME/.local/blood-${BLOOD_VERSION}"
+          curl -fsSL "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz" \
+            | tar -xz -C "$HOME/.local/blood-${BLOOD_VERSION}"
+
+      - name: Add Blood to PATH
+        run: echo "$HOME/.local/blood-${BLOOD_VERSION}" >> "$GITHUB_PATH"
+
+      - name: Verify Blood version
+        run: blood --version
+
+      - name: Fetch locked Blood packages
+        run: blood pkg fetch
+
+      - name: Type-check
+        run: blood check --all-errors
+
+      - name: Run unit and headless TUI tests
+        run: blood test --show-output
+
+      - name: Build release binary and smoke test
+        run: |
+          mkdir -p build
+          blood build batuin.main -o build/batuin
+          ls -lh build/batuin
+          ./build/batuin --version
+          ./build/batuin info

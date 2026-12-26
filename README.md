@@ -16,16 +16,46 @@ Pure **MIT clean-room** reimplementation of the Atuin shell history CLI, interac
   - Zero usage of Blood pre-alpha `std.crypto`, `pkg/tls`, or `pkg/jwt`.
 - **Small & fast**: `4.65 MiB` release binary (**10.8× smaller** than `atuin 18.24.5`'s `50.23 MiB`), `~8.5 MiB` shell-hook RSS (**2.7× lower**), and **<1 ms p50** per-keystroke TUI fuzzy search + frame render on a `67.4 MiB` / 126K-row real history database.
 
-## Prerequisites
+## Benchmarks vs. Atuin 18.24.5
 
-- Blood compiler (`blood 0.0.22+`)
-- System C libraries: `libsqlite3`, `libsodium`, `libssl`, `libcrypto`
+Measured on Linux x86_64 against a real `67.4 MiB` / `126,418`-row `history.db`:
 
-## Build & Test
+| Metric | `atuin 18.24.5` (Rust) | `batuin` (Blood) | Delta |
+| --- | --- | --- | --- |
+| Release binary size | `50.23 MiB` | **`4.65 MiB`** | **10.8× smaller** |
+| Shell-hook RSS | `~22.8 MiB` | **`~8.5 MiB`** | **2.7× lower** |
+| `Ctrl+R` fuzzy TUI p50 | — | **`<1 ms`** | 126K rows, per-keystroke search + render |
+| Config keys (`config.toml`) | 81 | **81 / 81** | 100% schema parity |
+| Shell hooks | 6 | **6 / 6** | zsh, bash, fish, nu, xonsh, pwsh |
+| License | MIT + MPL-2.0 deps | **Pure MIT** | Zero copyleft dependencies |
+| Test suite (`blood test`) | — | **67 / 67 passed** | Unit + headless TUI + Sync/Daemon |
+
+## Quick Install (Prebuilt Binary)
+
+Prebuilt Linux `x86_64` binaries (`glibc >= 2.34`, `libsodium` statically linked; requires system `libsqlite3` and OpenSSL 3) are published on [GitHub Releases](https://github.com/minpeter/batuin/releases):
 
 ```bash
+mkdir -p ~/.local/bin
+curl -fsSL https://github.com/minpeter/batuin/releases/download/v0.1.0/batuin-v0.1.0-linux-x86_64.tar.gz \
+  | tar -xz -C ~/.local/bin batuin
+batuin --version
+```
+
+## Build from Source
+
+### Prerequisites
+
+- Blood compiler (`blood 0.0.22+`) + `clang` (16+) & `lld`
+- System C libraries: `libsqlite3`, `libsodium`, `libssl`, `libcrypto`
+
+### Build & Test
+
+```bash
+# Fetch locked Blood packages
+blood pkg fetch
+
 # Release build
-blood build batuin.main -o build/batuin
+blood build batuin.main -o ~/.local/bin/batuin
 
 # Unit + headless TUI tests
 blood test --show-output
