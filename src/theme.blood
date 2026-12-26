@@ -1,0 +1,692 @@
+/// Atuin 18.24.5-compatible TOML Theme Engine for Batuin TUI.
+/// Supports all 15 `ThemeMeaning` semantic slots, exact fallback chain, built-in themes
+/// (`default`, `(none)`, `autumn`, `marine`, `pumpkin`, `default-powershell`),
+/// custom `${config_dir}/themes/<name>.toml` loading with `parent` inheritance,
+/// cycle & `max_depth` guards, `#RRGGBB` / `@AnsiName` / CSS3 named colors, and `theme.debug`.
+/// Pure MIT clean-room implementation.
+namespace batuin
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ThemeMeaning {
+    AlertInfo,
+    AlertWarn,
+    AlertError,
+    Annotation,
+    Base,
+    Guidance,
+    Important,
+    Title,
+    Muted,
+    SyntaxCommand,
+    SyntaxFlag,
+    SyntaxString,
+    SyntaxVariable,
+    SyntaxOperator,
+    SyntaxComment,
+}
+
+@derive(Copy)
+pub struct ThemeStyle {
+    pub fg: tui.Color,
+    pub bold: bool,
+}
+
+pub fn ThemeStyle.default() -> ThemeStyle {
+    ThemeStyle { fg: tui.Color.default(), bold: false }
+}
+
+pub fn ThemeStyle.fg_only(c: tui.Color) -> ThemeStyle {
+    ThemeStyle { fg: c, bold: false }
+}
+
+pub fn ThemeStyle.fg_bold(c: tui.Color) -> ThemeStyle {
+    ThemeStyle { fg: c, bold: true }
+}
+
+pub struct Theme {
+    pub name: str,
+    pub parent: Option<str>,
+    pub styles: [ThemeStyle; 15],
+    pub present: [bool; 15],
+    pub warnings: Vec<str>,
+}
+
+pub fn theme_meaning_index(m: ThemeMeaning) -> u64 {
+    match m {
+        ThemeMeaning.AlertInfo => 0u64,
+        ThemeMeaning.AlertWarn => 1u64,
+        ThemeMeaning.AlertError => 2u64,
+        ThemeMeaning.Annotation => 3u64,
+        ThemeMeaning.Base => 4u64,
+        ThemeMeaning.Guidance => 5u64,
+        ThemeMeaning.Important => 6u64,
+        ThemeMeaning.Title => 7u64,
+        ThemeMeaning.Muted => 8u64,
+        ThemeMeaning.SyntaxCommand => 9u64,
+        ThemeMeaning.SyntaxFlag => 10u64,
+        ThemeMeaning.SyntaxString => 11u64,
+        ThemeMeaning.SyntaxVariable => 12u64,
+        ThemeMeaning.SyntaxOperator => 13u64,
+        ThemeMeaning.SyntaxComment => 14u64,
+    }
+}
+
+/// Exact Atuin 18.24.5 `MEANING_FALLBACKS` chain:
+/// `Guidance -> AlertInfo`, `Annotation -> AlertInfo`, `Title -> Important`,
+/// `SyntaxComment -> Annotation`, everything else -> `Base`.
+pub fn theme_meaning_fallback(m: ThemeMeaning) -> ThemeMeaning {
+    match m {
+        ThemeMeaning.Guidance => ThemeMeaning.AlertInfo,
+        ThemeMeaning.Annotation => ThemeMeaning.AlertInfo,
+        ThemeMeaning.Title => ThemeMeaning.Important,
+        ThemeMeaning.SyntaxComment => ThemeMeaning.Annotation,
+        _ => ThemeMeaning.Base,
+    }
+}
+
+priv fn theme_ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32u8) } else { out.push_byte(c) }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Normalizes a meaning or color token by lowercasing and stripping `_` / `-`.
+priv fn theme_norm_key(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == '_' || c == '-' || c == ' ' { continue }
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32u8) } else { out.push_byte(c) }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn parse_theme_meaning(key: str) -> Option<ThemeMeaning> {
+    let k = theme_norm_key(key)
+    if k == "alertinfo" { return .Some(ThemeMeaning.AlertInfo) }
+    if k == "alertwarn" { return .Some(ThemeMeaning.AlertWarn) }
+    if k == "alerterror" { return .Some(ThemeMeaning.AlertError) }
+    if k == "annotation" { return .Some(ThemeMeaning.Annotation) }
+    if k == "base" { return .Some(ThemeMeaning.Base) }
+    if k == "guidance" { return .Some(ThemeMeaning.Guidance) }
+    if k == "important" { return .Some(ThemeMeaning.Important) }
+    if k == "title" { return .Some(ThemeMeaning.Title) }
+    if k == "muted" { return .Some(ThemeMeaning.Muted) }
+    if k == "syntaxcommand" { return .Some(ThemeMeaning.SyntaxCommand) }
+    if k == "syntaxflag" { return .Some(ThemeMeaning.SyntaxFlag) }
+    if k == "syntaxstring" { return .Some(ThemeMeaning.SyntaxString) }
+    if k == "syntaxvariable" { return .Some(ThemeMeaning.SyntaxVariable) }
+    if k == "syntaxoperator" { return .Some(ThemeMeaning.SyntaxOperator) }
+    if k == "syntaxcomment" { return .Some(ThemeMeaning.SyntaxComment) }
+    .None
+}
+
+pub fn Theme.closest_meaning(t: Theme, m: ThemeMeaning) -> ThemeMeaning {
+    let cur = m
+    for _step in 0u64..8u64 {
+        let idx = theme_meaning_index(cur)
+        if t.present[idx] { return cur }
+        let fb = theme_meaning_fallback(cur)
+        if fb == cur { break }
+        cur = fb
+    }
+    ThemeMeaning.Base
+}
+
+pub fn Theme.as_style(t: Theme, m: ThemeMeaning) -> ThemeStyle {
+    let resolved = t.closest_meaning(m)
+    t.styles[theme_meaning_index(resolved)]
+}
+
+pub fn Theme.color(t: Theme, m: ThemeMeaning) -> tui.Color {
+    t.as_style(m).fg
+}
+
+pub fn Theme.get_base(t: Theme) -> ThemeStyle { t.as_style(ThemeMeaning.Base) }
+pub fn Theme.get_info(t: Theme) -> ThemeStyle { t.as_style(ThemeMeaning.AlertInfo) }
+pub fn Theme.get_warning(t: Theme) -> ThemeStyle { t.as_style(ThemeMeaning.AlertWarn) }
+pub fn Theme.get_error(t: Theme) -> ThemeStyle { t.as_style(ThemeMeaning.AlertError) }
+
+priv fn theme_set_style(mut t: Theme, m: ThemeMeaning, st: ThemeStyle) {
+    let idx = theme_meaning_index(m)
+    t.styles[idx] = st
+    t.present[idx] = true
+}
+
+priv fn theme_hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(10u8 + (b - 'a')) }
+    if b >= 'A' && b <= 'F' { return .Some(10u8 + (b - 'A')) }
+    .None
+}
+
+priv fn theme_parse_hex_u8(hi: u8, lo: u8) -> Option<u8> {
+    let .Some(h) = theme_hex_nibble(hi) else { return .None }
+    let .Some(l) = theme_hex_nibble(lo) else { return .None }
+    .Some((h << 4u8) | l)
+}
+
+priv fn theme_parse_u8_dec(s: str) -> Option<u8> {
+    let t = s.trim()
+    if t.len() == 0u64 { return .None }
+    let v_opt: Option<u64> = try { .Some(std.num.parse_u64(t)?) } catch { _ => .None }
+    let .Some(v) = v_opt else { return .None }
+    if v > 255u64 { return .None }
+    .Some(v.to_u8())
+}
+
+/// Parses `@AnsiName`, `@ansi(N)`, `@rgb(r,g,b)` (supporting both PascalCase and snake_case).
+priv fn parse_ansi_color_name(raw_after_at: str) -> Option<tui.Color> {
+    let trimmed = raw_after_at.trim()
+    if trimmed.len() == 0u64 { return .None }
+    let lower = theme_ascii_lower(trimmed)
+
+    // Support `@ansi(N)` / `@ansi_(N)` / `@ansivalue(N)`
+    if lower.starts_with("ansi(") && lower.ends_with(")") {
+        let inner = lower[5..(lower.len() - 1u64)]
+        if theme_parse_u8_dec(inner) is .Some(n) { return .Some(tui.Color.palette(n)) }
+        return .None
+    }
+    if lower.starts_with("ansi_(") && lower.ends_with(")") {
+        let inner = lower[6..(lower.len() - 1u64)]
+        if theme_parse_u8_dec(inner) is .Some(n) { return .Some(tui.Color.palette(n)) }
+        return .None
+    }
+    // Support `@rgb(r,g,b)` / `@rgb_(r,g,b)`
+    let rgb_body_opt: Option<str> = if lower.starts_with("rgb(") && lower.ends_with(")") {
+        .Some(lower[4..(lower.len() - 1u64)].clone())
+    } else if lower.starts_with("rgb_(") && lower.ends_with(")") {
+        .Some(lower[5..(lower.len() - 1u64)].clone())
+    } else {
+        .None
+    }
+    if rgb_body_opt is .Some(body) {
+        let parts = body.split(",")
+        if parts.len() == 3u64 {
+            let r_opt = theme_parse_u8_dec(parts[0])
+            let g_opt = theme_parse_u8_dec(parts[1])
+            let b_opt = theme_parse_u8_dec(parts[2])
+            if r_opt is .Some(r) && g_opt is .Some(g) && b_opt is .Some(b) {
+                return .Some(tui.Color.rgb(r, g, b))
+            }
+        }
+        return .None
+    }
+
+    let k = theme_norm_key(trimmed)
+    if k == "reset" || k == "default" { return .Some(tui.Color.default()) }
+    if k == "black" { return .Some(tui.Color.palette(0u8)) }
+    if k == "darkred" { return .Some(tui.Color.palette(1u8)) }
+    if k == "darkgreen" { return .Some(tui.Color.palette(2u8)) }
+    if k == "darkyellow" { return .Some(tui.Color.palette(3u8)) }
+    if k == "darkblue" { return .Some(tui.Color.palette(4u8)) }
+    if k == "darkmagenta" { return .Some(tui.Color.palette(5u8)) }
+    if k == "darkcyan" { return .Some(tui.Color.palette(6u8)) }
+    if k == "grey" || k == "gray" { return .Some(tui.Color.palette(7u8)) }
+    if k == "darkgrey" || k == "darkgray" { return .Some(tui.Color.palette(8u8)) }
+    if k == "red" { return .Some(tui.Color.palette(9u8)) }
+    if k == "green" { return .Some(tui.Color.palette(10u8)) }
+    if k == "yellow" { return .Some(tui.Color.palette(11u8)) }
+    if k == "blue" { return .Some(tui.Color.palette(12u8)) }
+    if k == "magenta" { return .Some(tui.Color.palette(13u8)) }
+    if k == "cyan" { return .Some(tui.Color.palette(14u8)) }
+    if k == "white" { return .Some(tui.Color.palette(15u8)) }
+    .None
+}
+
+/// Complete standard CSS3 / X11 named color table (148 names, case-insensitive).
+priv fn lookup_css_named_color(name: str) -> Option<tui.Color> {
+    let k = theme_ascii_lower(name.trim())
+    if k == "aliceblue" { return .Some(tui.Color.rgb(240u8, 248u8, 255u8)) }
+    if k == "antiquewhite" { return .Some(tui.Color.rgb(250u8, 235u8, 215u8)) }
+    if k == "aqua" || k == "cyan" { return .Some(tui.Color.rgb(0u8, 255u8, 255u8)) }
+    if k == "aquamarine" { return .Some(tui.Color.rgb(127u8, 255u8, 212u8)) }
+    if k == "azure" { return .Some(tui.Color.rgb(240u8, 255u8, 255u8)) }
+    if k == "beige" { return .Some(tui.Color.rgb(245u8, 245u8, 220u8)) }
+    if k == "bisque" { return .Some(tui.Color.rgb(255u8, 228u8, 196u8)) }
+    if k == "black" { return .Some(tui.Color.rgb(0u8, 0u8, 0u8)) }
+    if k == "blanchedalmond" { return .Some(tui.Color.rgb(255u8, 235u8, 205u8)) }
+    if k == "blue" { return .Some(tui.Color.rgb(0u8, 0u8, 255u8)) }
+    if k == "blueviolet" { return .Some(tui.Color.rgb(138u8, 43u8, 226u8)) }
+    if k == "brown" { return .Some(tui.Color.rgb(165u8, 42u8, 42u8)) }
+    if k == "burlywood" { return .Some(tui.Color.rgb(222u8, 184u8, 135u8)) }
+    if k == "cadetblue" { return .Some(tui.Color.rgb(95u8, 158u8, 160u8)) }
+    if k == "chartreuse" { return .Some(tui.Color.rgb(127u8, 255u8, 0u8)) }
+    if k == "chocolate" { return .Some(tui.Color.rgb(210u8, 105u8, 30u8)) }
+    if k == "coral" { return .Some(tui.Color.rgb(255u8, 127u8, 80u8)) }
+    if k == "cornflowerblue" { return .Some(tui.Color.rgb(100u8, 149u8, 237u8)) }
+    if k == "cornsilk" { return .Some(tui.Color.rgb(255u8, 248u8, 220u8)) }
+    if k == "crimson" { return .Some(tui.Color.rgb(220u8, 20u8, 60u8)) }
+    if k == "darkblue" { return .Some(tui.Color.rgb(0u8, 0u8, 139u8)) }
+    if k == "darkcyan" { return .Some(tui.Color.rgb(0u8, 139u8, 139u8)) }
+    if k == "darkgoldenrod" { return .Some(tui.Color.rgb(184u8, 134u8, 11u8)) }
+    if k == "darkgray" || k == "darkgrey" { return .Some(tui.Color.rgb(169u8, 169u8, 169u8)) }
+    if k == "darkgreen" { return .Some(tui.Color.rgb(0u8, 100u8, 0u8)) }
+    if k == "darkkhaki" { return .Some(tui.Color.rgb(189u8, 183u8, 107u8)) }
+    if k == "darkmagenta" { return .Some(tui.Color.rgb(139u8, 0u8, 139u8)) }
+    if k == "darkolivegreen" { return .Some(tui.Color.rgb(85u8, 107u8, 47u8)) }
+    if k == "darkorange" { return .Some(tui.Color.rgb(255u8, 140u8, 0u8)) }
+    if k == "darkorchid" { return .Some(tui.Color.rgb(153u8, 50u8, 204u8)) }
+    if k == "darkred" { return .Some(tui.Color.rgb(139u8, 0u8, 0u8)) }
+    if k == "darksalmon" { return .Some(tui.Color.rgb(233u8, 150u8, 122u8)) }
+    if k == "darkseagreen" { return .Some(tui.Color.rgb(143u8, 188u8, 143u8)) }
+    if k == "darkslateblue" { return .Some(tui.Color.rgb(72u8, 61u8, 139u8)) }
+    if k == "darkslategray" || k == "darkslategrey" { return .Some(tui.Color.rgb(47u8, 79u8, 79u8)) }
+    if k == "darkturquoise" { return .Some(tui.Color.rgb(0u8, 206u8, 209u8)) }
+    if k == "darkviolet" { return .Some(tui.Color.rgb(148u8, 0u8, 211u8)) }
+    if k == "deeppink" { return .Some(tui.Color.rgb(255u8, 20u8, 147u8)) }
+    if k == "deepskyblue" { return .Some(tui.Color.rgb(0u8, 191u8, 255u8)) }
+    if k == "dimgray" || k == "dimgrey" { return .Some(tui.Color.rgb(105u8, 105u8, 105u8)) }
+    if k == "dodgerblue" { return .Some(tui.Color.rgb(30u8, 144u8, 255u8)) }
+    if k == "firebrick" { return .Some(tui.Color.rgb(178u8, 34u8, 34u8)) }
+    if k == "floralwhite" { return .Some(tui.Color.rgb(255u8, 250u8, 240u8)) }
+    if k == "forestgreen" { return .Some(tui.Color.rgb(34u8, 139u8, 34u8)) }
+    if k == "fuchsia" || k == "magenta" { return .Some(tui.Color.rgb(255u8, 0u8, 255u8)) }
+    if k == "gainsboro" { return .Some(tui.Color.rgb(220u8, 220u8, 220u8)) }
+    if k == "ghostwhite" { return .Some(tui.Color.rgb(248u8, 248u8, 255u8)) }
+    if k == "gold" { return .Some(tui.Color.rgb(255u8, 215u8, 0u8)) }
+    if k == "goldenrod" { return .Some(tui.Color.rgb(218u8, 165u8, 32u8)) }
+    if k == "gray" || k == "grey" { return .Some(tui.Color.rgb(128u8, 128u8, 128u8)) }
+    if k == "green" { return .Some(tui.Color.rgb(0u8, 128u8, 0u8)) }
+    if k == "greenyellow" { return .Some(tui.Color.rgb(173u8, 255u8, 47u8)) }
+    if k == "honeydew" { return .Some(tui.Color.rgb(240u8, 255u8, 240u8)) }
+    if k == "hotpink" { return .Some(tui.Color.rgb(255u8, 105u8, 180u8)) }
+    if k == "indianred" { return .Some(tui.Color.rgb(205u8, 92u8, 92u8)) }
+    if k == "indigo" { return .Some(tui.Color.rgb(75u8, 0u8, 130u8)) }
+    if k == "ivory" { return .Some(tui.Color.rgb(255u8, 255u8, 240u8)) }
+    if k == "khaki" { return .Some(tui.Color.rgb(240u8, 230u8, 140u8)) }
+    if k == "lavender" { return .Some(tui.Color.rgb(230u8, 230u8, 250u8)) }
+    if k == "lavenderblush" { return .Some(tui.Color.rgb(255u8, 240u8, 245u8)) }
+    if k == "lawngreen" { return .Some(tui.Color.rgb(124u8, 252u8, 0u8)) }
+    if k == "lemonchiffon" { return .Some(tui.Color.rgb(255u8, 250u8, 205u8)) }
+    if k == "lightblue" { return .Some(tui.Color.rgb(173u8, 216u8, 230u8)) }
+    if k == "lightcoral" { return .Some(tui.Color.rgb(240u8, 128u8, 128u8)) }
+    if k == "lightcyan" { return .Some(tui.Color.rgb(224u8, 255u8, 255u8)) }
+    if k == "lightgoldenrodyellow" { return .Some(tui.Color.rgb(250u8, 250u8, 210u8)) }
+    if k == "lightgray" || k == "lightgrey" { return .Some(tui.Color.rgb(211u8, 211u8, 211u8)) }
+    if k == "lightgreen" { return .Some(tui.Color.rgb(144u8, 238u8, 144u8)) }
+    if k == "lightpink" { return .Some(tui.Color.rgb(255u8, 182u8, 193u8)) }
+    if k == "lightsalmon" { return .Some(tui.Color.rgb(255u8, 160u8, 122u8)) }
+    if k == "lightseagreen" { return .Some(tui.Color.rgb(32u8, 178u8, 170u8)) }
+    if k == "lightskyblue" { return .Some(tui.Color.rgb(135u8, 206u8, 250u8)) }
+    if k == "lightslategray" || k == "lightslategrey" { return .Some(tui.Color.rgb(119u8, 136u8, 153u8)) }
+    if k == "lightsteelblue" { return .Some(tui.Color.rgb(176u8, 196u8, 222u8)) }
+    if k == "lightyellow" { return .Some(tui.Color.rgb(255u8, 255u8, 224u8)) }
+    if k == "lime" { return .Some(tui.Color.rgb(0u8, 255u8, 0u8)) }
+    if k == "limegreen" { return .Some(tui.Color.rgb(50u8, 205u8, 50u8)) }
+    if k == "linen" { return .Some(tui.Color.rgb(250u8, 240u8, 230u8)) }
+    if k == "maroon" { return .Some(tui.Color.rgb(128u8, 0u8, 0u8)) }
+    if k == "mediumaquamarine" { return .Some(tui.Color.rgb(102u8, 205u8, 170u8)) }
+    if k == "mediumblue" { return .Some(tui.Color.rgb(0u8, 0u8, 205u8)) }
+    if k == "mediumorchid" { return .Some(tui.Color.rgb(186u8, 85u8, 211u8)) }
+    if k == "mediumpurple" { return .Some(tui.Color.rgb(147u8, 112u8, 219u8)) }
+    if k == "mediumseagreen" { return .Some(tui.Color.rgb(60u8, 179u8, 113u8)) }
+    if k == "mediumslateblue" { return .Some(tui.Color.rgb(123u8, 104u8, 238u8)) }
+    if k == "mediumspringgreen" { return .Some(tui.Color.rgb(0u8, 250u8, 154u8)) }
+    if k == "mediumturquoise" { return .Some(tui.Color.rgb(72u8, 209u8, 204u8)) }
+    if k == "mediumvioletred" { return .Some(tui.Color.rgb(199u8, 21u8, 133u8)) }
+    if k == "midnightblue" { return .Some(tui.Color.rgb(25u8, 25u8, 112u8)) }
+    if k == "mintcream" { return .Some(tui.Color.rgb(245u8, 255u8, 250u8)) }
+    if k == "mistyrose" { return .Some(tui.Color.rgb(255u8, 228u8, 225u8)) }
+    if k == "moccasin" { return .Some(tui.Color.rgb(255u8, 228u8, 181u8)) }
+    if k == "navajowhite" { return .Some(tui.Color.rgb(255u8, 222u8, 173u8)) }
+    if k == "navy" { return .Some(tui.Color.rgb(0u8, 0u8, 128u8)) }
+    if k == "oldlace" { return .Some(tui.Color.rgb(253u8, 245u8, 230u8)) }
+    if k == "olive" { return .Some(tui.Color.rgb(128u8, 128u8, 0u8)) }
+    if k == "olivedrab" { return .Some(tui.Color.rgb(107u8, 142u8, 35u8)) }
+    if k == "orange" { return .Some(tui.Color.rgb(255u8, 165u8, 0u8)) }
+    if k == "orangered" { return .Some(tui.Color.rgb(255u8, 69u8, 0u8)) }
+    if k == "orchid" { return .Some(tui.Color.rgb(218u8, 112u8, 214u8)) }
+    if k == "palegoldenrod" { return .Some(tui.Color.rgb(238u8, 232u8, 170u8)) }
+    if k == "palegreen" { return .Some(tui.Color.rgb(152u8, 251u8, 152u8)) }
+    if k == "paleturquoise" { return .Some(tui.Color.rgb(175u8, 238u8, 238u8)) }
+    if k == "palevioletred" { return .Some(tui.Color.rgb(219u8, 112u8, 147u8)) }
+    if k == "papayawhip" { return .Some(tui.Color.rgb(255u8, 239u8, 213u8)) }
+    if k == "peachpuff" { return .Some(tui.Color.rgb(255u8, 218u8, 185u8)) }
+    if k == "peru" { return .Some(tui.Color.rgb(205u8, 133u8, 63u8)) }
+    if k == "pink" { return .Some(tui.Color.rgb(255u8, 192u8, 203u8)) }
+    if k == "plum" { return .Some(tui.Color.rgb(221u8, 160u8, 221u8)) }
+    if k == "powderblue" { return .Some(tui.Color.rgb(176u8, 224u8, 230u8)) }
+    if k == "purple" { return .Some(tui.Color.rgb(128u8, 0u8, 128u8)) }
+    if k == "rebeccapurple" { return .Some(tui.Color.rgb(102u8, 51u8, 153u8)) }
+    if k == "red" { return .Some(tui.Color.rgb(255u8, 0u8, 0u8)) }
+    if k == "rosybrown" { return .Some(tui.Color.rgb(188u8, 143u8, 143u8)) }
+    if k == "royalblue" { return .Some(tui.Color.rgb(65u8, 105u8, 225u8)) }
+    if k == "saddlebrown" { return .Some(tui.Color.rgb(139u8, 69u8, 19u8)) }
+    if k == "salmon" { return .Some(tui.Color.rgb(250u8, 128u8, 114u8)) }
+    if k == "sandybrown" { return .Some(tui.Color.rgb(244u8, 164u8, 96u8)) }
+    if k == "seagreen" { return .Some(tui.Color.rgb(46u8, 139u8, 87u8)) }
+    if k == "seashell" { return .Some(tui.Color.rgb(255u8, 245u8, 238u8)) }
+    if k == "sienna" { return .Some(tui.Color.rgb(160u8, 82u8, 45u8)) }
+    if k == "silver" { return .Some(tui.Color.rgb(192u8, 192u8, 192u8)) }
+    if k == "skyblue" { return .Some(tui.Color.rgb(135u8, 206u8, 235u8)) }
+    if k == "slateblue" { return .Some(tui.Color.rgb(106u8, 90u8, 205u8)) }
+    if k == "slategray" || k == "slategrey" { return .Some(tui.Color.rgb(112u8, 128u8, 144u8)) }
+    if k == "snow" { return .Some(tui.Color.rgb(255u8, 250u8, 250u8)) }
+    if k == "springgreen" { return .Some(tui.Color.rgb(0u8, 255u8, 127u8)) }
+    if k == "steelblue" { return .Some(tui.Color.rgb(70u8, 130u8, 180u8)) }
+    if k == "tan" { return .Some(tui.Color.rgb(210u8, 180u8, 140u8)) }
+    if k == "teal" { return .Some(tui.Color.rgb(0u8, 128u8, 128u8)) }
+    if k == "thistle" { return .Some(tui.Color.rgb(216u8, 191u8, 216u8)) }
+    if k == "tomato" { return .Some(tui.Color.rgb(255u8, 99u8, 71u8)) }
+    if k == "turquoise" { return .Some(tui.Color.rgb(64u8, 224u8, 208u8)) }
+    if k == "violet" { return .Some(tui.Color.rgb(238u8, 130u8, 238u8)) }
+    if k == "wheat" { return .Some(tui.Color.rgb(245u8, 222u8, 179u8)) }
+    if k == "white" { return .Some(tui.Color.rgb(255u8, 255u8, 255u8)) }
+    if k == "whitesmoke" { return .Some(tui.Color.rgb(245u8, 245u8, 245u8)) }
+    if k == "yellow" { return .Some(tui.Color.rgb(255u8, 255u8, 0u8)) }
+    if k == "yellowgreen" { return .Some(tui.Color.rgb(154u8, 205u8, 50u8)) }
+    .None
+}
+
+/// Parses an Atuin theme color string (`#RRGGBB`, `@AnsiName`, or CSS/X11 named color).
+/// Returns `(.Some(color), "")` on success or `(.None, err_msg)` on failure.
+pub fn parse_theme_color_diag(spec: str) -> (Option<tui.Color>, str) {
+    let s = spec.trim()
+    let b: [u8] = s
+    if b.len() == 0u64 { return (.None, "empty color string") }
+    if b[0] == '#' {
+        if b.len() != 7u64 {
+            return (.None, "expected #RRGGBB hex color, got '${s}'")
+        }
+        let r_opt = theme_parse_hex_u8(b[1], b[2])
+        let g_opt = theme_parse_hex_u8(b[3], b[4])
+        let b_opt = theme_parse_hex_u8(b[5], b[6])
+        if r_opt is .Some(r) && g_opt is .Some(g) && b_opt is .Some(bl) {
+            return (.Some(tui.Color.rgb(r, g, bl)), "")
+        }
+        return (.None, "invalid hex digits in color '${s}'")
+    }
+    if b[0] == '@' {
+        let rest = s[1..s.len()]
+        if parse_ansi_color_name(rest) is .Some(c) {
+            return (.Some(c), "")
+        }
+        return (.None, "unknown ANSI color '${s}'")
+    }
+    if lookup_css_named_color(s) is .Some(c) {
+        return (.Some(c), "")
+    }
+    (.None, "unknown color name '${s}'")
+}
+
+/// Parses an Atuin theme color string (`#RRGGBB`, `@AnsiName`, or CSS/X11 named color).
+pub fn parse_theme_color(spec: str) -> Option<tui.Color> {
+    let (c, _) = parse_theme_color_diag(spec)
+    c
+}
+
+priv fn theme_default_base() -> Theme {
+    let t = Theme {
+        name: "default",
+        parent: .None,
+        styles: [ThemeStyle.default(); 15],
+        present: [false; 15],
+        warnings: [],
+    }
+    theme_set_style(mut t, ThemeMeaning.AlertError, ThemeStyle.fg_only(tui.Color.palette(1u8)))
+    theme_set_style(mut t, ThemeMeaning.AlertWarn, ThemeStyle.fg_only(tui.Color.palette(3u8)))
+    theme_set_style(mut t, ThemeMeaning.AlertInfo, ThemeStyle.fg_only(tui.Color.palette(2u8)))
+    theme_set_style(mut t, ThemeMeaning.Annotation, ThemeStyle.fg_only(tui.Color.palette(8u8)))
+    theme_set_style(mut t, ThemeMeaning.Guidance, ThemeStyle.fg_only(tui.Color.palette(4u8)))
+    theme_set_style(mut t, ThemeMeaning.Important, ThemeStyle.fg_bold(tui.Color.palette(15u8)))
+    // Title intentionally left unset so `Title -> Important` fallback works (overrideable by custom themes)
+    theme_set_style(mut t, ThemeMeaning.Muted, ThemeStyle.fg_only(tui.Color.palette(7u8)))
+    theme_set_style(mut t, ThemeMeaning.Base, ThemeStyle.default())
+    theme_set_style(mut t, ThemeMeaning.SyntaxCommand, ThemeStyle.fg_only(tui.Color.palette(10u8)))
+    theme_set_style(mut t, ThemeMeaning.SyntaxFlag, ThemeStyle.fg_only(tui.Color.palette(6u8)))
+    theme_set_style(mut t, ThemeMeaning.SyntaxString, ThemeStyle.fg_only(tui.Color.palette(3u8)))
+    theme_set_style(mut t, ThemeMeaning.SyntaxVariable, ThemeStyle.fg_only(tui.Color.palette(13u8)))
+    theme_set_style(mut t, ThemeMeaning.SyntaxOperator, ThemeStyle.default())
+    theme_set_style(mut t, ThemeMeaning.SyntaxComment, ThemeStyle.fg_only(tui.Color.palette(8u8)))
+    t
+}
+
+pub fn theme_clone(src: Theme) -> Theme {
+    let ws: Vec<str> = Vec.with_capacity(src.warnings.len())
+    for i in 0u64..src.warnings.len() { ws.push(src.warnings[i].clone()) }
+    let par: Option<str> = match src.parent {
+        .Some(p) => .Some(p.clone()),
+        .None => .None,
+    }
+    Theme {
+        name: src.name.clone(),
+        parent: par,
+        styles: src.styles,
+        present: src.present,
+        warnings: ws,
+    }
+}
+
+/// Looks up one of the 6 Atuin 18.24.5 built-in themes:
+/// `"default"`, `"(none)"`, `"autumn"`, `"marine"`, `"pumpkin"`, `"default-powershell"`.
+pub fn try_builtin_theme(name: str) -> Option<Theme> {
+    if name == "" || name == "default" {
+        return .Some(theme_default_base())
+    }
+    if name == "(none)" {
+        let t = Theme {
+            name: "(none)",
+            parent: .None,
+            styles: [ThemeStyle.default(); 15],
+            present: [true; 15],
+            warnings: [],
+        }
+        t.present[theme_meaning_index(ThemeMeaning.Title)] = false
+        return .Some(t)
+    }
+    if name == "autumn" {
+        let t = theme_default_base()
+        t.name = "autumn"
+        theme_set_style(mut t, ThemeMeaning.AlertError, ThemeStyle.fg_only(tui.Color.rgb(139u8, 69u8, 19u8)))
+        theme_set_style(mut t, ThemeMeaning.AlertWarn, ThemeStyle.fg_only(tui.Color.rgb(255u8, 140u8, 0u8)))
+        theme_set_style(mut t, ThemeMeaning.AlertInfo, ThemeStyle.fg_only(tui.Color.rgb(255u8, 215u8, 0u8)))
+        theme_set_style(mut t, ThemeMeaning.Annotation, ThemeStyle.fg_only(tui.Color.palette(8u8)))
+        theme_set_style(mut t, ThemeMeaning.Guidance, ThemeStyle.fg_only(tui.Color.rgb(165u8, 42u8, 42u8)))
+        return .Some(t)
+    }
+    if name == "marine" {
+        let t = theme_default_base()
+        t.name = "marine"
+        theme_set_style(mut t, ThemeMeaning.AlertError, ThemeStyle.fg_only(tui.Color.rgb(154u8, 205u8, 50u8)))
+        theme_set_style(mut t, ThemeMeaning.AlertWarn, ThemeStyle.fg_only(tui.Color.rgb(0u8, 255u8, 255u8)))
+        theme_set_style(mut t, ThemeMeaning.AlertInfo, ThemeStyle.fg_only(tui.Color.rgb(64u8, 224u8, 208u8)))
+        theme_set_style(mut t, ThemeMeaning.Annotation, ThemeStyle.fg_only(tui.Color.rgb(70u8, 130u8, 180u8)))
+        theme_set_style(mut t, ThemeMeaning.Base, ThemeStyle.fg_only(tui.Color.rgb(176u8, 196u8, 222u8)))
+        theme_set_style(mut t, ThemeMeaning.Guidance, ThemeStyle.fg_only(tui.Color.rgb(0u8, 128u8, 128u8)))
+        return .Some(t)
+    }
+    if name == "pumpkin" {
+        // Dracula palette colors matching Atuin 18.24.5 built-in `pumpkin`
+        let c_orange = tui.Color.rgb(0xffu8, 0xb8u8, 0x6cu8)
+        let c_purple = tui.Color.rgb(0xbdu8, 0x93u8, 0xf9u8)
+        let c_green = tui.Color.rgb(0x50u8, 0xfau8, 0x7bu8)
+        let c_red = tui.Color.rgb(0xffu8, 0x55u8, 0x55u8)
+        let c_pink = tui.Color.rgb(0xffu8, 0x79u8, 0xc6u8)
+        let c_comment = tui.Color.rgb(0x62u8, 0x72u8, 0xa4u8)
+        let t = theme_default_base()
+        t.name = "pumpkin"
+        theme_set_style(mut t, ThemeMeaning.AlertError, ThemeStyle.fg_only(c_red))
+        theme_set_style(mut t, ThemeMeaning.AlertWarn, ThemeStyle.fg_only(c_orange))
+        theme_set_style(mut t, ThemeMeaning.AlertInfo, ThemeStyle.fg_only(c_green))
+        theme_set_style(mut t, ThemeMeaning.Annotation, ThemeStyle.fg_only(c_comment))
+        theme_set_style(mut t, ThemeMeaning.Guidance, ThemeStyle.fg_only(c_purple))
+        theme_set_style(mut t, ThemeMeaning.Important, ThemeStyle.fg_bold(c_orange))
+        theme_set_style(mut t, ThemeMeaning.SyntaxCommand, ThemeStyle.fg_only(c_orange))
+        theme_set_style(mut t, ThemeMeaning.SyntaxFlag, ThemeStyle.fg_only(c_purple))
+        theme_set_style(mut t, ThemeMeaning.SyntaxString, ThemeStyle.fg_only(c_green))
+        theme_set_style(mut t, ThemeMeaning.SyntaxVariable, ThemeStyle.fg_only(c_pink))
+        theme_set_style(mut t, ThemeMeaning.SyntaxComment, ThemeStyle.fg_only(c_comment))
+        return .Some(t)
+    }
+    if name == "default-powershell" {
+        let t = theme_default_base()
+        t.name = "default-powershell"
+        theme_set_style(mut t, ThemeMeaning.SyntaxCommand, ThemeStyle.fg_only(tui.Color.palette(11u8)))
+        theme_set_style(mut t, ThemeMeaning.SyntaxFlag, ThemeStyle.fg_only(tui.Color.palette(8u8)))
+        theme_set_style(mut t, ThemeMeaning.SyntaxString, ThemeStyle.fg_only(tui.Color.palette(6u8)))
+        theme_set_style(mut t, ThemeMeaning.SyntaxVariable, ThemeStyle.fg_only(tui.Color.palette(10u8)))
+        theme_set_style(mut t, ThemeMeaning.SyntaxOperator, ThemeStyle.fg_only(tui.Color.palette(8u8)))
+        theme_set_style(mut t, ThemeMeaning.SyntaxComment, ThemeStyle.fg_only(tui.Color.palette(2u8)))
+        return .Some(t)
+    }
+    .None
+}
+
+/// Returns the requested built-in theme, falling back to `"default"` if unknown.
+pub fn builtin_theme(name: str) -> Theme {
+    match try_builtin_theme(name) {
+        .Some(t) => t,
+        .None => theme_default_base(),
+    }
+}
+
+priv fn str_in_vec(xs: [str], target: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == target { return true }
+    }
+    false
+}
+
+priv fn fallback_none_with_warning(warn: str) -> Theme {
+    let t = builtin_theme("(none)")
+    if warn.len() > 0u64 { t.warnings.push(warn.clone()) }
+    t
+}
+
+priv fn load_theme_recursive(
+    themes_dir: str,
+    name: str,
+    depth: u64,
+    max_depth: u64,
+    debug: bool,
+    mut visited: Vec<str>,
+) -> Theme needs { std.sys.Fs } {
+    if name.len() == 0u64 {
+        return theme_default_base()
+    }
+    if depth > max_depth {
+        return fallback_none_with_warning("theme '${name}': max parent inheritance depth (${max_depth}) exceeded")
+    }
+    if str_in_vec(visited.view_of(), name) {
+        return fallback_none_with_warning("theme '${name}': circular parent inheritance detected")
+    }
+
+    // Check custom TOML file `${themes_dir}/${name}.toml` first when `themes_dir` is non-empty
+    let toml_path = if themes_dir.len() > 0u64 { "${themes_dir}/${name}.toml" } else { "" }
+    let file_exists = if toml_path.len() > 0u64 {
+        try { std.sys.Fs.exists(toml_path)? } catch { std.sys.IoError { .. } => false }
+    } else {
+        false
+    }
+
+    if !file_exists {
+        if try_builtin_theme(name) is .Some(bi) {
+            return bi
+        }
+        return fallback_none_with_warning("theme '${name}' not found (checked ${toml_path})")
+    }
+
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(toml_path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = raw_opt else {
+        return fallback_none_with_warning("theme '${name}': failed to read '${toml_path}'")
+    }
+
+    let doc_opt: Option<toml.Value> = try {
+        .Some(toml.parse(text)?)
+    } catch {
+        toml.Error { line, col, msg, .. } => {
+            return fallback_none_with_warning("theme '${name}': malformed TOML at line ${line}, col ${col}: ${msg}")
+        },
+    }
+    let .Some(doc) = doc_opt else {
+        return fallback_none_with_warning("theme '${name}': empty TOML document")
+    }
+
+    let theme_name = name.clone()
+    let parent_name_opt: Option<str> = .None
+    if doc.get_table("theme") is .Some(tmeta) {
+        if tmeta.get_str("name") is .Some(n) {
+            if n.len() > 0u64 { theme_name = n }
+        }
+        if tmeta.get_str("parent") is .Some(p) {
+            if p.len() > 0u64 { parent_name_opt = .Some(p) }
+        }
+    }
+
+    visited.push(name.clone())
+
+    // Resolve parent theme (defaulting to built-in `"default"` when no parent is declared)
+    let base_theme: Theme = if parent_name_opt is .Some(pname) {
+        load_theme_recursive(themes_dir, pname, depth + 1u64, max_depth, debug, mut visited)
+    } else {
+        theme_default_base()
+    }
+
+    let res = theme_clone(base_theme)
+    res.name = theme_name
+    res.parent = parent_name_opt
+
+    if doc.get_table("colors") is .Some(colors_tbl) {
+        if colors_tbl is toml.Value.Table { entries } {
+            for i in 0u64..entries.len() {
+                let ent = entries[i]
+                let m_opt = parse_theme_meaning(ent.key)
+                let .Some(meaning) = m_opt else {
+                    if debug {
+                        res.warnings.push("theme '${res.name}': unknown meaning '${ent.key}'")
+                    }
+                    continue
+                }
+                if ent.value is toml.Value.Str(cspec) {
+                    let (c_opt, err_msg) = parse_theme_color_diag(cspec)
+                    if c_opt is .Some(col) {
+                        // Preserve bold on Important if inherited from default/parent
+                        let keep_bold = meaning == ThemeMeaning.Important && res.styles[theme_meaning_index(meaning)].bold
+                        theme_set_style(mut res, meaning, ThemeStyle { fg: col, bold: keep_bold })
+                    } else {
+                        res.warnings.push("theme '${res.name}': invalid color '${cspec}' for ${ent.key} (${err_msg})")
+                        // Atuin falls back to ContentStyle::default() for an invalid color entry
+                        theme_set_style(mut res, meaning, ThemeStyle.default())
+                    }
+                } else if debug {
+                    res.warnings.push("theme '${res.name}': color for '${ent.key}' must be a string")
+                }
+            }
+        }
+    }
+
+    res
+}
+
+/// Loads a theme by `name` from `themes_dir` (`${config_dir}/themes`), with built-in fallback,
+/// `parent` inheritance up to `max_depth`, cycle protection, and diagnostic warnings.
+pub fn load_theme_from_dir(
+    themes_dir: str,
+    name: str,
+    max_depth: u64,
+    debug: bool,
+) -> Theme needs { std.sys.Fs } {
+    let trimmed = name.trim()
+    if trimmed.len() == 0u64 {
+        return theme_default_base()
+    }
+    let visited: Vec<str> = []
+    load_theme_recursive(themes_dir, trimmed, 0u64, max_depth, debug, mut visited)
+}
+
+/// Loads the active `Theme` for `cfg` (`cfg.theme_name`, `${cfg.config_dir}/themes`, `cfg.theme_max_depth`, `cfg.theme_debug`).
+pub fn load_theme_for_config(cfg: Config) -> Theme needs { std.sys.Fs } {
+    let tdir = if cfg.config_dir.len() > 0u64 { "${cfg.config_dir}/themes" } else { "" }
+    load_theme_from_dir(tdir, cfg.theme_name, cfg.theme_max_depth, cfg.theme_debug)
+}
