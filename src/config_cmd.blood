@@ -159,7 +159,7 @@ priv fn bool_str(b: bool) -> str {
     if b { "true" } else { "false" }
 }
 
-/// Looks up a resolved configuration value from `Config` for all 81/81 Atuin 18.24.5 keys + path overrides.
+/// Looks up a resolved configuration value from `Config` for Atuin `config.toml` keys + path overrides.
 pub fn config_resolved_value(cfg: Config, key: str) -> Option<str> {
     // Local paths
     if key == "db_path" { return .Some(cfg.db_path.clone()) }
@@ -370,6 +370,9 @@ pub fn cmd_config_entry(cfg: Config, args: [str]) -> u8 needs { std.sys.Env, std
             std.sys.Stdio.eprintln("usage: batuin config get [-r|--resolved] [-v|--verbose] <KEY>")
             return 2u8
         }
+        if is_unimplemented_config_key(key) {
+            std.sys.Stdio.eprintln("note: '${key}' is parsed for Atuin config.toml compatibility but not yet implemented at runtime in batuin")
+        }
 
         let file_val: Option<str> = .None
         let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(config_file)?) } catch { _ => .None }
@@ -444,6 +447,9 @@ pub fn cmd_config_entry(cfg: Config, args: [str]) -> u8 needs { std.sys.Env, std
         }
         let key = pos[0]
         let val = pos[1]
+        if is_unimplemented_config_key(key) {
+            std.sys.Stdio.eprintln("note: '${key}' is parsed for Atuin config.toml compatibility but not yet implemented at runtime in batuin")
+        }
         let raw_lit = encode_toml_typed_literal(val, ty)
         if !config_file_set_raw(config_file, key, raw_lit) {
             std.sys.Stdio.eprintln("batuin config set: failed to write ${config_file}")
@@ -511,9 +517,15 @@ pub fn cmd_config_entry(cfg: Config, args: [str]) -> u8 needs { std.sys.Env, std
     }
 
     if sub == "print" {
+        for wi in 0u64..cfg.config_warnings.len() {
+            std.sys.Stdio.eprintln("warning: ${cfg.config_warnings[wi]}")
+        }
         let key_opt: Option<str> = if args.len() >= 4u64 && !args[3].starts_with("-") { .Some(args[3].clone()) } else { .None }
         let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(config_file)?) } catch { _ => .None }
         if key_opt is .Some(key) {
+            if is_unimplemented_config_key(key) {
+                std.sys.Stdio.eprintln("note: '${key}' is parsed for Atuin config.toml compatibility but not yet implemented at runtime in batuin")
+            }
             if raw_opt is .Some(txt) {
                 let parsed_opt: Option<toml.Value> = try { .Some(toml.parse(txt)?) } catch { _ => .None }
                 if parsed_opt is .Some(doc) {
@@ -535,6 +547,12 @@ pub fn cmd_config_entry(cfg: Config, args: [str]) -> u8 needs { std.sys.Env, std
             }
             std.sys.Stdio.eprintln("batuin config print: key '${key}' not found")
             return 1u8
+        }
+        let unimpl_settings = collect_unimplemented_active_settings(cfg)
+        if unimpl_settings.len() > 0u64 {
+            for ui in 0u64..unimpl_settings.len() {
+                std.sys.Stdio.eprintln("note: '${unimpl_settings[ui]}' is parsed for Atuin config.toml compatibility but not yet implemented at runtime in batuin")
+            }
         }
         match raw_opt {
             .Some(txt) => {
@@ -637,15 +655,17 @@ pub fn cmd_config_entry(cfg: Config, args: [str]) -> u8 needs { std.sys.Env, std
 // ---------- `batuin default-config` ----------
 
 pub fn default_config_toml() -> str {
-    let out = std.bytes.Bytes.with_capacity(6144u64)
-    out.push_str("## Default batuin configuration (Atuin 18.24.5 81/81 key parity, MIT)\n\n")
-    out.push_str("## Date format dialect: \"us\" or \"uk\"\n")
+    let out = std.bytes.Bytes.with_capacity(6656u64)
+    out.push_str("## Default batuin configuration (Atuin-compatible config.toml, MIT)\n")
+    out.push_str("## Keys marked [compat: parsed-only] are accepted for Atuin config.toml compatibility\n")
+    out.push_str("## but are not yet implemented at runtime in batuin.\n\n")
+    out.push_str("## [compat: parsed-only] Date format dialect: \"us\" or \"uk\"\n")
     out.push_str("# dialect = \"us\"\n\n")
     out.push_str("## Default timezone: \"local\" / \"l\" or UTC offset like \"+9\", \"-05:30\"\n")
     out.push_str("# timezone = \"local\"\n\n")
     out.push_str("## Enable or disable automatic sync\n")
     out.push_str("# auto_sync = false\n\n")
-    out.push_str("## Check for updates automatically and release channel (\"stable\" or \"nightly\")\n")
+    out.push_str("## [compat: parsed-only] Automatic update check and release channel (\"stable\" or \"nightly\")\n")
     out.push_str("# update_check = false\n")
     out.push_str("# update_channel = \"stable\"\n\n")
     out.push_str("## Address of the Atuin Sync v2 server\n")
@@ -654,7 +674,7 @@ pub fn default_config_toml() -> str {
     out.push_str("# sync_frequency = \"10m\"\n\n")
     out.push_str("## Search mode: \"prefix\", \"fulltext\", \"fuzzy\", \"skim\", \"daemon-fuzzy\"\n")
     out.push_str("# search_mode = \"fuzzy\"\n\n")
-    out.push_str("## Keybindings enabled by `batuin init`\n")
+    out.push_str("## Keybindings enabled by `batuin init` (active at runtime)\n")
     out.push_str("# bind_ctrl_r = true\n")
     out.push_str("# bind_up_arrow = true\n\n")
     out.push_str("## Optional search mode override for Up arrow key binding\n")
@@ -700,20 +720,22 @@ pub fn default_config_toml() -> str {
     out.push_str("# secrets_filter = true\n\n")
     out.push_str("## Immediately execute command on Enter (false = insert for editing)\n")
     out.push_str("enter_accept = true\n\n")
-    out.push_str("## Chain completions after &&, ||, or |\n")
+    out.push_str("## Split chained/piped commands (&&, ||, ;, |) in `batuin stats`\n")
     out.push_str("# command_chaining = false\n\n")
     out.push_str("## Keymap mode (\"auto\", \"emacs\", \"vim-insert\", \"vim-normal\") and per-mode cursors\n")
     out.push_str("# keymap_mode = \"emacs\"\n")
     out.push_str("# keymap_cursor = { emacs = \"default\", vim_insert = \"default\", vim_normal = \"default\" }\n\n")
-    out.push_str("## Network and local SQLite timeouts (seconds) and optional proxy headers\n")
+    out.push_str("## Network timeouts (seconds) and optional proxy headers\n")
     out.push_str("# network_connect_timeout = 5\n")
     out.push_str("# network_timeout = 5\n")
     out.push_str("# extra_headers = { \"CF-Access-Client-Id\" = \"...\" }\n")
+    out.push_str("## [compat: parsed-only] Local SQLite timeout (seconds)\n")
     out.push_str("# local_timeout = 2\n\n")
-    out.push_str("## Minimize live UI motion (also respects NO_MOTION=true)\n")
+    out.push_str("## [compat: parsed-only] Minimize live UI motion (also respects NO_MOTION=true)\n")
     out.push_str("# prefers_reduced_motion = false\n\n")
     out.push_str("## Store commands that exited with non-zero status\n")
     out.push_str("# store_failed = true\n\n")
+    out.push_str("## Active in `batuin stats`\n")
     out.push_str("[stats]\n")
     out.push_str("# common_subcommands = [\n")
     out.push_str("#   \"apt\", \"cargo\", \"composer\", \"dnf\", \"docker\", \"dotnet\", \"git\", \"go\",\n")
@@ -722,32 +744,40 @@ pub fn default_config_toml() -> str {
     out.push_str("# ]\n")
     out.push_str("# common_prefix = [\"sudo\"]\n")
     out.push_str("# ignored_commands = []\n\n")
+    out.push_str("## Active in interactive TUI navigation\n")
     out.push_str("[keys]\n")
     out.push_str("# scroll_exits = true\n")
     out.push_str("# exit_past_line_start = true\n")
     out.push_str("# accept_past_line_end = true\n")
     out.push_str("# accept_past_line_start = false\n")
     out.push_str("# accept_with_backspace = false\n\n")
+    out.push_str("## [compat: parsed-only in batuin]\n")
     out.push_str("[preview]\n")
     out.push_str("# strategy = \"auto\"\n\n")
+    out.push_str("## Active in `batuin daemon` (except systemd_socket and tcp_port: parsed-only)\n")
     out.push_str("[daemon]\n")
     out.push_str("# enabled = false\n")
     out.push_str("# autostart = false\n")
     out.push_str("# sync_frequency = 300\n")
     out.push_str("# socket_path = \"~/.local/share/atuin/atuin.sock\"\n")
     out.push_str("# pidfile_path = \"~/.local/share/atuin/atuin-daemon.pid\"\n")
-    out.push_str("# systemd_socket = false\n")
-    out.push_str("# tcp_port = 8889\n\n")
+    out.push_str("# systemd_socket = false   # [compat: parsed-only]\n")
+    out.push_str("# tcp_port = 8889          # [compat: parsed-only]\n\n")
+    out.push_str("## [compat: parsed-only in batuin]\n")
     out.push_str("[pty_proxy]\n")
     out.push_str("# enabled = false\n\n")
+    out.push_str("## [compat: parsed-only in batuin]\n")
     out.push_str("[theme]\n")
     out.push_str("# name = \"\"\n")
     out.push_str("# debug = false\n\n")
+    out.push_str("## `filters` is active; `shells` is [compat: parsed-only]\n")
     out.push_str("[search]\n")
     out.push_str("# filters = [\"global\", \"host\", \"session\", \"workspace\", \"directory\"]\n")
-    out.push_str("# shells = \"auto\"\n\n")
+    out.push_str("# shells = \"auto\"          # [compat: parsed-only]\n\n")
+    out.push_str("## Active in Sync v2\n")
     out.push_str("[sync]\n")
     out.push_str("# records = true\n\n")
+    out.push_str("## [compat: parsed-only in batuin — manual `threads import/resume` uses CLI flags]\n")
     out.push_str("[threads]\n")
     out.push_str("# capture = true\n")
     out.push_str("# capture_tools = true\n")
@@ -755,18 +785,21 @@ pub fn default_config_toml() -> str {
     out.push_str("# inline_height = 40\n")
     out.push_str("# resume_chooser = true\n")
     out.push_str("# mouse = false\n\n")
+    out.push_str("## [compat: parsed-only in batuin]\n")
     out.push_str("[threads.resume]\n")
     out.push_str("# claude = \"claude --resume {id}\"\n")
     out.push_str("# codex = \"codex resume {id}\"\n")
     out.push_str("# grok = \"grok --resume {id}\"\n")
     out.push_str("# opencode = \"opencode --session {id}\"\n")
     out.push_str("# pi = \"pi --session {id}\"\n\n")
+    out.push_str("## [compat: parsed-only in batuin]\n")
     out.push_str("[tmux]\n")
     out.push_str("# enabled = false\n")
     out.push_str("# width = \"80%\"\n")
     out.push_str("# height = \"60%\"\n\n")
+    out.push_str("## `syntax_highlight` is active; `columns` is [compat: parsed-only]\n")
     out.push_str("[ui]\n")
-    out.push_str("# columns = [\"duration\", \"time\", \"command\"]\n")
+    out.push_str("# columns = [\"duration\", \"time\", \"command\"]  # [compat: parsed-only]\n")
     out.push_str("# syntax_highlight = true\n")
     try { out.to_str()? } catch { std.Malformed { .. } => "" }
 }
@@ -1015,7 +1048,26 @@ pub fn format_doctor_json(cfg: Config) -> str needs { SqliteNative, SodiumNative
         out.push_str("\n      }")
     }
     if disks.len() > 0u64 { out.push_str("\n    ") }
-    out.push_str("]\n  }\n}")
+    out.push_str("]\n  }")
+
+    let unimpl_settings = collect_unimplemented_active_settings(cfg)
+    if cfg.config_warnings.len() > 0u64 {
+        out.push_str(",\n  \"config_warnings\": [")
+        for wi in 0u64..cfg.config_warnings.len() {
+            if wi > 0u64 { out.push_str(", ") }
+            std.json.push_str(mut out, cfg.config_warnings[wi])
+        }
+        out.push_byte(']')
+    }
+    if unimpl_settings.len() > 0u64 {
+        out.push_str(",\n  \"unimplemented_active_settings\": [")
+        for ui in 0u64..unimpl_settings.len() {
+            if ui > 0u64 { out.push_str(", ") }
+            std.json.push_str(mut out, unimpl_settings[ui])
+        }
+        out.push_byte(']')
+    }
+    out.push_str("\n}")
     try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
 }
 

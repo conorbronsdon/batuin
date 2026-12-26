@@ -129,6 +129,8 @@ pub struct Config {
     // [ui]
     pub ui_columns: Vec<str> = ["duration", "time", "command"],
     pub ui_syntax_highlight: bool = true,
+    // Diagnostics recorded during config.toml loading (malformed TOML, invalid UTF-8, etc.)
+    pub config_warnings: Vec<str> = [],
 }
 
 pub fn Config.default_with_dirs(config_dir: str, data_dir: str) -> Config {
@@ -224,6 +226,7 @@ pub fn Config.default_with_dirs(config_dir: str, data_dir: str) -> Config {
         tmux_height: "60%",
         ui_columns: default_ui_columns(),
         ui_syntax_highlight: true,
+        config_warnings: [],
     }
 }
 
@@ -303,12 +306,16 @@ priv fn extract_str_pairs_table(tbl: toml.Value) -> Vec<(str, str)> {
 }
 
 /// Applies parsed `config.toml` text onto `cfg` (with `~` expanded using `home`).
-/// Parses all 81/81 Atuin 18.24.5 configuration keys plus local path overrides and `[sync]`.
+/// Parses core runtime keys plus Atuin 18.24.5 compatibility keys; records malformed TOML syntax
+/// diagnostics in `cfg.config_warnings` instead of failing silently.
 pub fn parse_config_toml_into(mut cfg: Config, text: str, home: str) {
     let parsed: Option<toml.Value> = try {
         .Some(toml.parse(text)?)
     } catch {
-        toml.Error { .. } => .None,
+        toml.Error { line, col, msg, .. } => {
+            cfg.config_warnings.push("malformed config.toml at line ${line}, col ${col}: ${msg}")
+            .None
+        },
     }
     if parsed is .Some(doc) {
         // Local storage paths
@@ -508,6 +515,90 @@ pub fn parse_config_toml_into(mut cfg: Config, text: str, home: str) {
     }
 }
 
+/// Returns `true` when `key` is parsed for Atuin `config.toml` compatibility
+/// but not yet implemented at runtime in `batuin`.
+pub fn is_unimplemented_config_key(key: str) -> bool {
+    key == "dialect"
+        || key == "update_check"
+        || key == "update_channel"
+        || key == "local_timeout"
+        || key == "prefers_reduced_motion"
+        || key == "preview"
+        || key == "preview.strategy"
+        || key == "daemon.systemd_socket"
+        || key == "daemon.tcp_port"
+        || key == "pty_proxy"
+        || key == "pty_proxy.enabled"
+        || key == "theme"
+        || key == "theme.name"
+        || key == "theme.debug"
+        || key == "search.shells"
+        || key == "threads"
+        || key == "threads.capture"
+        || key == "threads.enabled"
+        || key == "threads.capture_tools"
+        || key == "threads.filter_mode"
+        || key == "threads.inline_height"
+        || key == "threads.resume_chooser"
+        || key == "threads.mouse"
+        || key == "threads.resume"
+        || key == "threads.resume.claude"
+        || key == "threads.resume.codex"
+        || key == "threads.resume.grok"
+        || key == "threads.resume.opencode"
+        || key == "threads.resume.pi"
+        || key == "tmux"
+        || key == "tmux.enabled"
+        || key == "tmux.width"
+        || key == "tmux.height"
+        || key == "ui.columns"
+}
+
+priv fn str_vec_eq(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Returns human-readable descriptions of any parsed-only (unimplemented at runtime)
+/// settings whose value in `cfg` differs from the default.
+pub fn collect_unimplemented_active_settings(cfg: Config) -> Vec<str> {
+    let out: Vec<str> = []
+    if cfg.dialect != "us" { out.push("dialect = \"${cfg.dialect}\"") }
+    if cfg.update_check { out.push("update_check = true") }
+    if cfg.update_channel != "stable" { out.push("update_channel = \"${cfg.update_channel}\"") }
+    if cfg.local_timeout != 2.0 { out.push("local_timeout = ${cfg.local_timeout}") }
+    if cfg.prefers_reduced_motion { out.push("prefers_reduced_motion = true") }
+    if cfg.preview_strategy != "auto" { out.push("preview.strategy = \"${cfg.preview_strategy}\"") }
+    if cfg.daemon_systemd_socket { out.push("daemon.systemd_socket = true") }
+    if cfg.daemon_tcp_port != 8889u64 { out.push("daemon.tcp_port = ${cfg.daemon_tcp_port}") }
+    if cfg.pty_proxy_enabled { out.push("pty_proxy.enabled = true") }
+    if cfg.theme_name.len() > 0u64 { out.push("theme.name = \"${cfg.theme_name}\"") }
+    if cfg.theme_debug { out.push("theme.debug = true") }
+    if cfg.search_shells.len() > 0u64 { out.push("search.shells (${cfg.search_shells.len()} entries)") }
+    if !cfg.threads_capture { out.push("threads.capture = false") }
+    if !cfg.threads_capture_tools { out.push("threads.capture_tools = false") }
+    if cfg.threads_filter_mode is .Some(v) { out.push("threads.filter_mode = \"${v}\"") }
+    if cfg.threads_inline_height is .Some(h) { out.push("threads.inline_height = ${h}") }
+    if cfg.threads_resume_chooser.len() > 0u64 { out.push("threads.resume_chooser = \"${cfg.threads_resume_chooser}\"") }
+    if cfg.threads_mouse { out.push("threads.mouse = true") }
+    if cfg.threads_resume_claude != "claude --resume {id}" { out.push("threads.resume.claude = \"${cfg.threads_resume_claude}\"") }
+    if cfg.threads_resume_codex != "codex resume {id}" { out.push("threads.resume.codex = \"${cfg.threads_resume_codex}\"") }
+    if cfg.threads_resume_grok != "grok --resume {id}" { out.push("threads.resume.grok = \"${cfg.threads_resume_grok}\"") }
+    if cfg.threads_resume_opencode != "opencode --session {id}" { out.push("threads.resume.opencode = \"${cfg.threads_resume_opencode}\"") }
+    if cfg.threads_resume_pi != "pi --session {id}" { out.push("threads.resume.pi = \"${cfg.threads_resume_pi}\"") }
+    if cfg.tmux_enabled { out.push("tmux.enabled = true") }
+    if cfg.tmux_width != "80%" { out.push("tmux.width = \"${cfg.tmux_width}\"") }
+    if cfg.tmux_height != "60%" { out.push("tmux.height = \"${cfg.tmux_height}\"") }
+    let def_cols = default_ui_columns()
+    if !str_vec_eq(cfg.ui_columns.view_of(), def_cols.view_of()) {
+        out.push("ui.columns (${cfg.ui_columns.len()} columns)")
+    }
+    out
+}
+
 /// Loads `Config` from explicit `(home, config_dir, data_dir)` paths (without reading process env overrides).
 pub fn load_config_from_dirs(home: str, config_dir: str, data_dir: str) -> Config needs { std.sys.Fs } {
     let cfg = Config.default_with_dirs(config_dir, data_dir)
@@ -517,7 +608,10 @@ pub fn load_config_from_dirs(home: str, config_dir: str, data_dir: str) -> Confi
         .Some(std.sys.Fs.read_text(config_file)?)
     } catch {
         std.sys.IoError { .. } => .None,
-        std.Malformed { .. } => .None,
+        std.Malformed { .. } => {
+            cfg.config_warnings.push("${config_file}: invalid UTF-8 in config.toml (ignored)")
+            .None
+        },
     }
 
     if raw_opt is .Some(text) {
@@ -526,11 +620,15 @@ pub fn load_config_from_dirs(home: str, config_dir: str, data_dir: str) -> Confi
     cfg
 }
 
-pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs } {
+pub fn load_config() -> Config needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let home = default_home()
     let config_dir = resolve_config_dir(home)
     let data_dir = resolve_data_dir(home)
     let cfg = load_config_from_dirs(home, config_dir, data_dir)
+
+    for wi in 0u64..cfg.config_warnings.len() {
+        std.sys.Stdio.eprintln("warning: ${config_dir}/config.toml: ${cfg.config_warnings[wi]}")
+    }
 
     // Environment overrides (Atuin-compatible)
     if std.sys.Env.var("ATUIN_DB_PATH") is .Some(v) {

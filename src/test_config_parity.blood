@@ -1,8 +1,9 @@
-/// Unit & integration tests for Track 2:
-/// - 100% Atuin 18.24.5 `config.toml` 81/81 key parsing + defaults + `config_resolved_value` + `default_config_toml`
-/// - `stats` Unicode `▮` bar, alignment, `common_prefix`, `common_subcommands`, `ignored_commands`, `--ngram-size`
+/// Unit & integration tests for config parsing, dead-config wiring, diagnostics, and stats:
+/// - Atuin 18.24.5 `config.toml` key parsing + defaults + `config_resolved_value` + `default_config_toml`
+/// - `bind_ctrl_r` & `bind_up_arrow` wiring in `shell_init`
+/// - `stats` Unicode `▮` bar, alignment, `common_prefix`, `common_subcommands`, `ignored_commands`, `--ngram-size`, and `command_chaining`
 /// - `store_failed = false` enforcement in `cmd_history_end`
-/// - `doctor` & `info` Atuin 18.24.5 schema parity
+/// - Malformed `config.toml` warnings & unimplemented key transparency in `config get/set/print` and `doctor`
 /// All tests run strictly in isolated `std.r#test.TempDir` paths — NEVER touching `~/.local/share/atuin/*`.
 namespace batuin
 
@@ -518,5 +519,283 @@ test "track2_doctor_info: Atuin 18.24.5 doctor JSON schema and info output secti
         assert sys_v.get_view("arch").is_some()
         assert sys_v.get_view("version").is_some()
         assert sys_v.get_view("disks").is_some()
+    }
+}
+
+test "track_c_shell_init: bind_ctrl_r=false and bind_up_arrow=false omit bindings across shells" {
+    provide { std.sys.Host } {
+        let cfg_both_off = Config.default()
+        cfg_both_off.bind_ctrl_r = false
+        cfg_both_off.bind_up_arrow = false
+
+        let z_off = generate_init_shell_with_config(cfg_both_off, "zsh", InitOptions.default()) ?? ""
+        assert z_off.contains("_batuin_search")
+        assert !z_off.contains("bindkey -M emacs '^r'")
+        assert !z_off.contains("bindkey -M viins '^r'")
+        assert !z_off.contains("bindkey -M emacs '^[[A'")
+        assert !z_off.contains("bindkey -M viins '^[[A'")
+
+        let b_off = generate_init_shell_with_config(cfg_both_off, "bash", InitOptions.default()) ?? ""
+        assert !b_off.contains("\"\\C-r\"")
+        assert !b_off.contains("\"\\e[A\"")
+
+        let f_off = generate_init_shell_with_config(cfg_both_off, "fish", InitOptions.default()) ?? ""
+        assert !f_off.contains("bind \\cr _batuin_search")
+        assert !f_off.contains("bind -k up")
+
+        let nu_off = generate_init_shell_with_config(cfg_both_off, "nu", InitOptions.default()) ?? ""
+        assert !nu_off.contains("name: batuin_search")
+        assert !nu_off.contains("name: batuin_up_search")
+
+        let x_off = generate_init_shell_with_config(cfg_both_off, "xonsh", InitOptions.default()) ?? ""
+        assert !x_off.contains("Keys.ControlR")
+        assert !x_off.contains("Keys.Up")
+
+        let ps_off = generate_init_shell_with_config(cfg_both_off, "powershell", InitOptions.default()) ?? ""
+        assert !ps_off.contains("-Chord Ctrl+r")
+        assert !ps_off.contains("-Chord UpArrow")
+
+        // Verify selective disable: bind_ctrl_r=false keeps Up-arrow, bind_up_arrow=false keeps Ctrl-R
+        let cfg_no_r = Config.default()
+        cfg_no_r.bind_ctrl_r = false
+        cfg_no_r.bind_up_arrow = true
+        let z_no_r = generate_init_shell_with_config(cfg_no_r, "zsh", InitOptions.default()) ?? ""
+        assert !z_no_r.contains("bindkey -M emacs '^r'")
+        assert z_no_r.contains("bindkey -M emacs '^[[A'")
+
+        let cfg_no_up = Config.default()
+        cfg_no_up.bind_ctrl_r = true
+        cfg_no_up.bind_up_arrow = false
+        let z_no_up = generate_init_shell_with_config(cfg_no_up, "zsh", InitOptions.default()) ?? ""
+        assert z_no_up.contains("bindkey -M emacs '^r'")
+        assert !z_no_up.contains("bindkey -M emacs '^[[A'")
+
+        // Verify CLI entry honors config + CLI flag union
+        provide { std.sys.Stdio.Capture } {
+            let args: [str; 3] = ["batuin", "init", "zsh"]
+            let rc = cmd_init_entry_with_config(cfg_no_r, args[0..3])
+            assert rc == 0u8
+            let out = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => "" }
+            assert !out.contains("bindkey -M emacs '^r'")
+            assert out.contains("bindkey -M emacs '^[[A'")
+
+            std.sys.Stdio.CaptureControl.clear_stdout()
+            let args2: [str; 4] = ["batuin", "init", "zsh", "--disable-up-arrow"]
+            let rc2 = cmd_init_entry_with_config(cfg_no_r, args2[0..4])
+            assert rc2 == 0u8
+            let out2 = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => "" }
+            assert !out2.contains("bindkey -M emacs '^r'")
+            assert !out2.contains("bindkey -M emacs '^[[A'")
+        }
+
+        // Verify cmd_init_entry_loaded reads bind_ctrl_r/bind_up_arrow directly from config.toml
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-tc-init")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let cfg_dir = "${root}/cfg"
+        let cfg_file = "${cfg_dir}/config.toml"
+        ensure_parent_dir(cfg_file)
+        let wrote = try { std.sys.write_text(cfg_file, "bind_ctrl_r = false\nbind_up_arrow = true\n")?; true } catch { _ => false }
+        assert wrote
+        let ep = std.sys.EnvPatch.new()
+        let ep1 = try { ep.set("ATUIN_CONFIG_DIR", cfg_dir)? } catch { _ => std.sys.EnvPatch.new() }
+        let ep2 = try { ep1.set("XDG_DATA_HOME", "${root}/data")? } catch { _ => std.sys.EnvPatch.new() }
+        provide { std.sys.Env.Overlay(move ep2), std.sys.Stdio.Capture } {
+            let args_ld: [str; 3] = ["batuin", "init", "bash"]
+            assert cmd_init_entry_loaded(args_ld[0..3]) == 0u8
+            let out_ld = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => "" }
+            assert !out_ld.contains("\"\\C-r\"")
+            assert out_ld.contains("\"\\e[A\"")
+        }
+    }
+}
+
+test "track_c_stats: command_chaining=true splits &&, ||, ;, | outside quotes and counts every chained command" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-tc-chain")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+
+        // Unit-test quote-aware splitting directly
+        let s1 = split_chained_commands("git status && cargo test | grep ok")
+        assert s1.len() == 3u64
+        assert s1[0] == "git status"
+        assert s1[1] == "cargo test"
+        assert s1[2] == "grep ok"
+
+        let s2 = split_chained_commands("echo 'a && b | c; d' || printf \"x || y\" ; rg foo\\;bar")
+        assert s2.len() == 3u64
+        assert s2[0] == "echo 'a && b | c; d'"
+        assert s2[1] == "printf \"x || y\""
+        assert s2[2] == "rg foo\\;bar"
+
+        let cfg = Config.default_with_dirs("${root}/cfg", "${root}/data")
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, false)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { assert false; return }
+        defer db.close()
+
+        let base_ts: i64 = 1_760_000_000_000_000_000i64
+        let cmds: [str; 2] = [
+            "git status && cargo test | grep ok",
+            "echo 'keep && inside quotes' ; cargo test || rg fail",
+        ]
+        for idx in 0u64..2u64 {
+            let ent = HistoryEntry {
+                id: "tcchain${idx}",
+                timestamp: base_ts + idx.to_i64() * 1_000_000_000i64,
+                duration: 5_000_000i64,
+                exit: 0i64,
+                command: cmds[idx].clone(),
+                cwd: "/tmp",
+                session: "s-chain",
+                hostname: "h:u",
+                deleted_at: .None,
+                author: .None,
+                intent: .None,
+                shell: .None,
+                author_kind: .None,
+            }
+            let _ = try { history_save(db, ent)? } catch { _ => () }
+        }
+
+        let tbl_opt: Option<HistoryTable> = try {
+            .Some(history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, false, 0u64)?)
+        } catch { _ => .None }
+        let .Some(tbl) = tbl_opt else { assert false; return }
+
+        // With command_chaining = false: only first command per row is counted (2 total)
+        cfg.command_chaining = false
+        let out_off = format_stats_table(cfg, tbl, 10u64, 1u64)
+        assert out_off.contains("Total commands:   2\n")
+        assert !out_off.contains("cargo test")
+        assert !out_off.contains("grep")
+
+        // With command_chaining = true: all 6 chained/piped commands counted (cargo test x2, git status x1, grep x1, echo x1, rg x1)
+        cfg.command_chaining = true
+        let out_on = format_stats_table(cfg, tbl, 10u64, 1u64)
+        assert out_on.contains("[▮▮▮▮▮▮▮▮▮▮] 2 cargo test")
+        assert out_on.contains("1 git status")
+        assert out_on.contains("1 grep")
+        assert out_on.contains("1 echo")
+        assert out_on.contains("1 rg")
+        assert out_on.contains("Total commands:   6\n")
+        assert out_on.contains("Unique commands:  5\n")
+
+        // N-grams also traverse chained segments chronologically
+        let out_ng = format_stats_table(cfg, tbl, 10u64, 2u64)
+        assert out_ng.contains("git status -> cargo test")
+        assert out_ng.contains("cargo test -> grep")
+    }
+}
+
+test "track_c_config_diagnostics: malformed config.toml warnings and unimplemented key transparency" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-tc-diag")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let cfg_dir = "${root}/cfg"
+        let data_dir = "${root}/data"
+        let cfg_file = "${cfg_dir}/config.toml"
+        ensure_parent_dir(cfg_file)
+
+        // 1. Malformed TOML records a diagnostic warning in cfg.config_warnings and surfaces on stderr + doctor JSON
+        let broken_toml = "[theme\nname = \"unclosed\n"
+        let wrote = try { std.sys.write_text(cfg_file, broken_toml)?; true } catch { _ => false }
+        assert wrote
+
+        let broken_cfg = load_config_from_dirs(root, cfg_dir, data_dir)
+        assert broken_cfg.config_warnings.len() == 1u64
+        assert broken_cfg.config_warnings[0].contains("malformed config.toml")
+
+        // Verify load_config() emits warning to stderr
+        let ep = std.sys.EnvPatch.new()
+        let ep1 = try { ep.set("ATUIN_CONFIG_DIR", cfg_dir)? } catch { _ => std.sys.EnvPatch.new() }
+        let ep2 = try { ep1.set("XDG_DATA_HOME", "${root}/xdg-data")? } catch { _ => std.sys.EnvPatch.new() }
+        provide { std.sys.Env.Overlay(move ep2), std.sys.Stdio.Capture } {
+            let loaded = load_config()
+            assert loaded.config_warnings.len() == 1u64
+            let err_txt = try { std.sys.Stdio.Capture.stderr_text()? } catch { _ => "" }
+            assert err_txt.contains("warning:")
+            assert err_txt.contains("malformed config.toml")
+        }
+
+        // Verify doctor JSON includes config_warnings array when malformed
+        let doc_broken_json = format_doctor_json(broken_cfg)
+        let parsed_b: Option<std.json.Value> = try { .Some(std.json.Value.parse(doc_broken_json)?) } catch { _ => .None }
+        let .Some(bv) = parsed_b else { assert false; return }
+        let .Some(cw_v) = bv.get_view("config_warnings") else { assert false; return }
+        assert cw_v is std.json.Value.List { items } && items.len() == 1u64
+
+        // 2. Unimplemented key classification & non-default audit in doctor + config get/set stderr notes
+        assert is_unimplemented_config_key("theme.name")
+        assert is_unimplemented_config_key("tmux.enabled")
+        assert is_unimplemented_config_key("preview.strategy")
+        assert is_unimplemented_config_key("daemon.tcp_port")
+        assert is_unimplemented_config_key("ui.columns")
+        assert is_unimplemented_config_key("prefers_reduced_motion")
+        assert !is_unimplemented_config_key("bind_ctrl_r")
+        assert !is_unimplemented_config_key("bind_up_arrow")
+        assert !is_unimplemented_config_key("command_chaining")
+        assert !is_unimplemented_config_key("search_mode")
+        assert !is_unimplemented_config_key("keys.scroll_exits")
+        assert !is_unimplemented_config_key("word_jump_mode")
+        assert !is_unimplemented_config_key("network_timeout")
+        assert !is_unimplemented_config_key("search.filters")
+
+        // Default config has zero unimplemented active settings
+        let clean_cfg = Config.default_with_dirs("${root}/clean-cfg", data_dir)
+        assert collect_unimplemented_active_settings(clean_cfg).len() == 0u64
+
+        // Non-default unimplemented settings show up in audit helper + doctor JSON
+        let custom_cfg = Config.default_with_dirs("${root}/custom-cfg", data_dir)
+        custom_cfg.theme_name = "autumn"
+        custom_cfg.tmux_enabled = true
+        custom_cfg.daemon_tcp_port = 9999u64
+        let unimpl = collect_unimplemented_active_settings(custom_cfg)
+        assert unimpl.len() == 3u64
+
+        let doc_custom_json = format_doctor_json(custom_cfg)
+        let parsed_c: Option<std.json.Value> = try { .Some(std.json.Value.parse(doc_custom_json)?) } catch { _ => .None }
+        let .Some(cv) = parsed_c else { assert false; return }
+        let .Some(ua_v) = cv.get_view("unimplemented_active_settings") else { assert false; return }
+        assert ua_v is std.json.Value.List { items } && items.len() == 3u64
+        assert doc_custom_json.contains("theme.name")
+        assert doc_custom_json.contains("tmux.enabled")
+        assert doc_custom_json.contains("daemon.tcp_port")
+
+        // Verify `config set` and `config get` emit stderr note for parsed-only keys (and keep stdout clean)
+        provide { std.sys.Stdio.Capture } {
+            let set_args: [str; 5] = ["batuin", "config", "set", "theme.name", "autumn"]
+            assert cmd_config_entry(custom_cfg, set_args[0..5]) == 0u8
+            let err_set = try { std.sys.Stdio.Capture.stderr_text()? } catch { _ => "" }
+            assert err_set.contains("not yet implemented at runtime in batuin")
+
+            std.sys.Stdio.CaptureControl.clear_stdout()
+            std.sys.Stdio.CaptureControl.clear_stderr()
+            let get_args: [str; 4] = ["batuin", "config", "get", "theme.name"]
+            assert cmd_config_entry(custom_cfg, get_args[0..4]) == 0u8
+            let out_get = try { std.sys.Stdio.Capture.stdout_text()? } catch { _ => "" }
+            let err_get = try { std.sys.Stdio.Capture.stderr_text()? } catch { _ => "" }
+            assert out_get.trim() == "autumn"
+            assert err_get.contains("not yet implemented at runtime in batuin")
+
+            // Active key should NOT emit unimplemented note
+            std.sys.Stdio.CaptureControl.clear_stdout()
+            std.sys.Stdio.CaptureControl.clear_stderr()
+            let get_active: [str; 4] = ["batuin", "config", "get", "bind_ctrl_r"]
+            assert cmd_config_entry(custom_cfg, get_active[0..4]) == 0u8
+            let err_active = try { std.sys.Stdio.Capture.stderr_text()? } catch { _ => "" }
+            assert !err_active.contains("not yet implemented")
+        }
+
+        // Verify `default_config_toml()` labels compatibility placeholders explicitly
+        let dcfg = default_config_toml()
+        assert dcfg.contains("[compat: parsed-only")
+        assert !dcfg.contains("81/81")
     }
 }
