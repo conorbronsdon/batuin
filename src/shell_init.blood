@@ -9,6 +9,7 @@ pub struct InitOptions {
     pub disable_ai: bool = false,
     pub bind_ai_resume: bool = false,
     pub bin_name: str = "batuin",
+    pub pty_proxy_enabled: bool = false,
 }
 
 pub fn InitOptions.default() -> InitOptions {
@@ -18,7 +19,78 @@ pub fn InitOptions.default() -> InitOptions {
         disable_ai: false,
         bind_ai_resume: false,
         bin_name: "batuin",
+        pty_proxy_enabled: false,
     }
+}
+
+/// Emits the guarded `pty-proxy` auto-exec preamble when `[pty_proxy] enabled = true`.
+/// Checks interactive shell, TTY, and `BATUIN_PTY_PROXY`/`ATUIN_PTY_PROXY`/`ATUIN_PTY_PROXY_ACTIVE`/`ATUIN_PTY_PROXY_FAILED`
+/// before re-execing into `<bin> pty-proxy`. Supported shells: `zsh`, `bash`, `fish`, `nu`.
+pub fn generate_init_pty_proxy_preamble(shell: str, bin: str) -> str {
+    let b = resolve_cli_bin_name(bin)
+    if shell == "zsh" {
+        let out = std.bytes.Bytes.with_capacity(768u64)
+        out.push_str("# ${b} pty-proxy auto-init (zsh)\n")
+        out.push_str("if [[ \"$$-\" == *i* ]] && [[ -t 0 ]] && [[ -t 1 ]] && [[ -z \"$${ZSH_EXECUTION_STRING+x}\" ]] && [[ -z \"$${BATUIN_PTY_PROXY-}\" ]] && [[ -z \"$${ATUIN_PTY_PROXY-}\" ]] && [[ -z \"$${ATUIN_PTY_PROXY_ACTIVE-}\" ]] && [[ -z \"$${ATUIN_PTY_PROXY_FAILED-}\" ]]; then\n")
+        out.push_str("    if command -v ${b} >/dev/null 2>&1; then\n")
+        out.push_str("        __batuin_pty_zsh=\"$${$${ZSH_ARGZERO#-}:c}\"\n")
+        out.push_str("        [[ -z \"$$__batuin_pty_zsh\" || ! -x \"$$__batuin_pty_zsh\" ]] && __batuin_pty_zsh=\"$${SHELL:-zsh}\"\n")
+        out.push_str("        if [[ -o login ]]; then\n")
+        out.push_str("            exec ${b} pty-proxy --shell \"$$__batuin_pty_zsh\" --shell -l\n")
+        out.push_str("        else\n")
+        out.push_str("            exec ${b} pty-proxy --shell \"$$__batuin_pty_zsh\"\n")
+        out.push_str("        fi\n")
+        out.push_str("    fi\n")
+        out.push_str("fi\n\n")
+        return try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    }
+    if shell == "bash" {
+        let out = std.bytes.Bytes.with_capacity(640u64)
+        out.push_str("# ${b} pty-proxy auto-init (bash)\n")
+        out.push_str("if [[ \"$$-\" == *i* ]] && [[ \"$$-\" != *c* ]] && [[ -t 0 ]] && [[ -t 1 ]] && [[ -z \"$${BATUIN_PTY_PROXY-}\" ]] && [[ -z \"$${ATUIN_PTY_PROXY-}\" ]] && [[ -z \"$${ATUIN_PTY_PROXY_ACTIVE-}\" ]] && [[ -z \"$${ATUIN_PTY_PROXY_FAILED-}\" ]]; then\n")
+        out.push_str("    if command -v ${b} >/dev/null 2>&1; then\n")
+        out.push_str("        if shopt -q login_shell; then\n")
+        out.push_str("            exec ${b} pty-proxy --shell \"$${BASH:-bash}\" --shell -l\n")
+        out.push_str("        else\n")
+        out.push_str("            exec ${b} pty-proxy --shell \"$${BASH:-bash}\"\n")
+        out.push_str("        fi\n")
+        out.push_str("    fi\n")
+        out.push_str("fi\n\n")
+        return try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    }
+    if shell == "fish" {
+        let out = std.bytes.Bytes.with_capacity(640u64)
+        out.push_str("# ${b} pty-proxy auto-init (fish)\n")
+        out.push_str("if status is-interactive; and test -t 1; and not set -q BATUIN_PTY_PROXY; and not set -q ATUIN_PTY_PROXY; and not set -q ATUIN_PTY_PROXY_ACTIVE; and not set -q ATUIN_PTY_PROXY_FAILED\n")
+        out.push_str("    if type -q ${b}\n")
+        out.push_str("        set -l __batuin_pty_args --shell (status fish-path)\n")
+        out.push_str("        if status is-login\n")
+        out.push_str("            set -a __batuin_pty_args --shell -l\n")
+        out.push_str("        end\n")
+        out.push_str("        if test -t 0\n")
+        out.push_str("            exec ${b} pty-proxy $$__batuin_pty_args\n")
+        out.push_str("        else\n")
+        out.push_str("            exec ${b} pty-proxy $$__batuin_pty_args </dev/tty\n")
+        out.push_str("        end\n")
+        out.push_str("    end\n")
+        out.push_str("end\n\n")
+        return try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    }
+    if shell == "nu" || shell == "nushell" {
+        let out = std.bytes.Bytes.with_capacity(640u64)
+        out.push_str("# ${b} pty-proxy auto-init (nu)\n")
+        out.push_str("if (is-terminal --stdin) and (is-terminal --stdout) and ('BATUIN_PTY_PROXY' not-in $$env) and ('ATUIN_PTY_PROXY' not-in $$env) and ('ATUIN_PTY_PROXY_ACTIVE' not-in $$env) and ('ATUIN_PTY_PROXY_FAILED' not-in $$env) {\n")
+        out.push_str("    if (which ${b} | is-not-empty) {\n")
+        out.push_str("        mut pty_proxy_args = [--shell $$nu.current-exe]\n")
+        out.push_str("        if $$nu.is-login {\n")
+        out.push_str("            $$pty_proxy_args = ($$pty_proxy_args ++ [--shell -l])\n")
+        out.push_str("        }\n")
+        out.push_str("        exec ${b} pty-proxy ...$$pty_proxy_args\n")
+        out.push_str("    }\n")
+        out.push_str("}\n\n")
+        return try { out.to_str()? } catch { std.Malformed { .. } => "" }
+    }
+    ""
 }
 
 /// Extracts the basename from `argv0` (e.g. `/home/user/.atuin/bin/atuin` -> `atuin`),
@@ -59,7 +131,10 @@ pub fn generate_init_zsh(disable_ctrl_r: bool, disable_up_arrow: bool) -> str {
 
 pub fn generate_init_zsh_opts(opts: InitOptions) -> str {
     let bin = effective_bin_name(opts)
-    let out = std.bytes.Bytes.with_capacity(4096u64)
+    let out = std.bytes.Bytes.with_capacity(4608u64)
+    if opts.pty_proxy_enabled {
+        out.push_str(generate_init_pty_proxy_preamble("zsh", bin))
+    }
     out.push_str("# ${bin} zsh integration (MIT)\n")
     out.push_str("autoload -U add-zsh-hook\n")
     out.push_str("zmodload zsh/datetime 2>/dev/null\n\n")
@@ -198,7 +273,10 @@ pub fn generate_init_bash(disable_ctrl_r: bool, disable_up_arrow: bool) -> str {
 
 pub fn generate_init_bash_opts(opts: InitOptions) -> str {
     let bin = effective_bin_name(opts)
-    let out = std.bytes.Bytes.with_capacity(4608u64)
+    let out = std.bytes.Bytes.with_capacity(5120u64)
+    if opts.pty_proxy_enabled {
+        out.push_str(generate_init_pty_proxy_preamble("bash", bin))
+    }
     out.push_str("# ${bin} bash integration (MIT)\n")
     out.push_str("[[ $$- == *i* ]] || return 0\n")
     out.push_str("[[ \"$${__batuin_initialized:-}\" == \"true\" ]] && return 0\n")
@@ -363,7 +441,10 @@ pub fn generate_init_fish(disable_ctrl_r: bool, disable_up_arrow: bool) -> str {
 
 pub fn generate_init_fish_opts(opts: InitOptions) -> str {
     let bin = effective_bin_name(opts)
-    let out = std.bytes.Bytes.with_capacity(2560u64)
+    let out = std.bytes.Bytes.with_capacity(3072u64)
+    if opts.pty_proxy_enabled {
+        out.push_str(generate_init_pty_proxy_preamble("fish", bin))
+    }
     out.push_str("# ${bin} fish integration (MIT)\n")
     out.push_str("if not set -q ATUIN_SESSION; or test \"$$ATUIN_SHLVL\" != \"$$SHLVL\"\n")
     out.push_str("    set -gx ATUIN_SESSION (${bin} uuid)\n")
@@ -445,7 +526,10 @@ pub fn generate_init_fish_opts(opts: InitOptions) -> str {
 
 pub fn generate_init_nu(opts: InitOptions) -> str {
     let bin = effective_bin_name(opts)
-    let out = std.bytes.Bytes.with_capacity(2560u64)
+    let out = std.bytes.Bytes.with_capacity(3072u64)
+    if opts.pty_proxy_enabled {
+        out.push_str(generate_init_pty_proxy_preamble("nu", bin))
+    }
     out.push_str("# ${bin} nushell integration (MIT)\n")
     out.push_str("# Source this in your ~/.config/nushell/config.nu\n\n")
     out.push_str("if 'ATUIN_SESSION' not-in $$env or ('ATUIN_SHLVL' not-in $$env) or ($$env.ATUIN_SHLVL != ($$env.SHLVL? | default \"\")) {\n")
@@ -697,7 +781,7 @@ pub fn generate_init_powershell(opts: InitOptions) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => "" }
 }
 
-/// Builds default `InitOptions` honoring `cfg.bind_ctrl_r` and `cfg.bind_up_arrow`.
+/// Builds default `InitOptions` honoring `cfg.bind_ctrl_r`, `cfg.bind_up_arrow`, and `cfg.pty_proxy_enabled`.
 pub fn init_options_from_config(cfg: Config) -> InitOptions {
     InitOptions {
         disable_ctrl_r: !cfg.bind_ctrl_r,
@@ -705,6 +789,7 @@ pub fn init_options_from_config(cfg: Config) -> InitOptions {
         disable_ai: false,
         bind_ai_resume: false,
         bin_name: "batuin",
+        pty_proxy_enabled: cfg.pty_proxy_enabled,
     }
 }
 
@@ -718,7 +803,7 @@ pub fn generate_init_shell(shell: str, opts: InitOptions) -> Option<str> {
     .None
 }
 
-/// Generates a shell init script merging `cfg.bind_ctrl_r` / `cfg.bind_up_arrow` with explicit `opts`.
+/// Generates a shell init script merging `cfg.bind_ctrl_r` / `cfg.bind_up_arrow` / `cfg.pty_proxy_enabled` with explicit `opts`.
 pub fn generate_init_shell_with_config(cfg: Config, shell: str, opts: InitOptions) -> Option<str> {
     let merged = InitOptions {
         disable_ctrl_r: opts.disable_ctrl_r || !cfg.bind_ctrl_r,
@@ -726,6 +811,7 @@ pub fn generate_init_shell_with_config(cfg: Config, shell: str, opts: InitOption
         disable_ai: opts.disable_ai,
         bind_ai_resume: opts.bind_ai_resume,
         bin_name: opts.bin_name.clone(),
+        pty_proxy_enabled: opts.pty_proxy_enabled || cfg.pty_proxy_enabled,
     }
     generate_init_shell(shell, merged)
 }
