@@ -672,16 +672,10 @@ pub fn is_unimplemented_config_key(key: str) -> bool {
         || key == "update_channel"
         || key == "local_timeout"
         || key == "prefers_reduced_motion"
-        || key == "preview"
-        || key == "preview.strategy"
         || key == "daemon.systemd_socket"
         || key == "daemon.tcp_port"
         || key == "pty_proxy"
         || key == "pty_proxy.enabled"
-        || key == "theme"
-        || key == "theme.name"
-        || key == "theme.debug"
-        || key == "search.shells"
         || key == "threads"
         || key == "threads.capture"
         || key == "threads.enabled"
@@ -696,11 +690,6 @@ pub fn is_unimplemented_config_key(key: str) -> bool {
         || key == "threads.resume.grok"
         || key == "threads.resume.opencode"
         || key == "threads.resume.pi"
-        || key == "tmux"
-        || key == "tmux.enabled"
-        || key == "tmux.width"
-        || key == "tmux.height"
-        || key == "ui.columns"
 }
 
 priv fn str_vec_eq(a: [str], b: [str]) -> bool {
@@ -720,13 +709,9 @@ pub fn collect_unimplemented_active_settings(cfg: Config) -> Vec<str> {
     if cfg.update_channel != "stable" { out.push("update_channel = \"${cfg.update_channel}\"") }
     if cfg.local_timeout != 2.0 { out.push("local_timeout = ${cfg.local_timeout}") }
     if cfg.prefers_reduced_motion { out.push("prefers_reduced_motion = true") }
-    if cfg.preview_strategy != "auto" { out.push("preview.strategy = \"${cfg.preview_strategy}\"") }
     if cfg.daemon_systemd_socket { out.push("daemon.systemd_socket = true") }
     if cfg.daemon_tcp_port != 8889u64 { out.push("daemon.tcp_port = ${cfg.daemon_tcp_port}") }
     if cfg.pty_proxy_enabled { out.push("pty_proxy.enabled = true") }
-    if cfg.theme_name.len() > 0u64 { out.push("theme.name = \"${cfg.theme_name}\"") }
-    if cfg.theme_debug { out.push("theme.debug = true") }
-    if cfg.search_shells.len() > 0u64 { out.push("search.shells (${cfg.search_shells.len()} entries)") }
     if !cfg.threads_capture { out.push("threads.capture = false") }
     if !cfg.threads_capture_tools { out.push("threads.capture_tools = false") }
     if cfg.threads_filter_mode is .Some(v) { out.push("threads.filter_mode = \"${v}\"") }
@@ -738,13 +723,6 @@ pub fn collect_unimplemented_active_settings(cfg: Config) -> Vec<str> {
     if cfg.threads_resume_grok != "grok --resume {id}" { out.push("threads.resume.grok = \"${cfg.threads_resume_grok}\"") }
     if cfg.threads_resume_opencode != "opencode --session {id}" { out.push("threads.resume.opencode = \"${cfg.threads_resume_opencode}\"") }
     if cfg.threads_resume_pi != "pi --session {id}" { out.push("threads.resume.pi = \"${cfg.threads_resume_pi}\"") }
-    if cfg.tmux_enabled { out.push("tmux.enabled = true") }
-    if cfg.tmux_width != "80%" { out.push("tmux.width = \"${cfg.tmux_width}\"") }
-    if cfg.tmux_height != "60%" { out.push("tmux.height = \"${cfg.tmux_height}\"") }
-    let def_cols = default_ui_columns()
-    if !str_vec_eq(cfg.ui_columns.view_of(), def_cols.view_of()) {
-        out.push("ui.columns (${cfg.ui_columns.len()} columns)")
-    }
     out
 }
 
