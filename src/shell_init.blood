@@ -1,6 +1,6 @@
 /// Clean-room MIT shell hook generator (`batuin init zsh|bash|fish|nu|xonsh|powershell`).
 /// Uses Atuin-compatible env vars (`ATUIN_SESSION`, `ATUIN_HISTORY_ID`, `ATUIN_QUERY`, `ATUIN_SHELL`)
-/// and `__atuin_accept__:` protocol so batuin works as a drop-in replacement for atuin.
+/// and the `__atuin_accept__:` protocol.
 namespace batuin
 
 pub struct InitOptions {
@@ -697,6 +697,17 @@ pub fn generate_init_powershell(opts: InitOptions) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => "" }
 }
 
+/// Builds default `InitOptions` honoring `cfg.bind_ctrl_r` and `cfg.bind_up_arrow`.
+pub fn init_options_from_config(cfg: Config) -> InitOptions {
+    InitOptions {
+        disable_ctrl_r: !cfg.bind_ctrl_r,
+        disable_up_arrow: !cfg.bind_up_arrow,
+        disable_ai: false,
+        bind_ai_resume: false,
+        bin_name: "batuin",
+    }
+}
+
 pub fn generate_init_shell(shell: str, opts: InitOptions) -> Option<str> {
     if shell == "zsh" { return .Some(generate_init_zsh_opts(opts)) }
     if shell == "bash" { return .Some(generate_init_bash_opts(opts)) }
@@ -707,9 +718,21 @@ pub fn generate_init_shell(shell: str, opts: InitOptions) -> Option<str> {
     .None
 }
 
-pub fn cmd_init_entry(args: [str]) -> u8 needs { std.sys.Stdio } {
+/// Generates a shell init script merging `cfg.bind_ctrl_r` / `cfg.bind_up_arrow` with explicit `opts`.
+pub fn generate_init_shell_with_config(cfg: Config, shell: str, opts: InitOptions) -> Option<str> {
+    let merged = InitOptions {
+        disable_ctrl_r: opts.disable_ctrl_r || !cfg.bind_ctrl_r,
+        disable_up_arrow: opts.disable_up_arrow || !cfg.bind_up_arrow,
+        disable_ai: opts.disable_ai,
+        bind_ai_resume: opts.bind_ai_resume,
+        bin_name: opts.bin_name.clone(),
+    }
+    generate_init_shell(shell, merged)
+}
+
+pub fn cmd_init_entry_with_config(cfg: Config, args: [str]) -> u8 needs { std.sys.Stdio } {
     let shell = ""
-    let opts = InitOptions.default()
+    let opts = init_options_from_config(cfg)
     if args.len() > 0u64 {
         opts.bin_name = resolve_cli_bin_name(args[0])
     }
@@ -740,4 +763,14 @@ pub fn cmd_init_entry(args: [str]) -> u8 needs { std.sys.Stdio } {
     let bin = effective_bin_name(opts)
     std.sys.Stdio.eprintln("usage: ${bin} init <zsh|bash|fish|nu|xonsh|powershell> [--disable-ctrl-r] [--disable-up-arrow] [--disable-ai] [--bind-ai-resume]")
     2u8
+}
+
+/// Loads `config.toml` via `load_config()` and runs `batuin init` honoring `bind_ctrl_r` / `bind_up_arrow`.
+pub fn cmd_init_entry_loaded(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let cfg = load_config()
+    cmd_init_entry_with_config(cfg, args)
+}
+
+pub fn cmd_init_entry(args: [str]) -> u8 needs { std.sys.Stdio } {
+    cmd_init_entry_with_config(Config.default(), args)
 }
