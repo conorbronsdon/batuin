@@ -10,6 +10,8 @@ pub extern service SysNative {
     fn chmod_0600(path: [u8]) -> i32 = "batuin_sys_chmod_0600"
     fn isatty_stdin() -> i32 = "batuin_sys_isatty_stdin"
     fn isatty_stdout() -> i32 = "batuin_sys_isatty_stdout"
+    fn copy_clipboard(data: [u8]) -> i32 = "batuin_sys_copy_clipboard"
+    fn open_browser(url: [u8]) -> i32 = "batuin_sys_open_browser"
 }
 
 pub fn sys_wall_time_ns() -> i64 needs { SysNative } {
@@ -65,6 +67,16 @@ pub fn sys_isatty_stdin() -> bool needs { SysNative } {
 
 pub fn sys_isatty_stdout() -> bool needs { SysNative } {
     SysNative.isatty_stdout() != 0i32
+}
+
+pub fn sys_copy_clipboard(text: str) -> bool needs { SysNative } {
+    let b: [u8] = text
+    SysNative.copy_clipboard(b) == 0i32
+}
+
+pub fn sys_open_browser(url: str) -> bool needs { SysNative } {
+    let b: [u8] = url
+    SysNative.open_browser(b) != 0i32
 }
 
 pub fn io_print(s: str) needs { std.sys.Stdio } {

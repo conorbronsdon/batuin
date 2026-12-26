@@ -668,6 +668,7 @@ pub fn main() -> u8 {
         SysNative,
         RegexNative,
         DaemonNative,
+        ZstdNative,
     } {
         let _ = SodiumNative.init()
         let raw_args = std.os.args()

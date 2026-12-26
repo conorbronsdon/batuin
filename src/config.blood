@@ -22,6 +22,27 @@ pub fn default_ui_columns() -> Vec<str> {
     ["duration", "time", "command"]
 }
 
+pub struct KeymapRule {
+    pub mode: str,
+    pub key: str,
+    pub when_cond: str,
+    pub action: str,
+}
+
+pub struct UiColumnSpec {
+    pub col_type: str,
+    pub width: Option<u64>,
+    pub expand: bool,
+}
+
+pub fn default_ui_column_specs() -> Vec<UiColumnSpec> {
+    [
+        UiColumnSpec { col_type: "duration", width: .None, expand: false },
+        UiColumnSpec { col_type: "time", width: .None, expand: false },
+        UiColumnSpec { col_type: "command", width: .None, expand: true },
+    ]
+}
+
 pub struct Config {
     pub config_dir: str,
     pub data_dir: str,
@@ -128,7 +149,18 @@ pub struct Config {
     pub tmux_height: str = "60%",
     // [ui]
     pub ui_columns: Vec<str> = ["duration", "time", "command"],
+    pub ui_column_specs: Vec<UiColumnSpec> = [],
     pub ui_syntax_highlight: bool = true,
+    // Wave 1 Atuin 18.24.5 TUI / Search / Theme / Hub parity fields
+    pub no_mouse: bool = false,
+    pub smart_sort: bool = false,
+    pub keymap_mode_shell: str = "auto",
+    pub sync_protocol: str = "auto",
+    pub theme_max_depth: u64 = 10u64,
+    pub search_recency_score_multiplier: f64 = 1.0,
+    pub search_frequency_score_multiplier: f64 = 1.0,
+    pub search_frecency_score_multiplier: f64 = 1.0,
+    pub keymap_rules: Vec<KeymapRule> = [],
     // Diagnostics recorded during config.toml loading (malformed TOML, invalid UTF-8, etc.)
     pub config_warnings: Vec<str> = [],
 }
@@ -225,7 +257,17 @@ pub fn Config.default_with_dirs(config_dir: str, data_dir: str) -> Config {
         tmux_width: "80%",
         tmux_height: "60%",
         ui_columns: default_ui_columns(),
+        ui_column_specs: default_ui_column_specs(),
         ui_syntax_highlight: true,
+        no_mouse: false,
+        smart_sort: false,
+        keymap_mode_shell: "auto",
+        sync_protocol: "auto",
+        theme_max_depth: 10u64,
+        search_recency_score_multiplier: 1.0,
+        search_frequency_score_multiplier: 1.0,
+        search_frecency_score_multiplier: 1.0,
+        keymap_rules: [],
         config_warnings: [],
     }
 }
@@ -290,6 +332,77 @@ priv fn extract_ui_columns(doc: toml.Value, key: str) -> Vec<str> {
         }
     }
     out
+}
+
+priv fn extract_ui_column_specs(doc: toml.Value, key: str) -> Vec<UiColumnSpec> {
+    let out: Vec<UiColumnSpec> = []
+    if doc.get_array(key) is .Some(items) {
+        for item in items {
+            if item is toml.Value.Str(s) {
+                if s.len() > 0u64 {
+                    out.push(UiColumnSpec {
+                        col_type: s.clone(),
+                        width: .None,
+                        expand: s == "command",
+                    })
+                }
+            } else if item is toml.Value.Table { .. } {
+                if item.get_str("type") is .Some(t) {
+                    if t.len() > 0u64 {
+                        let w: Option<u64> = match item.get_int("width") {
+                            .Some(v) => if v > 0i64 { .Some(v.to_u64()) } else { .None },
+                            .None => .None,
+                        }
+                        let exp = match item.get_bool("expand") {
+                            .Some(b) => b,
+                            .None => t == "command",
+                        }
+                        out.push(UiColumnSpec { col_type: t.clone(), width: w, expand: exp })
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn extract_keymap_mode_rules(mode: str, tbl: toml.Value, mut out: Vec<KeymapRule>) {
+    if tbl is toml.Value.Table { entries } {
+        for i in 0u64..entries.len() {
+            let ent = entries[i]
+            let key_name = ent.key.clone()
+            if ent.value is toml.Value.Str(act) {
+                out.push(KeymapRule {
+                    mode: mode.clone(),
+                    key: key_name.clone(),
+                    when_cond: "",
+                    action: act.clone(),
+                })
+            } else if ent.value is toml.Value.Array { items } {
+                for j in 0u64..items.len() {
+                    let rule_val = items[j]
+                    if rule_val is toml.Value.Table { .. } {
+                        if rule_val.get_str("action") is .Some(act) {
+                            let when_c = rule_val.get_str("when") ?? ""
+                            out.push(KeymapRule {
+                                mode: mode.clone(),
+                                key: key_name.clone(),
+                                when_cond: when_c,
+                                action: act.clone(),
+                            })
+                        }
+                    } else if rule_val is toml.Value.Str(act) {
+                        out.push(KeymapRule {
+                            mode: mode.clone(),
+                            key: key_name.clone(),
+                            when_cond: "",
+                            action: act.clone(),
+                        })
+                    }
+                }
+            }
+        }
+    }
 }
 
 priv fn extract_str_pairs_table(tbl: toml.Value) -> Vec<(str, str)> {
@@ -386,6 +499,23 @@ pub fn parse_config_toml_into(mut cfg: Config, text: str, home: str) {
         }
         if doc.get_bool("prefers_reduced_motion") is .Some(v) { cfg.prefers_reduced_motion = v }
         if doc.get_bool("store_failed") is .Some(v) { cfg.store_failed = v }
+        if doc.get_bool("no_mouse") is .Some(v) { cfg.no_mouse = v }
+        if doc.get_bool("smart_sort") is .Some(v) { cfg.smart_sort = v }
+        if doc.get_str("keymap_mode_shell") is .Some(v) { cfg.keymap_mode_shell = v }
+        if doc.get_str("sync_protocol") is .Some(v) { cfg.sync_protocol = v }
+
+        // [keymap]
+        if doc.get_table("keymap") is .Some(kmt) {
+            let parsed_rules: Vec<KeymapRule> = []
+            if kmt.get_table("emacs") is .Some(t) { extract_keymap_mode_rules("emacs", t, mut parsed_rules) }
+            if kmt.get_table("vim-normal") is .Some(t) { extract_keymap_mode_rules("vim-normal", t, mut parsed_rules) }
+            if kmt.get_table("vim_normal") is .Some(t) { extract_keymap_mode_rules("vim-normal", t, mut parsed_rules) }
+            if kmt.get_table("vim-insert") is .Some(t) { extract_keymap_mode_rules("vim-insert", t, mut parsed_rules) }
+            if kmt.get_table("vim_insert") is .Some(t) { extract_keymap_mode_rules("vim-insert", t, mut parsed_rules) }
+            if kmt.get_table("inspector") is .Some(t) { extract_keymap_mode_rules("inspector", t, mut parsed_rules) }
+            if kmt.get_table("prefix") is .Some(t) { extract_keymap_mode_rules("prefix", t, mut parsed_rules) }
+            cfg.keymap_rules = parsed_rules
+        }
 
         // [stats]
         if doc.get_table("stats") is .Some(stt) {
@@ -442,6 +572,9 @@ pub fn parse_config_toml_into(mut cfg: Config, text: str, home: str) {
         if doc.get_table("theme") is .Some(tt) {
             if tt.get_str("name") is .Some(s) { cfg.theme_name = s }
             if tt.get_bool("debug") is .Some(b) { cfg.theme_debug = b }
+            if tt.get_int("max_depth") is .Some(md) {
+                if md >= 0i64 { cfg.theme_max_depth = md.to_u64() }
+            }
         }
 
         // [search]
@@ -453,6 +586,21 @@ pub fn parse_config_toml_into(mut cfg: Config, text: str, home: str) {
                 cfg.search_shells = extract_str_array(srt, "shells")
             } else if srt.get_str("shells") is .Some(s) {
                 if s.len() > 0u64 { cfg.search_shells = [s] }
+            }
+            if srt.get_float("recency_score_multiplier") is .Some(v) {
+                cfg.search_recency_score_multiplier = v
+            } else if srt.get_int("recency_score_multiplier") is .Some(v) {
+                cfg.search_recency_score_multiplier = v.to_f64()
+            }
+            if srt.get_float("frequency_score_multiplier") is .Some(v) {
+                cfg.search_frequency_score_multiplier = v
+            } else if srt.get_int("frequency_score_multiplier") is .Some(v) {
+                cfg.search_frequency_score_multiplier = v.to_f64()
+            }
+            if srt.get_float("frecency_score_multiplier") is .Some(v) {
+                cfg.search_frecency_score_multiplier = v
+            } else if srt.get_int("frecency_score_multiplier") is .Some(v) {
+                cfg.search_frecency_score_multiplier = v.to_f64()
             }
         }
 
@@ -509,6 +657,7 @@ pub fn parse_config_toml_into(mut cfg: Config, text: str, home: str) {
         if doc.get_table("ui") is .Some(uit) {
             if uit.get_array("columns") is .Some(_) {
                 cfg.ui_columns = extract_ui_columns(uit, "columns")
+                cfg.ui_column_specs = extract_ui_column_specs(uit, "columns")
             }
             if uit.get_bool("syntax_highlight") is .Some(b) { cfg.ui_syntax_highlight = b }
         }
