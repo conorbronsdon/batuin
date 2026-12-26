@@ -551,3 +551,309 @@ test "r2_ai_shell: Track A threads_upsert_message ID-less message hash without o
         assert msgs2.len() == 2u64
     }
 }
+
+test "w2_track_a: OpenCode v1 & v2 SQLite importer, FTS5 search, threads config parity & capture_tick" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, OpenSslNative, SysNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-w2-oc")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let fake_home = "${root}/home"
+        let oc_db_path = "${fake_home}/.local/share/opencode/opencode.db"
+        ensure_parent_dir(oc_db_path)
+
+        // Build an authentic OpenCode SQLite DB containing BOTH 1.x (`session`/`message`/`part`)
+        // AND 2.0 (`session_v2`/`session_message`) tables, including one migrated duplicate row.
+        let oc_db = try { SqliteDb.open(oc_db_path, false, true)? } catch { _ => { assert false; return } }
+        let schema_ok = try {
+            oc_db.exec(
+                "CREATE TABLE session (id TEXT PRIMARY KEY, title TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER, parent_id TEXT);
+                 CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT);
+                 CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, session_id TEXT, time_created INTEGER, data TEXT);
+                 CREATE TABLE session_v2 (id TEXT PRIMARY KEY, title TEXT, parent_id TEXT, fork_session_id TEXT, directory TEXT, time_created INTEGER, time_updated INTEGER);
+                 CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, seq INTEGER, type TEXT, time_created INTEGER, data TEXT);
+                 INSERT INTO session VALUES ('oc_s1', 'Legacy Refactor', '/repo/v1', 1740000000000, 1740000010000, NULL);
+                 INSERT INTO message VALUES ('m1_u', 'oc_s1', 1740000001000, '{\"role\":\"user\",\"path\":{\"cwd\":\"/repo/v1\"}}');
+                 INSERT INTO part VALUES ('p1_u', 'm1_u', 'oc_s1', 1740000001000, '{\"type\":\"text\",\"text\":\"Inspect sqlite wal checkpoint latency\"}');
+                 INSERT INTO message VALUES ('m1_a', 'oc_s1', 1740000005000, '{\"role\":\"assistant\",\"modelID\":\"claude-sonnet-4\",\"providerID\":\"anthropic\"}');
+                 INSERT INTO part VALUES ('p1_a1', 'm1_a', 'oc_s1', 1740000005000, '{\"type\":\"text\",\"text\":\"Checking WAL journal mode\"}');
+                 INSERT INTO part VALUES ('p1_a2', 'm1_a', 'oc_s1', 1740000006000, '{\"type\":\"tool\",\"tool\":\"bash\",\"state\":{\"output\":\"wal_ok_token\"}}');
+                 INSERT INTO session_v2 VALUES ('oc_s1', 'Legacy Refactor', NULL, NULL, '/repo/v1', 1740000000000, 1740000010000);
+                 INSERT INTO session_message VALUES ('m1_u', 'oc_s1', 1, 'user', 1740000001000, '{\"text\":\"Inspect sqlite wal checkpoint latency\"}');
+                 INSERT INTO session_v2 VALUES ('oc_s2', 'OpenCode V2 Session', NULL, NULL, '/repo/v2', 1740000100000, 1740000120000);
+                 INSERT INTO session_message VALUES ('m2_u', 'oc_s2', 1, 'user', 1740000101000, '{\"text\":\"Optimize blood sse parser\"}');
+                 INSERT INTO session_message VALUES ('m2_a', 'oc_s2', 2, 'assistant', 1740000105000, '{\"model\":{\"id\":\"claude-opus-4\",\"providerID\":\"anthropic\"},\"content\":[{\"type\":\"text\",\"text\":\"Streaming chunks via HttpStream\"},{\"type\":\"tool\",\"tool\":\"read_file\",\"state\":{\"output\":\"sse_tool_payload\"}}]}');
+                 INSERT INTO session_message VALUES ('m2_sh', 'oc_s2', 3, 'shell', 1740000109000, '{\"command\":\"blood test --show-output\",\"output\":\"all green\"}');"
+            )?
+            true
+        } catch { _ => false }
+        oc_db.close()
+        assert schema_ok
+
+        // 1. Import with capture_tools = true and verify FTS5 search + idempotency
+        let tdb = try { open_threads_db("${root}/threads_full.db", false)? } catch { _ => { assert false; return } }
+        defer tdb.close()
+        let n1 = try { import_opencode_sqlite(oc_db_path, tdb, "box:u", true)? } catch { _ => 0u64 }
+        assert n1 == 5u64
+        // Re-import must be idempotent (0 new messages)
+        let n2 = try { import_opencode_sqlite(oc_db_path, tdb, "box:u", true)? } catch { _ => 99u64 }
+        assert n2 == 0u64
+
+        let q1: [str; 1] = ["checkpoint"]
+        let h1 = try { threads_search_query(tdb, q1[0..1], .Some("opencode"), .None, false, [], 5u64)? } catch { _ => [] }
+        assert h1.len() == 1u64
+        assert h1[0].thread.session_id == "oc_s1"
+
+        let q2: [str; 1] = ["HttpStream"]
+        let h2 = try { threads_search_query(tdb, q2[0..1], .Some("opencode"), .None, false, [], 5u64)? } catch { _ => [] }
+        assert h2.len() == 1u64
+        assert h2[0].thread.session_id == "oc_s2"
+
+        let q_tool: [str; 1] = ["sse_tool_payload"]
+        let h_tool = try { threads_search_query(tdb, q_tool[0..1], .Some("opencode"), .None, false, [], 5u64)? } catch { _ => [] }
+        assert h_tool.len() == 1u64
+
+        // 2. Import with capture_tools = false: tool names & tool outputs are omitted
+        let tdb_nt = try { open_threads_db("${root}/threads_notools.db", false)? } catch { _ => { assert false; return } }
+        defer tdb_nt.close()
+        let n_nt = try { import_opencode_sqlite(oc_db_path, tdb_nt, "box:u", false)? } catch { _ => 0u64 }
+        assert n_nt == 5u64
+        let h_tool_nt = try { threads_search_query(tdb_nt, q_tool[0..1], .Some("opencode"), .None, false, [], 5u64)? } catch { _ => [] }
+        assert h_tool_nt.len() == 0u64
+
+        // 3. threads_capture_tick respects cfg.threads_capture
+        let cfg = load_config_from_dirs(fake_home, "${root}/cfg", "${root}/data")
+        let base_p = std.sys.EnvPatch.new()
+        let env_p = try { base_p.set("BATUIN_IMPORT_HOME", fake_home)? } catch { _ => std.sys.EnvPatch.new() }
+        provide { std.sys.Env.Overlay(move env_p) } {
+            cfg.threads_capture = false
+            assert threads_capture_tick(cfg.clone()) == 0u64
+            cfg.threads_capture = true
+            let ticked = threads_capture_tick(cfg.clone())
+            assert ticked == 5u64
+            // Second tick is idempotent
+            assert threads_capture_tick(cfg.clone()) == 0u64
+        }
+
+        // 4. [threads.resume] custom command template substitution ({id}, {cwd})
+        let thr_sample = ThreadSummary {
+            id: "thr_tpl",
+            harness: "claude-code",
+            session_id: "sess_xyz_99",
+            title: "Template Test",
+            cwd: "/work/demo",
+            branch: "main",
+            host: "box:u",
+            model: "claude-opus-4",
+            provider: "anthropic",
+            parent_session: .None,
+            parent_kind: .None,
+            created_at: 1000i64,
+            updated_at: 2000i64,
+            message_count: 2i64,
+        }
+        cfg.threads_resume_claude = "my-claude --resume-id {id} --project {cwd}"
+        let argv_cc = build_resume_argv_with_cfg(cfg.clone(), thr_sample.clone(), .Some("claude-code"), false)
+        assert argv_cc.len() == 5u64
+        assert argv_cc[0] == "my-claude"
+        assert argv_cc[2] == "sess_xyz_99"
+        assert argv_cc[4] == "/work/demo"
+
+        cfg.threads_resume_opencode = "oc-custom --sid {id}"
+        let argv_oc = build_resume_argv_with_cfg(cfg.clone(), thr_sample.clone(), .Some("opencode"), false)
+        assert argv_oc.len() == 3u64
+        assert argv_oc[0] == "oc-custom" && argv_oc[2] == "sess_xyz_99"
+
+        // 5. Mouse wheel scroll & click in ResumePickerState
+        let thr2 = thr_sample.clone()
+        thr2.id = "thr_tpl_2"
+        thr2.session_id = "sess_xyz_100"
+        let st = ResumePickerState.new([thr_sample, thr2], "", "global", "box:u", "/work/demo", .None, .None, 3000i64)
+        assert st.selected == 0u64
+        let a_dn = handle_resume_picker_event(mut st, terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_DOWN, button: 0u8, col: 5u32, row: 2u32, mods: 0u8 })
+        assert a_dn == tui.Action.Redraw
+        assert st.selected == 1u64
+        let a_up = handle_resume_picker_event(mut st, terminal.Event.Mouse { kind: terminal.MOUSE_SCROLL_UP, button: 0u8, col: 5u32, row: 2u32, mods: 0u8 })
+        assert a_up == tui.Action.Redraw
+        assert st.selected == 0u64
+    }
+}
+
+test "w2_track_a: AI protocol auto-detect, OpenAI + Anthropic SSE streaming, JSON fallback & multi-turn" {
+    provide { std.sys.Host, OpenSslNative, SqliteNative, SodiumNative, SysNative, DaemonNative } {
+        let _ = SodiumNative.init()
+
+        // 1. Protocol auto-detection & URL resolution
+        assert detect_ai_protocol("https://api.openai.com/v1", "") == AiProtocol.OpenAi
+        assert detect_ai_protocol("https://api.anthropic.com/v1", "") == AiProtocol.Anthropic
+        assert detect_ai_protocol("http://127.0.0.1:8080/v1/messages", "") == AiProtocol.Anthropic
+        assert detect_ai_protocol("http://127.0.0.1:8080/v1", "anthropic") == AiProtocol.Anthropic
+        assert detect_ai_protocol("https://api.anthropic.com/v1", "openai") == AiProtocol.OpenAi
+        assert ai_resolve_request_url("https://api.anthropic.com/v1", AiProtocol.Anthropic) == "https://api.anthropic.com/v1/messages"
+        assert ai_resolve_request_url("https://api.anthropic.com", AiProtocol.Anthropic) == "https://api.anthropic.com/v1/messages"
+        assert ai_resolve_request_url("https://api.openai.com/v1/", AiProtocol.OpenAi) == "https://api.openai.com/v1/chat/completions"
+
+        // Anthropic missing token validation
+        let bad_ant = AiConfig { endpoint: "https://api.anthropic.com/v1", api_token: "", model: "claude-sonnet-4" }
+        assert ai_validate_config(bad_ant).is_some()
+
+        // 2. Multi-turn payload builders & command extractor
+        let t_seq: [AiTurn; 3] = [
+            AiTurn { role: "user", content: "how do I find big files?" },
+            AiTurn { role: "assistant", content: "Use `du -sh * | sort -h`" },
+            AiTurn { role: "user", content: "top 5 only" },
+        ]
+        let oa_req = build_ai_openai_messages_request_json("gpt-4o-mini", "sys", t_seq[0..3], true)
+        assert oa_req.contains("\"stream\":true")
+        assert oa_req.contains("how do I find big files?")
+        assert oa_req.contains("top 5 only")
+
+        let an_req = build_ai_anthropic_request_json("claude-sonnet-4", "sys", t_seq[0..3], 512u64, true)
+        assert an_req.contains("\"max_tokens\":512")
+        assert an_req.contains("\"system\":\"sys\"")
+        assert an_req.contains("\"stream\":true")
+        assert an_req.contains("top 5 only")
+
+        assert extract_shell_command_from_reply("Try this:\n```sh\ndu -sh * | sort -h | tail -n 5\n```\n") == .Some("du -sh * | sort -h | tail -n 5")
+
+        // 3. Unit SSE delta parsing
+        assert parse_sse_chunk_delta(AiProtocol.OpenAi, "message", "{\"choices\":[{\"delta\":{\"content\":\"git \"}}]}") == .Some("git ")
+        assert parse_sse_chunk_delta(AiProtocol.OpenAi, "message", "[DONE]").is_none()
+        assert parse_sse_chunk_delta(AiProtocol.Anthropic, "content_block_delta", "{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ls -la\"}}") == .Some("ls -la")
+        assert parse_sse_chunk_delta(AiProtocol.Anthropic, "message_stop", "{\"type\":\"message_stop\"}").is_none()
+
+        // 4. Live local Python mock HTTP server for OpenAI SSE, Anthropic SSE, Anthropic JSON fallback & Multi-Turn
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-w2-ai")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let srv_py = "${root}/mock_ai.py"
+        let port_file = "${root}/port.txt"
+
+        let py = std.bytes.Bytes.with_capacity(2048u64)
+        py.push_str("import http.server, json, os, sys\n")
+        py.push_str("root = sys.argv[1]\n")
+        py.push_str("class H(http.server.BaseHTTPRequestHandler):\n")
+        py.push_str("    def log_message(self, *a): pass\n")
+        py.push_str("    def do_POST(self):\n")
+        py.push_str("        n = int(self.headers.get('Content-Length', '0'))\n")
+        py.push_str("        raw = self.rfile.read(n).decode() if n > 0 else '{}'\n")
+        py.push_str("        req = json.loads(raw)\n")
+        py.push_str("        if self.path == '/openai/v1/chat/completions':\n")
+        py.push_str("            self.send_response(200)\n")
+        py.push_str("            self.send_header('Content-Type', 'text/event-stream')\n")
+        py.push_str("            self.end_headers()\n")
+        py.push_str("            chunks = ['git ', 'status ', '-sb']\n")
+        py.push_str("            for c in chunks:\n")
+        py.push_str("                ev = 'data: ' + json.dumps({'choices':[{'delta':{'content':c}}]}) + '\\n\\n'\n")
+        py.push_str("                self.wfile.write(ev.encode()); self.wfile.flush()\n")
+        py.push_str("            self.wfile.write(b'data: [DONE]\\n\\n'); self.wfile.flush()\n")
+        py.push_str("            return\n")
+        py.push_str("        if self.path == '/anthropic/v1/messages':\n")
+        py.push_str("            if self.headers.get('x-api-key') != 'ant_secret' or self.headers.get('anthropic-version') != '2023-06-01':\n")
+        py.push_str("                self.send_response(401); self.end_headers(); return\n")
+        py.push_str("            self.send_response(200)\n")
+        py.push_str("            self.send_header('Content-Type', 'text/event-stream')\n")
+        py.push_str("            self.end_headers()\n")
+        py.push_str("            self.wfile.write(b'event: message_start\\ndata: {\"type\":\"message_start\"}\\n\\n')\n")
+        py.push_str("            for c in ['find ', '. -maxdepth 2']:\n")
+        py.push_str("                ev = 'event: content_block_delta\\ndata: ' + json.dumps({'type':'content_block_delta','delta':{'type':'text_delta','text':c}}) + '\\n\\n'\n")
+        py.push_str("                self.wfile.write(ev.encode()); self.wfile.flush()\n")
+        py.push_str("            self.wfile.write(b'event: message_stop\\ndata: {\"type\":\"message_stop\"}\\n\\n'); self.wfile.flush()\n")
+        py.push_str("            return\n")
+        py.push_str("        if self.path == '/anthropic-json/v1/messages':\n")
+        py.push_str("            body = json.dumps({'content':[{'type':'text','text':'uname -a'}]}).encode()\n")
+        py.push_str("            self.send_response(200)\n")
+        py.push_str("            self.send_header('Content-Type', 'application/json')\n")
+        py.push_str("            self.send_header('Content-Length', str(len(body)))\n")
+        py.push_str("            self.end_headers(); self.wfile.write(body)\n")
+        py.push_str("            return\n")
+        py.push_str("        if self.path == '/multi/v1/chat/completions':\n")
+        py.push_str("            cnt = len(req.get('messages', []))\n")
+        py.push_str("            body = json.dumps({'choices':[{'message':{'role':'assistant','content':f'turn_msgs={cnt}'}}]}).encode()\n")
+        py.push_str("            self.send_response(200)\n")
+        py.push_str("            self.send_header('Content-Type', 'application/json')\n")
+        py.push_str("            self.send_header('Content-Length', str(len(body)))\n")
+        py.push_str("            self.end_headers(); self.wfile.write(body)\n")
+        py.push_str("            return\n")
+        py.push_str("        self.send_response(404); self.end_headers()\n")
+        py.push_str("srv = http.server.HTTPServer(('127.0.0.1', 0), H)\n")
+        py.push_str("with open(os.path.join(root, 'port.txt'), 'w') as f: f.write(str(srv.server_address[1]))\n")
+        py.push_str("srv.serve_forever()\n")
+        let py_str = try { py.to_str()? } catch { _ => "" }
+        let _ = try { std.sys.write_text(srv_py, py_str)? } catch { _ => { assert false; return } }
+
+        let cmd = std.sys.command("python3")
+        std.sys.arg(mut cmd, srv_py)
+        std.sys.arg(mut cmd, root)
+        let opts = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            own_group: false,
+            reset_sigpipe: true,
+            detached: false,
+        }
+        let srv_opt: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(cmd, opts)?) } catch { _ => .None }
+        let .Some(srv) = srv_opt else { assert false; return }
+        defer std.sys.IoChild.abort(move srv)
+
+        let port_str = ""
+        for _w in 0i32..60i32 {
+            let p_opt: Option<str> = try { .Some(std.sys.Fs.read_text(port_file)?) } catch { _ => .None }
+            if p_opt is .Some(ps) {
+                let tr = ps.trim()
+                if tr.len() > 0u64 { port_str = tr; break }
+            }
+            DaemonNative.sleep_ms(50i64)
+        }
+        assert port_str.len() > 0u64
+
+        // (a) OpenAI SSE streaming
+        let u1: [AiTurn; 1] = [AiTurn { role: "user", content: "git status" }]
+        let b_oa = build_ai_openai_messages_request_json("gpt-4o-mini", "sys", u1[0..1], true)
+        let (r_oa, e_oa) = ai_http_stream_request(
+            "http://127.0.0.1:${port_str}/openai/v1/chat/completions",
+            AiProtocol.OpenAi, "oa_tok", b_oa, true, false, true,
+        )
+        assert e_oa.is_none()
+        assert r_oa == .Some("git status -sb")
+
+        // (b) Anthropic SSE streaming (verifies x-api-key + anthropic-version headers on server)
+        let b_an = build_ai_anthropic_request_json("claude-sonnet-4", "sys", u1[0..1], 256u64, true)
+        let (r_an, e_an) = ai_http_stream_request(
+            "http://127.0.0.1:${port_str}/anthropic/v1/messages",
+            AiProtocol.Anthropic, "ant_secret", b_an, true, false, false,
+        )
+        assert e_an.is_none()
+        assert r_an == .Some("find . -maxdepth 2")
+
+        // (c) Graceful fallback when server replies application/json despite stream=true
+        let (r_fb, e_fb) = ai_http_stream_request(
+            "http://127.0.0.1:${port_str}/anthropic-json/v1/messages",
+            AiProtocol.Anthropic, "ant_secret", b_an, true, false, true,
+        )
+        assert e_fb.is_none()
+        assert r_fb == .Some("uname -a")
+
+        // (d) Multi-turn accumulation across sequential requests (2 messages -> 4 messages)
+        let conv: Vec<AiTurn> = [AiTurn { role: "user", content: "first question" }]
+        let m1_body = build_ai_openai_messages_request_json("gpt-4o-mini", "sys", conv.view_of(), false)
+        let (m1_r, m1_e) = ai_http_stream_request(
+            "http://127.0.0.1:${port_str}/multi/v1/chat/completions",
+            AiProtocol.OpenAi, "tok", m1_body, false, false, false,
+        )
+        assert m1_e.is_none()
+        assert m1_r == .Some("turn_msgs=2")
+        conv.push(AiTurn { role: "assistant", content: m1_r ?? "" })
+        conv.push(AiTurn { role: "user", content: "follow-up question" })
+        let m2_body = build_ai_openai_messages_request_json("gpt-4o-mini", "sys", conv.view_of(), false)
+        let (m2_r, m2_e) = ai_http_stream_request(
+            "http://127.0.0.1:${port_str}/multi/v1/chat/completions",
+            AiProtocol.OpenAi, "tok", m2_body, false, false, false,
+        )
+        assert m2_e.is_none()
+        assert m2_r == .Some("turn_msgs=4")
+    }
+}
