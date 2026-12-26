@@ -36,6 +36,13 @@ pub extern service DaemonNative {
     fn run_capture(cmd: [u8], mut out_buf: [u8], mut out_len: u64, mut out_exit_code: i32) -> i32 = "batuin_daemon_run_capture"
     fn secretbox_easy(mut out: [u8], mut out_len: u64, msg: [u8], nonce: [u8], key: [u8]) -> i32 = "batuin_sodium_secretbox_easy"
     fn secretbox_open_easy(mut out: [u8], mut out_len: u64, ct: [u8], nonce: [u8], key: [u8]) -> i32 = "batuin_sodium_secretbox_open_easy"
+    fn now_ns() -> i64 = "batuin_daemon_now_ns"
+    fn tcp_listen(port: u16, backlog: i32) -> i32 = "batuin_daemon_tcp_listen"
+    fn sock_local_port(fd: i32) -> i32 = "batuin_daemon_sock_local_port"
+    fn tcp_connect(port: u16, timeout_ms: i32) -> i32 = "batuin_daemon_tcp_connect"
+    fn systemd_listen_fd() -> i32 = "batuin_daemon_systemd_listen_fd"
+    fn systemd_validate(expected_pid: i64, listen_pid: [u8], listen_fds: [u8]) -> i32 = "batuin_daemon_systemd_validate"
+    fn try_autostart_lock(lock_path: [u8], cooldown_ms: i64) -> i32 = "batuin_daemon_try_autostart_lock"
 }
 
 pub struct DaemonConfig {
@@ -45,6 +52,9 @@ pub struct DaemonConfig {
     pub socket_path: str,
     pub pidfile_path: str,
     pub log_path: str,
+    pub tcp_port: u64 = 8889u64,
+    pub systemd_socket: bool = false,
+    pub use_tcp: bool = false,
 }
 
 pub struct DaemonSearchHit {
@@ -73,6 +83,10 @@ pub struct DaemonState {
     pub db_size: i64,
     pub wal_mtime_ns: i64,
     pub wal_size: i64,
+    pub threads_watch_state: Map<str, (i64, i64)>,
+    pub last_threads_scan_ns: i64,
+    pub threads_watch_imports: u64,
+    pub prepared_shells: Vec<str>,
 }
 
 pub fn DaemonState.new(now_ns: i64, last_seen_ts: i64) -> DaemonState {
@@ -91,6 +105,10 @@ pub fn DaemonState.new(now_ns: i64, last_seen_ts: i64) -> DaemonState {
         db_size: -1i64,
         wal_mtime_ns: -1i64,
         wal_size: -1i64,
+        threads_watch_state: Map.new<str, (i64, i64)>(),
+        last_threads_scan_ns: 0i64,
+        threads_watch_imports: 0u64,
+        prepared_shells: [],
     }
 }
 
@@ -131,6 +149,8 @@ pub fn daemon_refresh_index(cfg: Config, mut st: DaemonState) -> bool needs { Da
     let .Some(table) = table_opt else { return false }
 
     st.index_table = table
+    st.search_engine.configure_from_config(cfg, DaemonNative.now_ns())
+    st.search_engine.load_command_counts_from_db(db)
     st.index_loaded = true
     st.index_reloads += 1u64
     // Snapshot stat after read to stay consistent with WAL checkpoints
@@ -140,6 +160,157 @@ pub fn daemon_refresh_index(cfg: Config, mut st: DaemonState) -> bool needs { Da
     st.wal_mtime_ns = wm2
     st.wal_size = ws2
     true
+}
+
+priv fn daemon_collect_watch_files(
+    dir: str,
+    depth: u64,
+    max_depth: u64,
+    jsonl_only: bool,
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    if depth > max_depth { return }
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try { .Some(std.sys.Fs.list(dir)?) } catch { _ => .None }
+    let .Some(entries) = entries_opt else { return }
+    for ent in entries {
+        let name = ent.name
+        if name == "." || name == ".." { continue }
+        let full = if dir.ends_with("/") { "${dir}${name}" } else { "${dir}/${name}" }
+        match ent.kind {
+            std.sys.FileKind.Dir => {
+                daemon_collect_watch_files(full, depth + 1u64, max_depth, jsonl_only, mut out)
+            },
+            std.sys.FileKind.File => {
+                if jsonl_only {
+                    if name.ends_with(".jsonl") { out.push(full) }
+                } else {
+                    if name.ends_with(".jsonl") || name.ends_with(".json") || name.ends_with(".db") || name.ends_with(".db-wal") { out.push(full) }
+                }
+            },
+            std.sys.FileKind.Symlink => {
+                if jsonl_only {
+                    if name.ends_with(".jsonl") { out.push(full) }
+                } else {
+                    if name.ends_with(".jsonl") || name.ends_with(".json") || name.ends_with(".db") || name.ends_with(".db-wal") { out.push(full) }
+                }
+            },
+            _ => (),
+        }
+    }
+}
+
+/// Scans AI coding-agent transcript directories (`~/.claude/projects`, `~/.codex/sessions`,
+/// `~/.local/share/opencode`, etc.) for new or modified `(mtime_ns, size)` files and
+/// incrementally imports changed harnesses into `threads.db` when `cfg.threads_capture` is true.
+/// Returns the number of newly imported thread messages in this pass.
+pub fn daemon_watch_threads_once(
+    cfg: Config,
+    mut st: DaemonState,
+    import_home_override: Option<str>,
+) -> u64 needs { DaemonNative, SqliteNative, SodiumNative, SysNative, std.sys.Env, std.sys.Fs } {
+    if !cfg.threads_capture { return 0u64 }
+    let home = match import_home_override {
+        .Some(h) => h,
+        .None => resolve_import_home(),
+    }
+    let clean_home = home.trim()
+    while clean_home.len() > 1u64 && clean_home.ends_with("/") {
+        clean_home = clean_home[0..(clean_home.len() - 1u64)].clone()
+    }
+    if clean_home.len() == 0u64 { return 0u64 }
+
+    let dirty_harnesses: Vec<str> = []
+
+    // 1. Claude Code (`~/.claude/projects/*/*.jsonl`)
+    let cc_files: Vec<str> = []
+    daemon_collect_watch_files("${clean_home}/.claude/projects", 0u64, 4u64, true, mut cc_files)
+    let cc_dirty = false
+    for fp in cc_files {
+        let (mt, sz) = daemon_stat_file_pair(fp)
+        if mt < 0i64 && sz < 0i64 { continue }
+        let prev_opt: Option<(i64, i64)> = try { .Some(st.threads_watch_state.get(fp)?) } catch { std.NotFound { .. } => .None }
+        let changed = match prev_opt {
+            .Some(prev) => prev.0 != mt || prev.1 != sz,
+            .None => true,
+        }
+        if changed {
+            st.threads_watch_state.insert(fp.clone(), (mt, sz))
+            cc_dirty = true
+        }
+    }
+    if cc_dirty { dirty_harnesses.push("claude-code") }
+
+    // 2. Codex (`~/.codex/sessions` + `~/.codex/archived_sessions`)
+    let cx_files: Vec<str> = []
+    daemon_collect_watch_files("${clean_home}/.codex/sessions", 0u64, 6u64, true, mut cx_files)
+    daemon_collect_watch_files("${clean_home}/.codex/archived_sessions", 0u64, 6u64, true, mut cx_files)
+    let cx_dirty = false
+    for fp in cx_files {
+        let (mt, sz) = daemon_stat_file_pair(fp)
+        if mt < 0i64 && sz < 0i64 { continue }
+        let prev_opt: Option<(i64, i64)> = try { .Some(st.threads_watch_state.get(fp)?) } catch { std.NotFound { .. } => .None }
+        let changed = match prev_opt {
+            .Some(prev) => prev.0 != mt || prev.1 != sz,
+            .None => true,
+        }
+        if changed {
+            st.threads_watch_state.insert(fp.clone(), (mt, sz))
+            cx_dirty = true
+        }
+    }
+    if cx_dirty { dirty_harnesses.push("codex") }
+
+    // 3. Additional harnesses (opencode, pi, amp, omp, copilot, grok, kiro)
+    let extra_specs: [(str, str); 7] = [
+        ("opencode", "${clean_home}/.local/share/opencode"),
+        ("pi", "${clean_home}/.pi"),
+        ("amp", "${clean_home}/.amp"),
+        ("omp", "${clean_home}/.omp"),
+        ("copilot", "${clean_home}/.copilot"),
+        ("grok", "${clean_home}/.grok"),
+        ("kiro", "${clean_home}/.kiro"),
+    ]
+    for spec in extra_specs {
+        let (hname, hdir) = spec
+        let gfiles: Vec<str> = []
+        daemon_collect_watch_files(hdir, 0u64, 5u64, false, mut gfiles)
+        let h_dirty = false
+        for fp in gfiles {
+            let (mt, sz) = daemon_stat_file_pair(fp)
+            if mt < 0i64 && sz < 0i64 { continue }
+            let prev_opt: Option<(i64, i64)> = try { .Some(st.threads_watch_state.get(fp)?) } catch { std.NotFound { .. } => .None }
+            let changed = match prev_opt {
+                .Some(prev) => prev.0 != mt || prev.1 != sz,
+                .None => true,
+            }
+            if changed {
+                st.threads_watch_state.insert(fp.clone(), (mt, sz))
+                h_dirty = true
+            }
+        }
+        if h_dirty { dirty_harnesses.push(hname.clone()) }
+    }
+
+    st.last_threads_scan_ns = DaemonNative.now_ns()
+    if dirty_harnesses.len() == 0u64 { return 0u64 }
+
+    let tdb_path = resolve_threads_db_path(cfg)
+    let tdb_opt: Option<SqliteDb> = try { .Some(open_threads_db(tdb_path, false)?) } catch { _ => .None }
+    let .Some(tdb) = tdb_opt else { return 0u64 }
+    defer tdb.close()
+
+    let host = sys_host_user()
+    let total_imported: u64 = 0u64
+    for hname in dirty_harnesses {
+        let rep_opt: Option<ThreadImportReport> = try {
+            .Some(threads_import_from_home(tdb, clean_home, .Some(hname.clone()), host)?)
+        } catch { _ => .None }
+        if rep_opt is .Some(rep) {
+            total_imported += rep.messages_imported
+        }
+    }
+    st.threads_watch_imports += total_imported
+    total_imported
 }
 
 /// Watches `history.db` and `history.db-wal` via `stat()` (`mtime` + `size`) and refreshes
@@ -227,6 +398,11 @@ pub fn load_daemon_config(cfg: Config) -> DaemonConfig needs { DaemonNative, std
     } else {
         "${tmpdir}/batuin-${uid}/batuin-daemon.log"
     }
+    let default_tcp_port: u64 = if cfg.daemon_tcp_port > 0u64 && cfg.daemon_tcp_port <= 65535u64 {
+        cfg.daemon_tcp_port
+    } else {
+        8889u64
+    }
     let dcfg = DaemonConfig {
         enabled: cfg.daemon_enabled,
         autostart: cfg.daemon_autostart,
@@ -234,6 +410,9 @@ pub fn load_daemon_config(cfg: Config) -> DaemonConfig needs { DaemonNative, std
         socket_path: default_sock,
         pidfile_path: default_pid,
         log_path: default_log,
+        tcp_port: default_tcp_port,
+        systemd_socket: cfg.daemon_systemd_socket,
+        use_tcp: default_tcp_port != 8889u64,
     }
 
     let config_file = "${cfg.config_dir}/config.toml"
@@ -254,8 +433,20 @@ pub fn load_daemon_config(cfg: Config) -> DaemonConfig needs { DaemonNative, std
                 if dt.get_bool("enabled") is .Some(b) { dcfg.enabled = b }
                 if dt.get_bool("autostart") is .Some(b) { dcfg.autostart = b }
                 if dt.get_int("sync_frequency") is .Some(v) { if v > 0i64 { dcfg.sync_frequency = v } }
+                if dt.get_int("tcp_port") is .Some(v) {
+                    if v > 0i64 && v <= 65535i64 {
+                        dcfg.tcp_port = v.to_u64()
+                        if dcfg.tcp_port != 8889u64 { dcfg.use_tcp = true }
+                    }
+                }
+                if dt.get_bool("systemd_socket") is .Some(b) { dcfg.systemd_socket = b }
                 if dt.get_str("socket_path") is .Some(v) {
-                    if v.len() > 0u64 { dcfg.socket_path = daemon_expand_tilde(v, home) }
+                    if v.len() > 0u64 {
+                        dcfg.socket_path = daemon_expand_tilde(v, home)
+                    } else {
+                        dcfg.socket_path = ""
+                        dcfg.use_tcp = true
+                    }
                 }
                 if dt.get_str("pidfile_path") is .Some(v) {
                     if v.len() > 0u64 { dcfg.pidfile_path = daemon_expand_tilde(v, home) }
@@ -278,6 +469,51 @@ pub fn load_daemon_config(cfg: Config) -> DaemonConfig needs { DaemonNative, std
     }
     if std.sys.Env.var("BATUIN_DAEMON_PIDFILE") is .Some(v) {
         if v.len() > 0u64 { dcfg.pidfile_path = daemon_expand_tilde(v, home) }
+    }
+    if std.sys.Env.var("ATUIN_DAEMON_TCP_PORT") is .Some(v) {
+        let p_opt: Option<u64> = try { .Some(std.num.parse_u64(v.trim())?) } catch { _ => .None }
+        if p_opt is .Some(p) {
+            if p > 0u64 && p <= 65535u64 { dcfg.tcp_port = p; dcfg.use_tcp = true }
+        }
+    }
+    if std.sys.Env.var("BATUIN_DAEMON_TCP_PORT") is .Some(v) {
+        let p_opt: Option<u64> = try { .Some(std.num.parse_u64(v.trim())?) } catch { _ => .None }
+        if p_opt is .Some(p) {
+            if p > 0u64 && p <= 65535u64 { dcfg.tcp_port = p; dcfg.use_tcp = true }
+        }
+    }
+    if std.sys.Env.var("ATUIN_DAEMON_TCP") is .Some(v) {
+        let tv = v.trim()
+        if tv == "1" || tv == "true" || tv == "yes" { dcfg.use_tcp = true }
+        else if tv == "0" || tv == "false" { dcfg.use_tcp = false }
+    }
+    if std.sys.Env.var("BATUIN_DAEMON_TCP") is .Some(v) {
+        let tv = v.trim()
+        if tv == "1" || tv == "true" || tv == "yes" { dcfg.use_tcp = true }
+        else if tv == "0" || tv == "false" { dcfg.use_tcp = false }
+    }
+    if std.sys.Env.var("ATUIN_DAEMON_SYSTEMD_SOCKET") is .Some(v) {
+        let tv = v.trim()
+        if tv == "1" || tv == "true" { dcfg.systemd_socket = true }
+        else if tv == "0" || tv == "false" { dcfg.systemd_socket = false }
+    }
+    if std.sys.Env.var("BATUIN_DAEMON_SYSTEMD_SOCKET") is .Some(v) {
+        let tv = v.trim()
+        if tv == "1" || tv == "true" { dcfg.systemd_socket = true }
+        else if tv == "0" || tv == "false" { dcfg.systemd_socket = false }
+    }
+    if std.sys.Env.var("ATUIN_DAEMON_AUTOSTART") is .Some(v) {
+        let tv = v.trim()
+        if tv == "1" || tv == "true" { dcfg.autostart = true }
+        else if tv == "0" || tv == "false" { dcfg.autostart = false }
+    }
+    if std.sys.Env.var("BATUIN_DAEMON_AUTOSTART") is .Some(v) {
+        let tv = v.trim()
+        if tv == "1" || tv == "true" { dcfg.autostart = true }
+        else if tv == "0" || tv == "false" { dcfg.autostart = false }
+    }
+    if dcfg.socket_path.len() == 0u64 {
+        dcfg.use_tcp = true
     }
     dcfg
 }
@@ -445,6 +681,14 @@ pub fn daemon_handle_ipc_line(
         out.push_u64(st.tail_fds.len())
         out.push_str(",\"socket\":")
         std.json.push_str(mut out, dcfg.socket_path)
+        out.push_str(",\"tcp_port\":")
+        out.push_u64(dcfg.tcp_port)
+        out.push_str(",\"use_tcp\":")
+        out.push_str(if dcfg.use_tcp { "true" } else { "false" })
+        out.push_str(",\"systemd_socket\":")
+        out.push_str(if dcfg.systemd_socket { "true" } else { "false" })
+        out.push_str(",\"threads_watch_imports\":")
+        out.push_u64(st.threads_watch_imports)
         out.push_str(",\"version\":\"${BATUIN_VERSION}\"}")
         let s = try { out.to_str()? } catch { std.Malformed { .. } => "{\"ok\":true}" }
         return (s, false)
@@ -671,6 +915,39 @@ pub fn daemon_step_once(
     false
 }
 
+/// Opens the daemon listener socket according to `dcfg`:
+/// 1. Systemd socket activation (`LISTEN_PID`/`LISTEN_FDS` -> fd 3) when `dcfg.systemd_socket` is true.
+/// 2. Loopback-only (`127.0.0.1`) TCP socket when `dcfg.use_tcp` is true or `dcfg.socket_path` is empty.
+/// 3. Unix domain socket at `dcfg.socket_path` otherwise.
+/// Returns `(listen_fd, owns_socket_file)` where `owns_socket_file` is true only when this process
+/// created the Unix socket file and should unlink it on shutdown.
+pub fn daemon_open_listener(dcfg: DaemonConfig) -> (i32, bool) needs { DaemonNative } {
+    if dcfg.systemd_socket {
+        let sfd = DaemonNative.systemd_listen_fd()
+        if sfd >= 0i32 {
+            return (sfd, false)
+        }
+    }
+    if dcfg.use_tcp || dcfg.socket_path.len() == 0u64 {
+        let port = if dcfg.tcp_port <= 65535u64 { dcfg.tcp_port.to_u16() } else { 8889u16 }
+        let tfd = DaemonNative.tcp_listen(port, 32i32)
+        return (tfd, false)
+    }
+    let sp: [u8] = dcfg.socket_path
+    let ufd = DaemonNative.unix_listen(sp, 32i32)
+    (ufd, ufd >= 0i32)
+}
+
+/// Connects to the daemon over loopback TCP (`127.0.0.1`) or Unix domain socket per `dcfg`.
+pub fn daemon_connect_dcfg(dcfg: DaemonConfig, timeout_ms: i32) -> i32 needs { DaemonNative } {
+    if dcfg.use_tcp || dcfg.socket_path.len() == 0u64 {
+        let port = if dcfg.tcp_port <= 65535u64 { dcfg.tcp_port.to_u16() } else { 8889u16 }
+        return DaemonNative.tcp_connect(port, timeout_ms)
+    }
+    let sp: [u8] = dcfg.socket_path
+    DaemonNative.unix_connect(sp, timeout_ms)
+}
+
 /// Sends a single NDJSON request over the daemon Unix socket and reads one reply line.
 pub fn daemon_ipc_request(socket_path: str, req_json: str, timeout_ms: i32) -> Option<str> needs { DaemonNative } {
     let sp: [u8] = socket_path
@@ -682,46 +959,70 @@ pub fn daemon_ipc_request(socket_path: str, req_json: str, timeout_ms: i32) -> O
     if rc == 1i32 { .Some(line) } else { .None }
 }
 
-priv fn daemon_client_socket_if_enabled(cfg: Config) -> Option<str> needs { DaemonNative, std.sys.Env, std.sys.Fs } {
+/// Sends a single NDJSON request over the configured daemon transport (Unix socket or loopback TCP).
+pub fn daemon_ipc_request_dcfg(dcfg: DaemonConfig, req_json: str, timeout_ms: i32) -> Option<str> needs { DaemonNative } {
+    let fd = daemon_connect_dcfg(dcfg, timeout_ms)
+    if fd < 0i32 { return .None }
+    defer { let _ = DaemonNative.fd_close(fd) }
+    if !daemon_fd_write_line(fd, req_json, timeout_ms) { return .None }
+    let (rc, line) = daemon_fd_read_str_line(fd, timeout_ms)
+    if rc == 1i32 { .Some(line) } else { .None }
+}
+
+/// Computes the cross-process autostart cooldown lockfile path.
+pub fn daemon_autostart_lock_path(dcfg: DaemonConfig) -> str {
+    if dcfg.pidfile_path.len() > 0u64 {
+        return "${dcfg.pidfile_path}.autostart.lock"
+    }
+    if dcfg.socket_path.len() > 0u64 {
+        return "${dcfg.socket_path}.autostart.lock"
+    }
+    "/tmp/batuin-daemon-${dcfg.tcp_port}.autostart.lock"
+}
+
+/// Checks whether autostart is enabled and acquires the cross-process cooldown lock.
+/// Prevents fork-bombs when concurrent shell hooks fire while the daemon is starting or unavailable.
+pub fn daemon_should_try_autostart(dcfg: DaemonConfig, cooldown_ms: i64) -> bool needs { DaemonNative } {
+    if !dcfg.enabled || !dcfg.autostart { return false }
+    let lpath = daemon_autostart_lock_path(dcfg)
+    let lp: [u8] = lpath
+    DaemonNative.try_autostart_lock(lp, cooldown_ms) == 1i32
+}
+
+/// Spawns `batuin daemon start` detached (rate-limited by a cross-process cooldown lock)
+/// and waits briefly (up to ~250ms) for the daemon socket/port to begin accepting connections.
+pub fn daemon_try_autostart(dcfg: DaemonConfig) -> bool needs { DaemonNative } {
+    if !daemon_should_try_autostart(dcfg, 5000i64) { return false }
+    let exe = daemon_self_exe_path()
+    let argv: Vec<str> = [exe, "daemon", "start"]
+    let packed = daemon_pack_argv_nul(argv.view_of())
+    let log_b: [u8] = dcfg.log_path
+    let cpid = DaemonNative.spawn_bg(packed.view_of(), log_b)
+    if cpid <= 0i64 { return false }
+    let waited: i64 = 0i64
+    while waited < 250i64 {
+        DaemonNative.sleep_ms(25i64)
+        waited += 25i64
+        let probe = daemon_connect_dcfg(dcfg, 30i32)
+        if probe >= 0i32 {
+            let _ = DaemonNative.fd_close(probe)
+            return true
+        }
+    }
+    false
+}
+
+priv fn daemon_client_config_if_enabled(cfg: Config) -> Option<DaemonConfig> needs { DaemonNative, std.sys.Env, std.sys.Fs } {
     let dcfg = load_daemon_config(cfg)
     let env_override = (std.sys.Env.var("BATUIN_DAEMON_SOCKET") is .Some(v) && v.len() > 0u64)
         || (std.sys.Env.var("ATUIN_DAEMON_SOCKET") is .Some(v2) && v2.len() > 0u64)
+        || (std.sys.Env.var("BATUIN_DAEMON_TCP_PORT") is .Some(v3) && v3.len() > 0u64)
+        || (std.sys.Env.var("ATUIN_DAEMON_TCP_PORT") is .Some(v4) && v4.len() > 0u64)
     if !dcfg.enabled && !env_override { return .None }
-    .Some(dcfg.socket_path)
+    .Some(dcfg)
 }
 
-/// Queries the daemon's in-memory fuzzy index over a specific Unix socket path.
-/// Returns `.None` if the daemon is unreachable or returns an error so callers fall back to SQLite.
-pub fn daemon_try_search_socket(
-    socket_path: str,
-    query: str,
-    search_mode: str,
-    filter_mode: str,
-    hostname: str,
-    session: str,
-    cwd: str,
-    limit: u64,
-) -> Option<Vec<DaemonSearchHit>> needs { DaemonNative } {
-    let req = std.bytes.Bytes.with_capacity(256u64 + query.len())
-    req.push_str("{\"op\":\"search\",\"query\":")
-    std.json.push_str(mut req, query)
-    req.push_str(",\"search_mode\":")
-    std.json.push_str(mut req, if search_mode.len() > 0u64 { search_mode } else { "fuzzy" })
-    req.push_str(",\"filter_mode\":")
-    std.json.push_str(mut req, if filter_mode.len() > 0u64 { filter_mode } else { "global" })
-    req.push_str(",\"hostname\":")
-    std.json.push_str(mut req, hostname)
-    req.push_str(",\"session\":")
-    std.json.push_str(mut req, session)
-    req.push_str(",\"cwd\":")
-    std.json.push_str(mut req, cwd)
-    req.push_str(",\"limit\":")
-    req.push_u64(if limit > 0u64 { limit } else { 20u64 })
-    req.push_byte('}')
-    let req_s = try { req.to_str()? } catch { _ => return .None }
-    let reply_opt = daemon_ipc_request(socket_path, req_s, 300i32)
-    let .Some(reply) = reply_opt else { return .None }
-
+priv fn daemon_parse_search_reply(reply: str) -> Option<Vec<DaemonSearchHit>> {
     let root_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(reply)?) } catch { _ => .None }
     let .Some(root) = root_opt else { return .None }
     let ok = match root.get_view("ok") { .Some(v) => v.as_bool() ?? false, .None => false }
@@ -748,8 +1049,56 @@ pub fn daemon_try_search_socket(
     .Some(out)
 }
 
-/// Transparent CLI search client: routes through the daemon socket when enabled & reachable,
-/// returning `.None` for clean fallback to direct SQLite otherwise.
+priv fn daemon_build_search_req_json(
+    query: str,
+    search_mode: str,
+    filter_mode: str,
+    hostname: str,
+    session: str,
+    cwd: str,
+    limit: u64,
+) -> Option<str> {
+    let req = std.bytes.Bytes.with_capacity(256u64 + query.len())
+    req.push_str("{\"op\":\"search\",\"query\":")
+    std.json.push_str(mut req, query)
+    req.push_str(",\"search_mode\":")
+    std.json.push_str(mut req, if search_mode.len() > 0u64 { search_mode } else { "fuzzy" })
+    req.push_str(",\"filter_mode\":")
+    std.json.push_str(mut req, if filter_mode.len() > 0u64 { filter_mode } else { "global" })
+    req.push_str(",\"hostname\":")
+    std.json.push_str(mut req, hostname)
+    req.push_str(",\"session\":")
+    std.json.push_str(mut req, session)
+    req.push_str(",\"cwd\":")
+    std.json.push_str(mut req, cwd)
+    req.push_str(",\"limit\":")
+    req.push_u64(if limit > 0u64 { limit } else { 20u64 })
+    req.push_byte('}')
+    try { .Some(req.to_str()?) } catch { _ => .None }
+}
+
+/// Queries the daemon's in-memory fuzzy index over a specific Unix socket path.
+/// Returns `.None` if the daemon is unreachable or returns an error so callers fall back to SQLite.
+pub fn daemon_try_search_socket(
+    socket_path: str,
+    query: str,
+    search_mode: str,
+    filter_mode: str,
+    hostname: str,
+    session: str,
+    cwd: str,
+    limit: u64,
+) -> Option<Vec<DaemonSearchHit>> needs { DaemonNative } {
+    let .Some(req_s) = daemon_build_search_req_json(query, search_mode, filter_mode, hostname, session, cwd, limit) else {
+        return .None
+    }
+    let reply_opt = daemon_ipc_request(socket_path, req_s, 300i32)
+    let .Some(reply) = reply_opt else { return .None }
+    daemon_parse_search_reply(reply)
+}
+
+/// Transparent CLI search client: routes through the daemon (Unix socket or loopback TCP) when enabled & reachable,
+/// autostarting once if `daemon.autostart = true`, and returning `.None` for clean fallback to direct SQLite otherwise.
 pub fn daemon_try_search(
     cfg: Config,
     query: str,
@@ -760,13 +1109,22 @@ pub fn daemon_try_search(
     cwd: str,
     limit: u64,
 ) -> Option<Vec<DaemonSearchHit>> needs { DaemonNative, std.sys.Env, std.sys.Fs } {
-    let .Some(sock) = daemon_client_socket_if_enabled(cfg) else { return .None }
-    daemon_try_search_socket(sock, query, search_mode, filter_mode, hostname, session, cwd, limit)
+    let .Some(dcfg) = daemon_client_config_if_enabled(cfg) else { return .None }
+    let .Some(req_s) = daemon_build_search_req_json(query, search_mode, filter_mode, hostname, session, cwd, limit) else {
+        return .None
+    }
+    if daemon_ipc_request_dcfg(dcfg, req_s, 300i32) is .Some(reply) {
+        return daemon_parse_search_reply(reply)
+    }
+    if daemon_try_autostart(dcfg) {
+        if daemon_ipc_request_dcfg(dcfg, req_s, 300i32) is .Some(reply2) {
+            return daemon_parse_search_reply(reply2)
+        }
+    }
+    .None
 }
 
-/// Sends `history_start` over a specific daemon Unix socket path. Returns `.Some(id)` on success.
-pub fn daemon_try_history_start_socket(
-    socket_path: str,
+priv fn daemon_build_history_start_req_json(
     id: str,
     command: str,
     cwd: str,
@@ -777,7 +1135,7 @@ pub fn daemon_try_history_start_socket(
     intent: Option<str>,
     shell: Option<str>,
     author_kind: Option<i64>,
-) -> Option<str> needs { DaemonNative } {
+) -> Option<str> {
     let req = std.bytes.Bytes.with_capacity(256u64 + command.len())
     req.push_str("{\"op\":\"history_start\"")
     if id.len() > 0u64 {
@@ -811,9 +1169,10 @@ pub fn daemon_try_history_start_socket(
         req.push_i64(ak)
     }
     req.push_byte('}')
-    let req_s = try { req.to_str()? } catch { _ => return .None }
-    let reply_opt = daemon_ipc_request(socket_path, req_s, 300i32)
-    let .Some(reply) = reply_opt else { return .None }
+    try { .Some(req.to_str()?) } catch { _ => .None }
+}
+
+priv fn daemon_parse_history_start_reply(reply: str) -> Option<str> {
     let root_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(reply)?) } catch { _ => .None }
     let .Some(root) = root_opt else { return .None }
     let ok = match root.get_view("ok") { .Some(v) => v.as_bool() ?? false, .None => false }
@@ -821,7 +1180,30 @@ pub fn daemon_try_history_start_socket(
     match root.get_view("id") { .Some(v) => v.as_str(), .None => .None }
 }
 
-/// Transparent CLI `history start` client: routes through the daemon socket when enabled & reachable.
+/// Sends `history_start` over a specific daemon Unix socket path. Returns `.Some(id)` on success.
+pub fn daemon_try_history_start_socket(
+    socket_path: str,
+    id: str,
+    command: str,
+    cwd: str,
+    session: str,
+    hostname: str,
+    timestamp: i64,
+    author: Option<str>,
+    intent: Option<str>,
+    shell: Option<str>,
+    author_kind: Option<i64>,
+) -> Option<str> needs { DaemonNative } {
+    let .Some(req_s) = daemon_build_history_start_req_json(id, command, cwd, session, hostname, timestamp, author, intent, shell, author_kind) else {
+        return .None
+    }
+    let reply_opt = daemon_ipc_request(socket_path, req_s, 300i32)
+    let .Some(reply) = reply_opt else { return .None }
+    daemon_parse_history_start_reply(reply)
+}
+
+/// Transparent CLI `history start` client: routes through the daemon (Unix socket or loopback TCP)
+/// when enabled & reachable, autostarting once if `daemon.autostart = true`.
 pub fn daemon_try_history_start(
     cfg: Config,
     id: str,
@@ -835,8 +1217,37 @@ pub fn daemon_try_history_start(
     shell: Option<str>,
     author_kind: Option<i64>,
 ) -> Option<str> needs { DaemonNative, std.sys.Env, std.sys.Fs } {
-    let .Some(sock) = daemon_client_socket_if_enabled(cfg) else { return .None }
-    daemon_try_history_start_socket(sock, id, command, cwd, session, hostname, timestamp, author, intent, shell, author_kind)
+    let .Some(dcfg) = daemon_client_config_if_enabled(cfg) else { return .None }
+    let .Some(req_s) = daemon_build_history_start_req_json(id, command, cwd, session, hostname, timestamp, author, intent, shell, author_kind) else {
+        return .None
+    }
+    if daemon_ipc_request_dcfg(dcfg, req_s, 300i32) is .Some(reply) {
+        return daemon_parse_history_start_reply(reply)
+    }
+    if daemon_try_autostart(dcfg) {
+        if daemon_ipc_request_dcfg(dcfg, req_s, 300i32) is .Some(reply2) {
+            return daemon_parse_history_start_reply(reply2)
+        }
+    }
+    .None
+}
+
+priv fn daemon_build_history_end_req_json(id: str, exit_code: i64, duration_ns: i64) -> Option<str> {
+    let req = std.bytes.Bytes.with_capacity(128u64 + id.len())
+    req.push_str("{\"op\":\"history_end\",\"id\":")
+    std.json.push_str(mut req, id)
+    req.push_str(",\"exit\":")
+    req.push_i64(exit_code)
+    req.push_str(",\"duration\":")
+    req.push_i64(duration_ns)
+    req.push_byte('}')
+    try { .Some(req.to_str()?) } catch { _ => .None }
+}
+
+priv fn daemon_parse_ok_reply(reply: str) -> bool {
+    let root_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(reply)?) } catch { _ => .None }
+    let .Some(root) = root_opt else { return false }
+    match root.get_view("ok") { .Some(v) => v.as_bool() ?? false, .None => false }
 }
 
 /// Sends `history_end` over a specific daemon Unix socket path. Returns `true` on success.
@@ -846,35 +1257,35 @@ pub fn daemon_try_history_end_socket(
     exit_code: i64,
     duration_ns: i64,
 ) -> bool needs { DaemonNative } {
-    let req = std.bytes.Bytes.with_capacity(128u64 + id.len())
-    req.push_str("{\"op\":\"history_end\",\"id\":")
-    std.json.push_str(mut req, id)
-    req.push_str(",\"exit\":")
-    req.push_i64(exit_code)
-    req.push_str(",\"duration\":")
-    req.push_i64(duration_ns)
-    req.push_byte('}')
-    let req_s = try { req.to_str()? } catch { _ => return false }
+    let .Some(req_s) = daemon_build_history_end_req_json(id, exit_code, duration_ns) else { return false }
     let reply_opt = daemon_ipc_request(socket_path, req_s, 300i32)
     let .Some(reply) = reply_opt else { return false }
-    let root_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(reply)?) } catch { _ => .None }
-    let .Some(root) = root_opt else { return false }
-    match root.get_view("ok") { .Some(v) => v.as_bool() ?? false, .None => false }
+    daemon_parse_ok_reply(reply)
 }
 
-/// Transparent CLI `history end` client: routes through the daemon socket when enabled & reachable.
+/// Transparent CLI `history end` client: routes through the daemon (Unix socket or loopback TCP)
+/// when enabled & reachable, autostarting once if `daemon.autostart = true`.
 pub fn daemon_try_history_end(
     cfg: Config,
     id: str,
     exit_code: i64,
     duration_ns: i64,
 ) -> bool needs { DaemonNative, std.sys.Env, std.sys.Fs } {
-    let .Some(sock) = daemon_client_socket_if_enabled(cfg) else { return false }
-    daemon_try_history_end_socket(sock, id, exit_code, duration_ns)
+    let .Some(dcfg) = daemon_client_config_if_enabled(cfg) else { return false }
+    let .Some(req_s) = daemon_build_history_end_req_json(id, exit_code, duration_ns) else { return false }
+    if daemon_ipc_request_dcfg(dcfg, req_s, 300i32) is .Some(reply) {
+        return daemon_parse_ok_reply(reply)
+    }
+    if daemon_try_autostart(dcfg) {
+        if daemon_ipc_request_dcfg(dcfg, req_s, 300i32) is .Some(reply2) {
+            return daemon_parse_ok_reply(reply2)
+        }
+    }
+    false
 }
 
 priv fn daemon_is_running(dcfg: DaemonConfig) -> (bool, i64, Option<str>) needs { DaemonNative } {
-    let status_opt = daemon_ipc_request(dcfg.socket_path, "{\"op\":\"status\"}", 1000i32)
+    let status_opt = daemon_ipc_request_dcfg(dcfg, "{\"op\":\"status\"}", 1000i32)
     if status_opt is .Some(s) {
         let pid: i64 = try {
             let v = std.json.Value.parse(s)?
@@ -893,15 +1304,17 @@ priv fn daemon_is_running(dcfg: DaemonConfig) -> (bool, i64, Option<str>) needs 
 priv fn daemon_stop_impl(dcfg: DaemonConfig, quiet: bool) -> u8 needs { DaemonNative, std.sys.Stdio } {
     let (running, pid, _) = daemon_is_running(dcfg)
     if !running {
-        let sp: [u8] = dcfg.socket_path
+        if !dcfg.use_tcp && !dcfg.systemd_socket && dcfg.socket_path.len() > 0u64 {
+            let sp: [u8] = dcfg.socket_path
+            let _ = DaemonNative.unlink(sp)
+        }
         let pf: [u8] = dcfg.pidfile_path
-        let _ = DaemonNative.unlink(sp)
         let _ = DaemonNative.unlink(pf)
         if !quiet { io_println("Daemon is not running") }
         return 0u8
     }
 
-    let _ = daemon_ipc_request(dcfg.socket_path, "{\"op\":\"stop\"}", 1000i32)
+    let _ = daemon_ipc_request_dcfg(dcfg, "{\"op\":\"stop\"}", 1000i32)
     let waited: i64 = 0i64
     while waited < 3000i64 {
         DaemonNative.sleep_ms(100i64)
@@ -921,9 +1334,11 @@ priv fn daemon_stop_impl(dcfg: DaemonConfig, quiet: bool) -> u8 needs { DaemonNa
         let _ = DaemonNative.kill_sig(pid, 15i32)
     }
 
-    let sp: [u8] = dcfg.socket_path
+    if !dcfg.use_tcp && !dcfg.systemd_socket && dcfg.socket_path.len() > 0u64 {
+        let sp: [u8] = dcfg.socket_path
+        let _ = DaemonNative.unlink(sp)
+    }
     let pf: [u8] = dcfg.pidfile_path
-    let _ = DaemonNative.unlink(sp)
     let _ = DaemonNative.unlink(pf)
     if !quiet { io_println("Daemon stopped") }
     0u8
@@ -933,20 +1348,23 @@ priv fn daemon_run_foreground(cfg: Config, dcfg: DaemonConfig, show_logs: bool, 
     DaemonNative, SqliteNative, SodiumNative, SysNative, OpenSslNative,
     std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns,
 } {
-    let (running, old_pid, _) = daemon_is_running(dcfg)
-    if running {
-        if !force {
-            std.sys.Stdio.eprintln("batuin daemon: already running (pid ${old_pid}) on ${dcfg.socket_path}; pass --force to replace")
-            return 1u8
+    if !dcfg.systemd_socket {
+        let (running, old_pid, _) = daemon_is_running(dcfg)
+        if running {
+            if !force {
+                let endpoint = if dcfg.use_tcp { "127.0.0.1:${dcfg.tcp_port}" } else { dcfg.socket_path }
+                std.sys.Stdio.eprintln("batuin daemon: already running (pid ${old_pid}) on ${endpoint}; pass --force to replace")
+                return 1u8
+            }
+            let _ = daemon_stop_impl(dcfg, true)
         }
-        let _ = daemon_stop_impl(dcfg, true)
     }
 
     DaemonNative.install_signals()
-    let sp: [u8] = dcfg.socket_path
-    let lfd = DaemonNative.unix_listen(sp, 32i32)
+    let (lfd, owns_socket_file) = daemon_open_listener(dcfg)
     if lfd < 0i32 {
-        std.sys.Stdio.eprintln("batuin daemon: failed to bind unix socket '${dcfg.socket_path}' (rc=${lfd})")
+        let endpoint = if dcfg.use_tcp { "127.0.0.1:${dcfg.tcp_port}" } else { dcfg.socket_path }
+        std.sys.Stdio.eprintln("batuin daemon: failed to bind listener '${endpoint}' (rc=${lfd})")
         return 1u8
     }
 
@@ -966,14 +1384,27 @@ priv fn daemon_run_foreground(cfg: Config, dcfg: DaemonConfig, show_logs: bool, 
     let now_ns = sys_wall_time_ns()
     let st = DaemonState.new(now_ns, last_ts)
     let _ = daemon_refresh_index(cfg, mut st)
+    if cfg.threads_capture {
+        let _ = daemon_watch_threads_once(cfg, mut st, .None)
+    }
     if show_logs {
-        std.sys.Stdio.eprintln("batuin daemon listening on ${dcfg.socket_path} (pid=${my_pid}, indexed=${st.index_table.rows})")
+        let endpoint = if dcfg.systemd_socket && !owns_socket_file {
+            "systemd-fd(${lfd})"
+        } else if dcfg.use_tcp {
+            "127.0.0.1:${dcfg.tcp_port}"
+        } else {
+            dcfg.socket_path
+        }
+        std.sys.Stdio.eprintln("batuin daemon listening on ${endpoint} (pid=${my_pid}, indexed=${st.index_table.rows})")
     }
 
     while !st.stop_requested && DaemonNative.should_stop() == 0i32 {
         let _ = daemon_step_once(cfg, dcfg, lfd, mut st, 150i32)
+        let cur_ns = DaemonNative.now_ns()
+        if cfg.threads_capture && (cur_ns - st.last_threads_scan_ns) >= 2_000_000_000i64 {
+            let _ = daemon_watch_threads_once(cfg, mut st, .None)
+        }
         if cfg.auto_sync && dcfg.sync_frequency > 0i64 {
-            let cur_ns = sys_wall_time_ns()
             if (cur_ns - st.last_sync_ns) >= (dcfg.sync_frequency * 1_000_000_000i64) {
                 st.last_sync_ns = cur_ns
                 if read_session_token(cfg).is_some() {
@@ -987,7 +1418,10 @@ priv fn daemon_run_foreground(cfg: Config, dcfg: DaemonConfig, show_logs: bool, 
         let _ = DaemonNative.fd_close(fd)
     }
     let _ = DaemonNative.fd_close(lfd)
-    let _ = DaemonNative.unlink(sp)
+    if owns_socket_file && dcfg.socket_path.len() > 0u64 {
+        let sp: [u8] = dcfg.socket_path
+        let _ = DaemonNative.unlink(sp)
+    }
     let _ = DaemonNative.unlink(pf)
     if show_logs {
         std.sys.Stdio.eprintln("batuin daemon stopped cleanly")
@@ -1006,17 +1440,18 @@ priv fn daemon_spawn_background(dcfg: DaemonConfig, force: bool) -> u8 needs { D
         std.sys.Stdio.eprintln("batuin daemon: failed to spawn background daemon (rc=${cpid})")
         return 1u8
     }
+    let endpoint = if dcfg.use_tcp { "127.0.0.1:${dcfg.tcp_port}" } else { dcfg.socket_path }
     let waited: i64 = 0i64
     while waited < 3000i64 {
         DaemonNative.sleep_ms(100i64)
         waited += 100i64
         let (ok, _, _) = daemon_is_running(dcfg)
         if ok {
-            io_println("Daemon started in background (pid ${cpid}, socket ${dcfg.socket_path})")
+            io_println("Daemon started in background (pid ${cpid}, endpoint ${endpoint})")
             return 0u8
         }
     }
-    io_println("Daemon spawned (pid ${cpid}); socket ${dcfg.socket_path} initializing")
+    io_println("Daemon spawned (pid ${cpid}); endpoint ${endpoint} initializing")
     0u8
 }
 
@@ -1059,12 +1494,20 @@ pub fn cmd_daemon(cfg: Config, args: [str]) -> u8 needs {
         let (running, pid, json_opt) = daemon_is_running(dcfg)
         if !running {
             io_println("Daemon status: stopped")
-            io_println("Socket: ${dcfg.socket_path}")
+            if dcfg.use_tcp {
+                io_println("TCP: 127.0.0.1:${dcfg.tcp_port}")
+            } else {
+                io_println("Socket: ${dcfg.socket_path}")
+            }
             return 1u8
         }
         io_println("Daemon status: running")
         if pid > 0i64 { io_println("PID: ${pid}") }
-        io_println("Socket: ${dcfg.socket_path}")
+        if dcfg.use_tcp {
+            io_println("TCP: 127.0.0.1:${dcfg.tcp_port}")
+        } else {
+            io_println("Socket: ${dcfg.socket_path}")
+        }
         if json_opt is .Some(js) {
             let parsed_opt: Option<std.json.Value> = try { .Some(std.json.Value.parse(js)?) } catch { _ => .None }
             if parsed_opt is .Some(v) {
@@ -1155,9 +1598,13 @@ pub fn cmd_history_tail(cfg: Config, args: [str]) -> u8 needs {
     let now_ns = sys_wall_time_ns()
     let tz_off = resolve_tz_offset_secs(cfg.timezone, now_ns / 1_000_000_000i64)
 
-    // Prefer streaming from daemon Unix socket when available
-    let sp: [u8] = sock
-    let fd = DaemonNative.unix_connect(sp, 1000i32)
+    // Prefer streaming from daemon (Unix socket or loopback TCP) when available
+    let fd = if sock_override.len() > 0u64 {
+        let sp: [u8] = sock
+        DaemonNative.unix_connect(sp, 1000i32)
+    } else {
+        daemon_connect_dcfg(dcfg, 1000i32)
+    }
     if fd >= 0i32 {
         defer { let _ = DaemonNative.fd_close(fd) }
         if daemon_fd_write_line(fd, "{\"op\":\"tail\"}", 1000i32) {
@@ -2123,6 +2570,557 @@ pub fn pb_decode_tail_history_reply(buf: [u8]) -> Option<PbTailHistoryReply> {
     .Some(out)
 }
 
+// ---------- Additional Atuin 18.24.5 Protobuf Messages (`history.proto` & `search.proto`) ----------
+
+pub struct PbDeleteHistoryRequest {
+    pub ids: Vec<str> = [],
+}
+
+pub struct PbDeleteHistoryReply {
+    pub deleted: u64 = 0u64,
+}
+
+pub struct PbCompactStoreReply {
+    pub rewritten: u64 = 0u64,
+}
+
+pub struct PbImportHistoryRequest {
+    pub shell: str = "",
+    pub histfile: Option<str> = .None,
+    pub fish_history: Option<str> = .None,
+}
+
+/// Proto3-compatible reply for `/history.History/LoggedIn`.
+/// Upstream `LoggedInReply` is empty `{}`; proto3 decoders ignore unknown fields,
+/// while BatUin clients can inspect `logged_in`, `username`, and `status`.
+pub struct PbLoggedInReply {
+    pub logged_in: bool = false,
+    pub username: str = "",
+    pub status: str = "",
+}
+
+pub struct PbCommandCaptureMeta {
+    pub output_observed_bytes: u64 = 0u64,
+    pub terminal_width: u64 = 0u64,
+    pub terminal_height: u64 = 0u64,
+}
+
+pub struct PbCommandCapture {
+    pub output_start: str = "",
+    pub output_end: Option<str> = .None,
+    pub meta: Option<PbCommandCaptureMeta> = .None,
+}
+
+pub struct PbRegisterCommandOutputRequest {
+    pub history_id: str = "",
+    pub capture: Option<PbCommandCapture> = .None,
+}
+
+pub struct PbPyStyleIdxRange {
+    pub start: i64 = 0i64,
+    pub end: i64 = 0i64,
+}
+
+pub struct PbGetCommandOutputRequest {
+    pub id: str = "",
+    pub line_ranges: Vec<PbPyStyleIdxRange> = [],
+}
+
+pub struct PbOutputChunk {
+    pub line_range: PbPyStyleIdxRange = PbPyStyleIdxRange { start: 0i64, end: 0i64 },
+    pub content: str = "",
+}
+
+pub struct PbGetCommandOutputResponse {
+    pub chunks: Vec<PbOutputChunk> = [],
+    pub total_bytes: u64 = 0u64,
+    pub total_lines: u64 = 0u64,
+    pub meta: Option<PbCommandCaptureMeta> = .None,
+    pub truncated: bool = false,
+}
+
+pub struct PbSearchContext {
+    pub session_id: str = "",
+    pub cwd: str = "",
+    pub hostname: str = "",
+    pub host_id: str = "",
+    pub git_root: Option<str> = .None,
+}
+
+pub struct PbSearchSvcRequest {
+    pub query: str = "",
+    pub query_id: u64 = 0u64,
+    pub filter_mode: u64 = 0u64,
+    pub context: Option<PbSearchContext> = .None,
+    pub shells: Vec<str> = [],
+}
+
+pub struct PbSearchSvcResponse {
+    pub query_id: u64 = 0u64,
+    pub ids: Vec<str> = [],
+}
+
+pub struct PbPrepareIndexRequest {
+    pub shells: Vec<str> = [],
+}
+
+pub fn pb_encode_delete_history_req(req: PbDeleteHistoryRequest) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(req.ids.len() * 24u64 + 8u64)
+    for i in 0u64..req.ids.len() {
+        let hid = pb_encode_history_id(req.ids[i])
+        pb_write_bytes_field(mut out, 1u64, hid.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pb_decode_delete_history_req(buf: [u8]) -> Option<PbDeleteHistoryRequest> {
+    let ids: Vec<str> = []
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_LEN {
+            let raw = pb_read_bytes(buf, mut pos)?
+            let id = pb_decode_history_id(raw.view_of())?
+            if id.len() > 0u64 { ids.push(id) }
+        } else if !pb_skip_field(buf, wt, mut pos) {
+            return .None
+        }
+    }
+    .Some(PbDeleteHistoryRequest { ids })
+}
+
+pub fn pb_encode_delete_history_reply(resp: PbDeleteHistoryReply) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    pb_write_u64_field(mut out, 1u64, resp.deleted)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pb_decode_delete_history_reply(buf: [u8]) -> Option<PbDeleteHistoryReply> {
+    let out = PbDeleteHistoryReply {}
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_VARINT { out.deleted = pb_read_varint(buf, mut pos)? }
+        else if !pb_skip_field(buf, wt, mut pos) { return .None }
+    }
+    .Some(out)
+}
+
+pub fn pb_encode_compact_store_reply(resp: PbCompactStoreReply) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64)
+    pb_write_u64_field(mut out, 1u64, resp.rewritten)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pb_decode_compact_store_reply(buf: [u8]) -> Option<PbCompactStoreReply> {
+    let out = PbCompactStoreReply {}
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_VARINT { out.rewritten = pb_read_varint(buf, mut pos)? }
+        else if !pb_skip_field(buf, wt, mut pos) { return .None }
+    }
+    .Some(out)
+}
+
+pub fn pb_encode_import_history_req(req: PbImportHistoryRequest) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    pb_write_string_field(mut out, 1u64, req.shell)
+    if req.histfile is .Some(hf) {
+        let b: [u8] = hf
+        pb_write_bytes_field(mut out, 2u64, b)
+    }
+    if req.fish_history is .Some(fh) {
+        let b: [u8] = fh
+        pb_write_bytes_field(mut out, 3u64, b)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pb_decode_import_history_req(buf: [u8]) -> Option<PbImportHistoryRequest> {
+    let out = PbImportHistoryRequest {}
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_LEN { out.shell = pb_read_string(buf, mut pos)? }
+        else if fnum == 2u64 && wt == PB_WIRE_LEN { out.histfile = .Some(pb_read_string(buf, mut pos)?) }
+        else if fnum == 3u64 && wt == PB_WIRE_LEN { out.fish_history = .Some(pb_read_string(buf, mut pos)?) }
+        else if !pb_skip_field(buf, wt, mut pos) { return .None }
+    }
+    .Some(out)
+}
+
+pub fn pb_encode_logged_in_reply(resp: PbLoggedInReply) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(48u64)
+    pb_write_bool_field(mut out, 1u64, resp.logged_in)
+    pb_write_string_field(mut out, 2u64, resp.username)
+    pb_write_string_field(mut out, 3u64, resp.status)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pb_decode_logged_in_reply(buf: [u8]) -> Option<PbLoggedInReply> {
+    let out = PbLoggedInReply {}
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_VARINT { out.logged_in = pb_read_varint(buf, mut pos)? != 0u64 }
+        else if fnum == 2u64 && wt == PB_WIRE_LEN { out.username = pb_read_string(buf, mut pos)? }
+        else if fnum == 3u64 && wt == PB_WIRE_LEN { out.status = pb_read_string(buf, mut pos)? }
+        else if !pb_skip_field(buf, wt, mut pos) { return .None }
+    }
+    .Some(out)
+}
+
+pub fn pb_encode_command_capture_meta(m: PbCommandCaptureMeta) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    pb_write_u64_field(mut out, 1u64, m.output_observed_bytes)
+    pb_write_u64_field(mut out, 2u64, m.terminal_width)
+    pb_write_u64_field(mut out, 3u64, m.terminal_height)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pb_decode_command_capture_meta(buf: [u8]) -> Option<PbCommandCaptureMeta> {
+    let out = PbCommandCaptureMeta {}
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_VARINT { out.output_observed_bytes = pb_read_varint(buf, mut pos)? }
+        else if fnum == 2u64 && wt == PB_WIRE_VARINT { out.terminal_width = pb_read_varint(buf, mut pos)? }
+        else if fnum == 3u64 && wt == PB_WIRE_VARINT { out.terminal_height = pb_read_varint(buf, mut pos)? }
+        else if !pb_skip_field(buf, wt, mut pos) { return .None }
+    }
+    .Some(out)
+}
+
+pub fn pb_encode_command_capture(cap: PbCommandCapture) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(64u64 + cap.output_start.len())
+    pb_write_string_field(mut out, 1u64, cap.output_start)
+    if cap.output_end is .Some(oe) {
+        let b: [u8] = oe
+        pb_write_bytes_field(mut out, 2u64, b)
+    }
+    if cap.meta is .Some(m) {
+        let mb = pb_encode_command_capture_meta(m)
+        pb_write_bytes_field(mut out, 3u64, mb.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pb_decode_command_capture(buf: [u8]) -> Option<PbCommandCapture> {
+    let out = PbCommandCapture {}
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_LEN { out.output_start = pb_read_string(buf, mut pos)? }
+        else if fnum == 2u64 && wt == PB_WIRE_LEN { out.output_end = .Some(pb_read_string(buf, mut pos)?) }
+        else if fnum == 3u64 && wt == PB_WIRE_LEN {
+            let sub = pb_read_bytes(buf, mut pos)?
+            out.meta = .Some(pb_decode_command_capture_meta(sub.view_of())?)
+        }
+        else if !pb_skip_field(buf, wt, mut pos) { return .None }
+    }
+    .Some(out)
+}
+
+pub fn pb_encode_register_command_output_req(req: PbRegisterCommandOutputRequest) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    if req.history_id.len() > 0u64 {
+        let hid = pb_encode_history_id(req.history_id)
+        pb_write_bytes_field(mut out, 1u64, hid.view_of())
+    }
+    if req.capture is .Some(cap) {
+        let cb = pb_encode_command_capture(cap)
+        pb_write_bytes_field(mut out, 2u64, cb.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pb_decode_register_command_output_req(buf: [u8]) -> Option<PbRegisterCommandOutputRequest> {
+    let out = PbRegisterCommandOutputRequest {}
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_LEN {
+            let raw = pb_read_bytes(buf, mut pos)?
+            out.history_id = pb_decode_history_id(raw.view_of())?
+        } else if fnum == 2u64 && wt == PB_WIRE_LEN {
+            let sub = pb_read_bytes(buf, mut pos)?
+            out.capture = .Some(pb_decode_command_capture(sub.view_of())?)
+        } else if !pb_skip_field(buf, wt, mut pos) {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+pub fn pb_encode_py_style_idx_range(r: PbPyStyleIdxRange) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(24u64)
+    pb_write_i64_field(mut out, 1u64, r.start)
+    pb_write_i64_field(mut out, 2u64, r.end)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pb_decode_py_style_idx_range(buf: [u8]) -> Option<PbPyStyleIdxRange> {
+    let out = PbPyStyleIdxRange { start: 0i64, end: 0i64 }
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_VARINT { out.start = pb_u64_to_i64_twos(pb_read_varint(buf, mut pos)?) }
+        else if fnum == 2u64 && wt == PB_WIRE_VARINT { out.end = pb_u64_to_i64_twos(pb_read_varint(buf, mut pos)?) }
+        else if !pb_skip_field(buf, wt, mut pos) { return .None }
+    }
+    .Some(out)
+}
+
+pub fn pb_encode_get_command_output_req(req: PbGetCommandOutputRequest) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(48u64 + req.line_ranges.len() * 16u64)
+    if req.id.len() > 0u64 {
+        let hid = pb_encode_history_id(req.id)
+        pb_write_bytes_field(mut out, 1u64, hid.view_of())
+    }
+    for i in 0u64..req.line_ranges.len() {
+        let rb = pb_encode_py_style_idx_range(req.line_ranges[i])
+        pb_write_bytes_field(mut out, 2u64, rb.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pb_decode_get_command_output_req(buf: [u8]) -> Option<PbGetCommandOutputRequest> {
+    let out = PbGetCommandOutputRequest {}
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_LEN {
+            let raw = pb_read_bytes(buf, mut pos)?
+            out.id = pb_decode_history_id(raw.view_of())?
+        } else if fnum == 2u64 && wt == PB_WIRE_LEN {
+            let sub = pb_read_bytes(buf, mut pos)?
+            let rng = pb_decode_py_style_idx_range(sub.view_of())?
+            out.line_ranges.push(rng)
+        } else if !pb_skip_field(buf, wt, mut pos) {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+pub fn pb_encode_output_chunk(c: PbOutputChunk) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32u64 + c.content.len())
+    let rb = pb_encode_py_style_idx_range(c.line_range)
+    pb_write_bytes_field(mut out, 1u64, rb.view_of())
+    pb_write_string_field(mut out, 2u64, c.content)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pb_decode_output_chunk(buf: [u8]) -> Option<PbOutputChunk> {
+    let out = PbOutputChunk {}
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_LEN {
+            let sub = pb_read_bytes(buf, mut pos)?
+            out.line_range = pb_decode_py_style_idx_range(sub.view_of())?
+        } else if fnum == 2u64 && wt == PB_WIRE_LEN {
+            out.content = pb_read_string(buf, mut pos)?
+        } else if !pb_skip_field(buf, wt, mut pos) {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+pub fn pb_encode_get_command_output_resp(resp: PbGetCommandOutputResponse) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128u64)
+    for i in 0u64..resp.chunks.len() {
+        let cb = pb_encode_output_chunk(resp.chunks[i])
+        pb_write_bytes_field(mut out, 1u64, cb.view_of())
+    }
+    pb_write_u64_field(mut out, 2u64, resp.total_bytes)
+    pb_write_u64_field(mut out, 3u64, resp.total_lines)
+    if resp.meta is .Some(m) {
+        let mb = pb_encode_command_capture_meta(m)
+        pb_write_bytes_field(mut out, 4u64, mb.view_of())
+    }
+    pb_write_bool_field(mut out, 5u64, resp.truncated)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pb_decode_get_command_output_resp(buf: [u8]) -> Option<PbGetCommandOutputResponse> {
+    let out = PbGetCommandOutputResponse {}
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_LEN {
+            let sub = pb_read_bytes(buf, mut pos)?
+            let ch = pb_decode_output_chunk(sub.view_of())?
+            out.chunks.push(ch)
+        } else if fnum == 2u64 && wt == PB_WIRE_VARINT {
+            out.total_bytes = pb_read_varint(buf, mut pos)?
+        } else if fnum == 3u64 && wt == PB_WIRE_VARINT {
+            out.total_lines = pb_read_varint(buf, mut pos)?
+        } else if fnum == 4u64 && wt == PB_WIRE_LEN {
+            let sub = pb_read_bytes(buf, mut pos)?
+            out.meta = .Some(pb_decode_command_capture_meta(sub.view_of())?)
+        } else if fnum == 5u64 && wt == PB_WIRE_VARINT {
+            out.truncated = pb_read_varint(buf, mut pos)? != 0u64
+        } else if !pb_skip_field(buf, wt, mut pos) {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+pub fn pb_encode_search_context(ctx: PbSearchContext) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(96u64)
+    pb_write_string_field(mut out, 1u64, ctx.session_id)
+    pb_write_string_field(mut out, 2u64, ctx.cwd)
+    pb_write_string_field(mut out, 3u64, ctx.hostname)
+    pb_write_string_field(mut out, 4u64, ctx.host_id)
+    if ctx.git_root is .Some(gr) {
+        let b: [u8] = gr
+        pb_write_bytes_field(mut out, 5u64, b)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pb_decode_search_context(buf: [u8]) -> Option<PbSearchContext> {
+    let out = PbSearchContext {}
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_LEN { out.session_id = pb_read_string(buf, mut pos)? }
+        else if fnum == 2u64 && wt == PB_WIRE_LEN { out.cwd = pb_read_string(buf, mut pos)? }
+        else if fnum == 3u64 && wt == PB_WIRE_LEN { out.hostname = pb_read_string(buf, mut pos)? }
+        else if fnum == 4u64 && wt == PB_WIRE_LEN { out.host_id = pb_read_string(buf, mut pos)? }
+        else if fnum == 5u64 && wt == PB_WIRE_LEN { out.git_root = .Some(pb_read_string(buf, mut pos)?) }
+        else if !pb_skip_field(buf, wt, mut pos) { return .None }
+    }
+    .Some(out)
+}
+
+pub fn pb_encode_search_svc_req(req: PbSearchSvcRequest) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(128u64 + req.query.len())
+    pb_write_string_field(mut out, 1u64, req.query)
+    pb_write_u64_field(mut out, 2u64, req.query_id)
+    pb_write_u64_field(mut out, 3u64, req.filter_mode)
+    if req.context is .Some(ctx) {
+        let cb = pb_encode_search_context(ctx)
+        pb_write_bytes_field(mut out, 4u64, cb.view_of())
+    }
+    for i in 0u64..req.shells.len() {
+        let b: [u8] = req.shells[i]
+        pb_write_bytes_field(mut out, 5u64, b)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pb_decode_search_svc_req(buf: [u8]) -> Option<PbSearchSvcRequest> {
+    let out = PbSearchSvcRequest {}
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_LEN { out.query = pb_read_string(buf, mut pos)? }
+        else if fnum == 2u64 && wt == PB_WIRE_VARINT { out.query_id = pb_read_varint(buf, mut pos)? }
+        else if fnum == 3u64 && wt == PB_WIRE_VARINT { out.filter_mode = pb_read_varint(buf, mut pos)? }
+        else if fnum == 4u64 && wt == PB_WIRE_LEN {
+            let sub = pb_read_bytes(buf, mut pos)?
+            out.context = .Some(pb_decode_search_context(sub.view_of())?)
+        }
+        else if fnum == 5u64 && wt == PB_WIRE_LEN { out.shells.push(pb_read_string(buf, mut pos)?) }
+        else if !pb_skip_field(buf, wt, mut pos) { return .None }
+    }
+    .Some(out)
+}
+
+pub fn pb_encode_search_svc_resp(resp: PbSearchSvcResponse) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(16u64 + resp.ids.len() * 18u64)
+    pb_write_u64_field(mut out, 1u64, resp.query_id)
+    for i in 0u64..resp.ids.len() {
+        let id = resp.ids[i]
+        if uuid_str_to_bytes16(id) is .Some(raw16) {
+            pb_write_bytes_field(mut out, 2u64, raw16[0..16])
+        } else {
+            let b: [u8] = id
+            pb_write_bytes_field(mut out, 2u64, b)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pb_decode_search_svc_resp(buf: [u8]) -> Option<PbSearchSvcResponse> {
+    let out = PbSearchSvcResponse {}
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_VARINT {
+            out.query_id = pb_read_varint(buf, mut pos)?
+        } else if fnum == 2u64 && wt == PB_WIRE_LEN {
+            let raw = pb_read_bytes(buf, mut pos)?
+            if raw.len() == 16u64 {
+                out.ids.push(uuid_bytes16_to_compact_hex(raw.view_of()))
+            } else {
+                let s = try { std.text.from_utf8(raw)? } catch { std.Malformed { .. } => "" }
+                out.ids.push(s)
+            }
+        } else if !pb_skip_field(buf, wt, mut pos) {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+pub fn pb_encode_prepare_index_req(req: PbPrepareIndexRequest) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    for i in 0u64..req.shells.len() {
+        let b: [u8] = req.shells[i]
+        pb_write_bytes_field(mut out, 1u64, b)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn pb_decode_prepare_index_req(buf: [u8]) -> Option<PbPrepareIndexRequest> {
+    let out = PbPrepareIndexRequest {}
+    let pos: u64 = 0u64
+    while pos < buf.len() {
+        let tag = pb_read_varint(buf, mut pos)?
+        let fnum = tag >> 3u64
+        let wt = tag & 7u64
+        if fnum == 1u64 && wt == PB_WIRE_LEN { out.shells.push(pb_read_string(buf, mut pos)?) }
+        else if !pb_skip_field(buf, wt, mut pos) { return .None }
+    }
+    .Some(out)
+}
+
 // ---------- Minimal HPACK Codec (RFC 7541 Static + Dynamic + Literal) ----------
 
 priv fn hpack_static_entry(idx: u64) -> (str, str) {
@@ -2245,7 +3243,7 @@ priv fn hpack_decode_int(buf: [u8], mut pos: u64, prefix_bits: u64) -> Option<u6
 // ---------- RFC 7541 Appendix B Canonical HPACK Huffman Decoder ----------
 
 pub const DAEMON_BUILD_HEADER: str = "x-atuin-build"
-pub const DAEMON_BUILD_STR: str = "18.24.5+batuin-0.1.1"
+pub const DAEMON_BUILD_STR: str = "18.24.5+batuin-0.2.0"
 
 // Canonical code start per bit length L in 0..=30 (RFC 7541 Appendix B, Kraft sum = 2^30)
 priv const HPACK_HUFF_FIRST: [u64; 31] = [
@@ -2619,7 +3617,143 @@ priv fn h2_strip_data_payload(payload: [u8], flags: u8) -> [u8] {
 
 // ---------- gRPC RPC Dispatcher (shares HistoryTable & history.db with NDJSON IPC) ----------
 
-/// Dispatches one gRPC RPC on `/history.History/{StartHistory,EndHistory,CancelHistory,Status,Search,TailHistory,Shutdown}`.
+priv fn daemon_split_output_lines(text: str) -> Vec<str> {
+    let lines: Vec<str> = []
+    if text.len() == 0u64 { return lines }
+    let b: [u8] = text
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < b.len() {
+        if b[i] == '\n' {
+            let line = try { std.text.from_utf8_slice(b[start..i])? } catch { _ => "" }
+            lines.push(line)
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    // Trailing newline terminates its line rather than starting an empty one (`"a\nb\n"` => 2 lines)
+    if start < b.len() {
+        let line = try { std.text.from_utf8_slice(b[start..b.len()])? } catch { _ => "" }
+        lines.push(line)
+    }
+    lines
+}
+
+priv fn daemon_exec_delete_history(
+    cfg: Config,
+    mut st: DaemonState,
+    ids: [str],
+) -> (i32, str, Vec<u8>) needs { DaemonNative, SqliteNative, SodiumNative, SysNative, std.sys.Fs } {
+    if ids.len() == 0u64 {
+        return (0i32, "", pb_encode_delete_history_reply(PbDeleteHistoryReply { deleted: 0u64 }))
+    }
+    let db_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, false)?) } catch { _ => .None }
+    let .Some(db) = db_opt else { return (13i32, "failed to open history.db", []) }
+    defer db.close()
+
+    let now_ns = DaemonNative.now_ns()
+    let deleted: u64 = 0u64
+    for i in 0u64..ids.len() {
+        let id = ids[i]
+        if id.len() == 0u64 { continue }
+        let existing_opt = try { history_load_by_id(db, id)? } catch { _ => .None }
+        let .Some(existing) = existing_opt else { continue }
+        if existing.deleted_at.is_some() { continue }
+        let ok = try { history_soft_delete(db, id, now_ns)?; true } catch { _ => false }
+        if ok {
+            deleted += 1u64
+            if cfg.sync_records {
+                let _ = try { store_append_history_delete(cfg, id)? } catch { _ => () }
+            }
+        }
+    }
+    if deleted > 0u64 {
+        let _ = daemon_refresh_index(cfg, mut st)
+    }
+    (0i32, "", pb_encode_delete_history_reply(PbDeleteHistoryReply { deleted }))
+}
+
+priv fn daemon_exec_search_svc(
+    cfg: Config,
+    mut st: DaemonState,
+    req: PbSearchSvcRequest,
+) -> PbSearchSvcResponse needs { DaemonNative, SqliteNative, std.sys.Fs } {
+    let _ = daemon_watch_and_refresh_index(cfg, mut st)
+
+    let fm = match req.filter_mode {
+        0u64 => FilterMode.Global,
+        1u64 => FilterMode.Host,
+        2u64 => FilterMode.Session,
+        3u64 => FilterMode.Directory,
+        4u64 => FilterMode.Workspace,
+        5u64 => FilterMode.Session,
+        _ => FilterMode.Global,
+    }
+    let cwd = ""
+    let sess = ""
+    let host = ""
+    let ws = ""
+    if req.context is .Some(ctx) {
+        cwd = ctx.cwd.clone()
+        sess = ctx.session_id.clone()
+        host = ctx.hostname.clone()
+        if ctx.git_root is .Some(gr) {
+            ws = gr.clone()
+        }
+    }
+    if fm == FilterMode.Workspace && ws.len() == 0u64 && cwd.len() > 0u64 {
+        ws = find_workspace_root(cwd) ?? ""
+    }
+    let sm = parse_search_mode(if cfg.search_mode.len() > 0u64 { cfg.search_mode } else { "fuzzy" })
+    let hits = st.search_engine.search_table(
+        st.index_table,
+        req.query,
+        sm,
+        fm,
+        host,
+        sess,
+        cwd,
+        ws,
+        200u64,
+    )
+
+    // Optional `shells` filter from `search.proto`
+    let has_shell_filter = req.shells.len() > 0u64
+    let allowed_ids = Set.new<str>()
+    if has_shell_filter {
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, true)?) } catch { _ => .None }
+        if db_opt is .Some(db) {
+            defer db.close()
+            for si in 0u64..req.shells.len() {
+                let sh = req.shells[si]
+                let stmt_opt: Option<SqliteStmt> = try {
+                    .Some(db.prepare("SELECT id FROM history WHERE deleted_at IS NULL AND shell = ?1")?)
+                } catch { _ => .None }
+                if stmt_opt is .Some(stmt) {
+                    defer stmt.finalize()
+                    let ok = try { stmt.bind_text(1i32, sh)?; true } catch { _ => false }
+                    if ok {
+                        while true {
+                            let has_row = try { stmt.step()? } catch { _ => false }
+                            if !has_row { break }
+                            let _ = allowed_ids.insert(stmt.col_text(0i32))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let ids: Vec<str> = Vec.with_capacity(hits.len())
+    for i in 0u64..hits.len() {
+        let id = st.index_table.id_str(hits[i].row)
+        if has_shell_filter && !allowed_ids.contains(id) { continue }
+        ids.push(id)
+    }
+    PbSearchSvcResponse { query_id: req.query_id, ids }
+}
+
+/// Dispatches one gRPC RPC on `/history.History/*` and `/search.Search/*`.
 /// Returns `(grpc_status, grpc_message, response_protobuf_bytes)` where unary RPCs return a single protobuf payload.
 pub fn daemon_dispatch_grpc_rpc(
     cfg: Config,
@@ -2734,6 +3868,242 @@ pub fn daemon_dispatch_grpc_rpc(
         return (0i32, "", [])
     }
 
+    if rpc_path == "/history.History/DeleteHistory" || rpc_path.ends_with("/DeleteHistory") {
+        let .Some(req) = pb_decode_delete_history_req(req_proto) else {
+            return (3i32, "invalid DeleteHistoryRequest protobuf", [])
+        }
+        return daemon_exec_delete_history(cfg, mut st, req.ids.view_of())
+    }
+
+    if rpc_path == "/history.History/RebuildHistory" || rpc_path.ends_with("/RebuildHistory") {
+        let rc = run_store_rebuild(cfg, "history")
+        let _ = daemon_refresh_index(cfg, mut st)
+        if rc != 0u8 {
+            return (13i32, "rebuild history failed", [])
+        }
+        return (0i32, "", [])
+    }
+
+    if rpc_path == "/history.History/CompactStore" || rpc_path.ends_with("/CompactStore") {
+        let rewritten_opt: Option<u64> = try { .Some(store_compact(cfg)?) } catch { _ => .None }
+        let .Some(rewritten) = rewritten_opt else {
+            return (13i32, "compact store failed", [])
+        }
+        return (0i32, "", pb_encode_compact_store_reply(PbCompactStoreReply { rewritten }))
+    }
+
+    if rpc_path == "/history.History/ImportHistory" || rpc_path.ends_with("/ImportHistory") {
+        let .Some(req) = pb_decode_import_history_req(req_proto) else {
+            return (3i32, "invalid ImportHistoryRequest protobuf", [])
+        }
+        if req.shell.len() == 0u64 {
+            return (3i32, "missing shell", [])
+        }
+        let file_override: Option<str> = match req.histfile {
+            .Some(hf) => if hf.len() > 0u64 { .Some(hf) } else { .None },
+            .None => match req.fish_history {
+                .Some(fh) => if fh.len() > 0u64 && req.shell == "fish" { .Some(fh) } else { .None },
+                .None => .None,
+            },
+        }
+        let rc = run_import(cfg, req.shell, file_override)
+        let _ = daemon_refresh_index(cfg, mut st)
+        if rc != 0u8 {
+            return (13i32, "import history failed", [])
+        }
+        return (0i32, "", [])
+    }
+
+    if rpc_path == "/history.History/LoggedIn" || rpc_path.ends_with("/LoggedIn") {
+        let has_sync = read_cli_session_token(cfg).is_some()
+        let has_hub = read_hub_session_token(cfg).is_some()
+        let logged_in = has_sync || has_hub
+        let status = if has_sync && has_hub {
+            "both"
+        } else if has_hub {
+            "hub"
+        } else if has_sync {
+            "sync"
+        } else {
+            "logged_out"
+        }
+        let username = ""
+        let mdb_opt: Option<SqliteDb> = try { .Some(open_meta_db(cfg.meta_store_path, true)?) } catch { _ => .None }
+        if mdb_opt is .Some(mdb) {
+            defer mdb.close()
+            if (try { meta_get(mdb, "username")? } catch { _ => .None }) is .Some(u) {
+                username = u
+            } else if (try { meta_get(mdb, "hub_username")? } catch { _ => .None }) is .Some(hu) {
+                username = hu
+            }
+        }
+        if username.len() == 0u64 {
+            if read_hub_user_id(cfg) is .Some(uid) {
+                username = uid
+            }
+        }
+        // Signal the daemon loop to trigger a sync check promptly when logged in
+        if logged_in {
+            st.last_sync_ns = 0i64
+        }
+        return (0i32, "", pb_encode_logged_in_reply(PbLoggedInReply { logged_in, username, status }))
+    }
+
+    if rpc_path == "/history.History/RegisterCommandOutput" || rpc_path.ends_with("/RegisterCommandOutput") {
+        let .Some(req) = pb_decode_register_command_output_req(req_proto) else {
+            return (3i32, "invalid RegisterCommandOutputRequest protobuf", [])
+        }
+        if req.history_id.len() == 0u64 {
+            return (3i32, "missing history_id", [])
+        }
+        let .Some(cap) = req.capture else {
+            return (3i32, "missing capture", [])
+        }
+        let odb_path = resolve_output_db_path(cfg)
+        let odb_opt: Option<SqliteDb> = try { .Some(open_output_db(odb_path, false)?) } catch { _ => .None }
+        let .Some(odb) = odb_opt else { return (13i32, "failed to open output.db", []) }
+        defer odb.close()
+
+        let existing = try { output_get_by_history_id(odb, req.history_id)? } catch { _ => .None }
+        if existing.is_some() {
+            return (6i32, "command output already registered for history_id", [])
+        }
+
+        let raw_combined = match cap.output_end {
+            .Some(tail) => if tail.len() > 0u64 {
+                "${cap.output_start}\n... [truncated] ...\n${tail}"
+            } else {
+                cap.output_start.clone()
+            },
+            .None => cap.output_start.clone(),
+        }
+        let cleaned = clean_output_for_storage(cfg, raw_combined)
+        let observed_bytes: i64 = match cap.meta {
+            .Some(m) => if m.output_observed_bytes > 0u64 { m.output_observed_bytes.to_i64() } else { cleaned.len().to_i64() },
+            .None => cleaned.len().to_i64(),
+        }
+
+        // Enrich command/cwd/exit/timestamp from history.db when available
+        let cmd_str = ""
+        let cwd_str = ""
+        let exit_c: i64 = 0i64
+        let ts_ns = DaemonNative.now_ns()
+        let hdb_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, true)?) } catch { _ => .None }
+        if hdb_opt is .Some(hdb) {
+            defer hdb.close()
+            if (try { history_load_by_id(hdb, req.history_id)? } catch { _ => .None }) is .Some(he) {
+                cmd_str = he.command
+                cwd_str = he.cwd
+                exit_c = he.exit
+                ts_ns = he.timestamp
+            }
+        }
+
+        let entry = CapturedOutput {
+            id: uuid_v7_compact(),
+            history_id: req.history_id.clone(),
+            command: cmd_str,
+            cwd: cwd_str,
+            exit_code: exit_c,
+            timestamp: ts_ns,
+            output: cleaned,
+            byte_len: observed_bytes,
+        }
+        let saved = try { output_save(odb, entry)?; true } catch { _ => false }
+        if !saved { return (13i32, "failed to save command output", []) }
+        return (0i32, "", [])
+    }
+
+    if rpc_path == "/history.History/GetCommandOutput" || rpc_path.ends_with("/GetCommandOutput") {
+        let .Some(req) = pb_decode_get_command_output_req(req_proto) else {
+            return (3i32, "invalid GetCommandOutputRequest protobuf", [])
+        }
+        if req.id.len() == 0u64 {
+            return (3i32, "missing id", [])
+        }
+        let odb_path = resolve_output_db_path(cfg)
+        let odb_opt: Option<SqliteDb> = try { .Some(open_output_db(odb_path, true)?) } catch { _ => .None }
+        let .Some(odb) = odb_opt else { return (5i32, "command output not found", []) }
+        defer odb.close()
+
+        let found_opt = try { output_get_by_history_id(odb, req.id)? } catch { _ => .None }
+        let .Some(entry) = found_opt else {
+            return (5i32, "command output not found", [])
+        }
+
+        let lines = daemon_split_output_lines(entry.output)
+        let total_lines = lines.len()
+        let total_lines_i = total_lines.to_i64()
+        let ranges: Vec<PbPyStyleIdxRange> = if req.line_ranges.len() > 0u64 {
+            req.line_ranges
+        } else {
+            [PbPyStyleIdxRange { start: 0i64, end: -1i64 }]
+        }
+
+        let chunks: Vec<PbOutputChunk> = []
+        for ri in 0u64..ranges.len() {
+            if total_lines == 0u64 { break }
+            let r = ranges[ri]
+            let s = if r.start < 0i64 { total_lines_i + r.start } else { r.start }
+            let e = if r.end < 0i64 { total_lines_i + r.end } else { r.end }
+            if s < 0i64 { s = 0i64 }
+            if e >= total_lines_i { e = total_lines_i - 1i64 }
+            if s >= total_lines_i || e < 0i64 || s > e { continue }
+
+            let buf = std.bytes.Bytes.with_capacity(256u64)
+            let li = s
+            while li <= e {
+                if li > s { buf.push_byte('\n') }
+                buf.push_str(lines[li.to_u64()])
+                li += 1i64
+            }
+            let content = try { buf.to_str()? } catch { _ => "" }
+            chunks.push(PbOutputChunk {
+                line_range: PbPyStyleIdxRange { start: s, end: e },
+                content,
+            })
+        }
+
+        let obs = if entry.byte_len > 0i64 { entry.byte_len.to_u64() } else { entry.output.len() }
+        let was_truncated = entry.output.contains("bytes truncated ...")
+            || entry.output.contains("... [truncated] ...")
+            || (obs > entry.output.len())
+        let resp = PbGetCommandOutputResponse {
+            chunks,
+            total_bytes: entry.output.len(),
+            total_lines,
+            meta: .Some(PbCommandCaptureMeta {
+                output_observed_bytes: obs,
+                terminal_width: 0u64,
+                terminal_height: 0u64,
+            }),
+            truncated: was_truncated,
+        }
+        return (0i32, "", pb_encode_get_command_output_resp(resp))
+    }
+
+    if rpc_path == "/search.Search/Search" {
+        let .Some(req) = pb_decode_search_svc_req(req_proto) else {
+            return (3i32, "invalid search.SearchRequest protobuf", [])
+        }
+        let resp = daemon_exec_search_svc(cfg, mut st, req)
+        return (0i32, "", pb_encode_search_svc_resp(resp))
+    }
+
+    if rpc_path == "/search.Search/PrepareIndex" || rpc_path.ends_with("/PrepareIndex") {
+        let .Some(req) = pb_decode_prepare_index_req(req_proto) else {
+            return (3i32, "invalid PrepareIndexRequest protobuf", [])
+        }
+        st.prepared_shells = req.shells
+        let _ = daemon_watch_and_refresh_index(cfg, mut st)
+        return (0i32, "", [])
+    }
+
+    if rpc_path == "/search.Search/RebuildIndex" || rpc_path.ends_with("/RebuildIndex") {
+        let _ = daemon_refresh_index(cfg, mut st)
+        return (0i32, "", [])
+    }
+
     if rpc_path == "/history.History/Status" || rpc_path.ends_with("/Status") {
         let resp = PbStatusResponse {
             healthy: true,
@@ -2743,7 +4113,7 @@ pub fn daemon_dispatch_grpc_rpc(
         return (0i32, "", pb_encode_status_resp(resp))
     }
 
-    if rpc_path == "/history.History/Search" || rpc_path.ends_with("/Search") {
+    if rpc_path == "/history.History/Search" {
         let .Some(req) = pb_decode_search_req(req_proto) else {
             return (3i32, "invalid SearchRequest protobuf", [])
         }
@@ -2787,7 +4157,7 @@ pub fn daemon_dispatch_grpc_rpc(
         }
         let _ = daemon_watch_and_refresh_index(cfg, mut st)
         let want: u64 = if req.count > 0i64 { req.count.to_u64() } else { 10u64 }
-        // Return first TailHistoryReply for unary callers; h2c server streams all `want` entries via `daemon_dispatch_grpc_tail_stream`
+        // Return first TailHistoryReply for unary callers; h2c server streams all `want` entries via `daemon_write_grpc_response_raw`
         let replies = daemon_collect_tail_replies(cfg, st, want)
         if replies.len() > 0u64 {
             return (0i32, "", pb_encode_tail_history_reply(replies[0]))
@@ -2875,7 +4245,7 @@ priv fn daemon_collect_tail_replies(cfg: Config, st: DaemonState, want: u64) -> 
     replies
 }
 
-priv fn daemon_write_grpc_response(
+priv fn daemon_write_grpc_response_raw(
     cfg: Config,
     dcfg: DaemonConfig,
     mut st: DaemonState,
@@ -2883,13 +4253,62 @@ priv fn daemon_write_grpc_response(
     stream_id: u32,
     rpc_path: str,
     req_build: str,
-    req_pb: [u8],
+    raw_data: [u8],
 ) needs {
     DaemonNative, SqliteNative, SodiumNative, SysNative, OpenSslNative,
     std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns,
 } {
     let resp_hdr = hpack_encode_grpc_response_headers_with_build(req_build)
     let _ = h2_write_frame(cfd, H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, stream_id, resp_hdr.view_of(), 1000i32)
+
+    let msgs = grpc_unwrap_messages(raw_data)
+
+    // Client-streaming `/history.History/DeleteHistory` (accumulates all chunks across stream)
+    if rpc_path == "/history.History/DeleteHistory" || rpc_path.ends_with("/DeleteHistory") {
+        st.requests += 1u64
+        let all_ids: Vec<str> = []
+        for mi in 0u64..msgs.len() {
+            let .Some(req) = pb_decode_delete_history_req(msgs[mi].view_of()) else {
+                let trailers = hpack_encode_grpc_trailers(3i32, "invalid DeleteHistoryRequest protobuf")
+                let _ = h2_write_frame(cfd, H2_FRAME_HEADERS, H2_FLAG_END_STREAM | H2_FLAG_END_HEADERS, stream_id, trailers.view_of(), 1000i32)
+                return
+            }
+            for ii in 0u64..req.ids.len() {
+                all_ids.push(req.ids[ii].clone())
+            }
+        }
+        let (gstatus, gmsg, resp_pb) = daemon_exec_delete_history(cfg, mut st, all_ids.view_of())
+        if gstatus == 0i32 {
+            let wrapped = grpc_wrap_message(resp_pb.view_of())
+            let _ = h2_write_frame(cfd, H2_FRAME_DATA, 0x00u8, stream_id, wrapped.view_of(), 1000i32)
+        }
+        let trailers = hpack_encode_grpc_trailers(gstatus, gmsg)
+        let _ = h2_write_frame(cfd, H2_FRAME_HEADERS, H2_FLAG_END_STREAM | H2_FLAG_END_HEADERS, stream_id, trailers.view_of(), 1000i32)
+        return
+    }
+
+    // Bidirectional-streaming `/search.Search/Search` (emits one SearchResponse per SearchRequest)
+    if rpc_path == "/search.Search/Search" {
+        st.requests += 1u64
+        for mi in 0u64..msgs.len() {
+            let .Some(req) = pb_decode_search_svc_req(msgs[mi].view_of()) else {
+                let trailers = hpack_encode_grpc_trailers(3i32, "invalid search.SearchRequest protobuf")
+                let _ = h2_write_frame(cfd, H2_FRAME_HEADERS, H2_FLAG_END_STREAM | H2_FLAG_END_HEADERS, stream_id, trailers.view_of(), 1000i32)
+                return
+            }
+            let resp = daemon_exec_search_svc(cfg, mut st, req)
+            let enc = pb_encode_search_svc_resp(resp)
+            let wrapped = grpc_wrap_message(enc.view_of())
+            let _ = h2_write_frame(cfd, H2_FRAME_DATA, 0x00u8, stream_id, wrapped.view_of(), 1000i32)
+        }
+        let trailers = hpack_encode_grpc_trailers(0i32, "")
+        let _ = h2_write_frame(cfd, H2_FRAME_HEADERS, H2_FLAG_END_STREAM | H2_FLAG_END_HEADERS, stream_id, trailers.view_of(), 1000i32)
+        return
+    }
+
+    let empty_req: [u8; 0] = []
+    let first_pb: Vec<u8> = if msgs.len() > 0u64 { msgs[0].clone() } else { [] }
+    let req_pb = if msgs.len() > 0u64 { first_pb.view_of() } else { empty_req[0..0] }
 
     if rpc_path == "/history.History/TailHistory" || rpc_path.ends_with("/TailHistory") {
         st.requests += 1u64
@@ -3004,7 +4423,7 @@ pub fn daemon_handle_h2c_connection(
                     else if hk == DAEMON_BUILD_HEADER { req_build = hv.clone() }
                 }
                 if hdr_end_stream {
-                    daemon_write_grpc_response(cfg, dcfg, mut st, cfd, active_stream, req_path, req_build, empty_bytes[0..0])
+                    daemon_write_grpc_response_raw(cfg, dcfg, mut st, cfd, active_stream, req_path, req_build, empty_bytes[0..0])
                     completed_rpcs += 1u64
                     active_stream = 0u32
                     req_path = ""
@@ -3027,7 +4446,7 @@ pub fn daemon_handle_h2c_connection(
                     else if hk == DAEMON_BUILD_HEADER { req_build = hv.clone() }
                 }
                 if hdr_end_stream {
-                    daemon_write_grpc_response(cfg, dcfg, mut st, cfd, active_stream, req_path, req_build, empty_bytes[0..0])
+                    daemon_write_grpc_response_raw(cfg, dcfg, mut st, cfd, active_stream, req_path, req_build, empty_bytes[0..0])
                     completed_rpcs += 1u64
                     active_stream = 0u32
                     req_path = ""
@@ -3056,11 +4475,7 @@ pub fn daemon_handle_h2c_connection(
                 let _ = h2_write_frame(cfd, H2_FRAME_WINDOW_UPDATE, 0x00u8, active_stream, wu[0..4], 1000i32)
             }
             if (frame.flags & H2_FLAG_END_STREAM) != 0u8 {
-                let req_pb = match grpc_unwrap_message(data_accum.view_of()) {
-                    .Some(pb) => pb,
-                    .None => [],
-                }
-                daemon_write_grpc_response(cfg, dcfg, mut st, cfd, active_stream, req_path, req_build, req_pb.view_of())
+                daemon_write_grpc_response_raw(cfg, dcfg, mut st, cfd, active_stream, req_path, req_build, data_accum.view_of())
                 completed_rpcs += 1u64
                 active_stream = 0u32
                 req_path = ""
@@ -3101,6 +4516,32 @@ pub fn daemon_grpc_send_request(
     if !h2_write_frame(fd, H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, 1u32, hdr.view_of(), timeout_ms) { return false }
     let body = grpc_wrap_message(req_proto)
     h2_write_frame(fd, H2_FRAME_DATA, H2_FLAG_END_STREAM, 1u32, body.view_of(), timeout_ms)
+}
+
+/// Sends an HTTP/2 h2c client-streaming / bidi-streaming gRPC request containing multiple protobuf messages.
+pub fn daemon_grpc_send_stream_request(
+    fd: i32,
+    rpc_path: str,
+    req_protos: [Vec<u8>],
+    timeout_ms: i32,
+) -> bool needs { DaemonNative } {
+    let preface: [u8] = H2_CLIENT_PREFACE
+    if DaemonNative.fd_write_all(fd, preface, timeout_ms) != 0i32 { return false }
+    let empty_bytes: [u8; 0] = []
+    if !h2_write_frame(fd, H2_FRAME_SETTINGS, 0x00u8, 0u32, empty_bytes[0..0], timeout_ms) { return false }
+    let hdr = hpack_encode_grpc_request_headers(rpc_path)
+    if req_protos.len() == 0u64 {
+        return h2_write_frame(fd, H2_FRAME_HEADERS, H2_FLAG_END_HEADERS | H2_FLAG_END_STREAM, 1u32, hdr.view_of(), timeout_ms)
+    }
+    if !h2_write_frame(fd, H2_FRAME_HEADERS, H2_FLAG_END_HEADERS, 1u32, hdr.view_of(), timeout_ms) { return false }
+    for i in 0u64..req_protos.len() {
+        let body = grpc_wrap_message(req_protos[i].view_of())
+        let flags = if i + 1u64 == req_protos.len() { H2_FLAG_END_STREAM } else { 0x00u8 }
+        if !h2_write_frame(fd, H2_FRAME_DATA, flags, 1u32, body.view_of(), timeout_ms) {
+            return false
+        }
+    }
+    true
 }
 
 /// Receives a gRPC-over-h2c response (handling `SETTINGS`, `PING`, `WINDOW_UPDATE`, response `HEADERS`, `DATA`, trailing `HEADERS`) from `fd`.
@@ -3216,4 +4657,167 @@ pub fn daemon_grpc_call(
         }
     }
     daemon_grpc_recv_response(fd, timeout_ms)
+}
+
+priv fn grpc_err_result(msg: str) -> GrpcCallResult {
+    GrpcCallResult {
+        ok: false,
+        http_status: 0u16,
+        grpc_status: -1i32,
+        grpc_message: msg.clone(),
+        atuin_build: "",
+        payload: [],
+        stream_payloads: [],
+    }
+}
+
+/// Executes a unary gRPC-over-h2c RPC over a loopback TCP (`127.0.0.1:<port>`) connection.
+pub fn daemon_grpc_call_tcp(
+    port: u16,
+    rpc_path: str,
+    req_proto: [u8],
+    timeout_ms: i32,
+) -> GrpcCallResult needs { DaemonNative } {
+    let fd = DaemonNative.tcp_connect(port, timeout_ms)
+    if fd < 0i32 { return grpc_err_result("tcp connect failed") }
+    defer { let _ = DaemonNative.fd_close(fd) }
+    if !daemon_grpc_send_request(fd, rpc_path, req_proto, timeout_ms) {
+        return grpc_err_result("write failed")
+    }
+    daemon_grpc_recv_response(fd, timeout_ms)
+}
+
+/// Executes a unary gRPC-over-h2c RPC using the transport configured in `dcfg` (Unix socket or loopback TCP).
+pub fn daemon_grpc_call_dcfg(
+    dcfg: DaemonConfig,
+    rpc_path: str,
+    req_proto: [u8],
+    timeout_ms: i32,
+) -> GrpcCallResult needs { DaemonNative } {
+    let fd = daemon_connect_dcfg(dcfg, timeout_ms)
+    if fd < 0i32 { return grpc_err_result("connect failed") }
+    defer { let _ = DaemonNative.fd_close(fd) }
+    if !daemon_grpc_send_request(fd, rpc_path, req_proto, timeout_ms) {
+        return grpc_err_result("write failed")
+    }
+    daemon_grpc_recv_response(fd, timeout_ms)
+}
+
+/// Executes a client-streaming or bidi-streaming gRPC-over-h2c RPC using the transport in `dcfg`.
+pub fn daemon_grpc_call_stream_dcfg(
+    dcfg: DaemonConfig,
+    rpc_path: str,
+    req_protos: [Vec<u8>],
+    timeout_ms: i32,
+) -> GrpcCallResult needs { DaemonNative } {
+    let fd = daemon_connect_dcfg(dcfg, timeout_ms)
+    if fd < 0i32 { return grpc_err_result("connect failed") }
+    defer { let _ = DaemonNative.fd_close(fd) }
+    if !daemon_grpc_send_stream_request(fd, rpc_path, req_protos, timeout_ms) {
+        return grpc_err_result("write failed")
+    }
+    daemon_grpc_recv_response(fd, timeout_ms)
+}
+
+// ---------- Typed gRPC Client Helpers for All Atuin 18.24.5 RPCs ----------
+
+pub fn daemon_grpc_delete_history(
+    dcfg: DaemonConfig,
+    id_chunks: [Vec<str>],
+    timeout_ms: i32,
+) -> Option<u64> needs { DaemonNative } {
+    let frames: Vec<Vec<u8>> = Vec.with_capacity(id_chunks.len())
+    for i in 0u64..id_chunks.len() {
+        let ids_copy: Vec<str> = []
+        for j in 0u64..id_chunks[i].len() { ids_copy.push(id_chunks[i][j].clone()) }
+        frames.push(pb_encode_delete_history_req(PbDeleteHistoryRequest { ids: ids_copy }))
+    }
+    let res = daemon_grpc_call_stream_dcfg(dcfg, "/history.History/DeleteHistory", frames.view_of(), timeout_ms)
+    if !res.ok { return .None }
+    let reply = pb_decode_delete_history_reply(res.payload.view_of())?
+    .Some(reply.deleted)
+}
+
+pub fn daemon_grpc_rebuild_history(dcfg: DaemonConfig, timeout_ms: i32) -> bool needs { DaemonNative } {
+    let empty: [u8; 0] = []
+    daemon_grpc_call_dcfg(dcfg, "/history.History/RebuildHistory", empty[0..0], timeout_ms).ok
+}
+
+pub fn daemon_grpc_compact_store(dcfg: DaemonConfig, timeout_ms: i32) -> Option<u64> needs { DaemonNative } {
+    let empty: [u8; 0] = []
+    let res = daemon_grpc_call_dcfg(dcfg, "/history.History/CompactStore", empty[0..0], timeout_ms)
+    if !res.ok { return .None }
+    let reply = pb_decode_compact_store_reply(res.payload.view_of())?
+    .Some(reply.rewritten)
+}
+
+pub fn daemon_grpc_import_history(
+    dcfg: DaemonConfig,
+    req: PbImportHistoryRequest,
+    timeout_ms: i32,
+) -> bool needs { DaemonNative } {
+    let enc = pb_encode_import_history_req(req)
+    daemon_grpc_call_dcfg(dcfg, "/history.History/ImportHistory", enc.view_of(), timeout_ms).ok
+}
+
+pub fn daemon_grpc_logged_in(dcfg: DaemonConfig, timeout_ms: i32) -> Option<PbLoggedInReply> needs { DaemonNative } {
+    let empty: [u8; 0] = []
+    let res = daemon_grpc_call_dcfg(dcfg, "/history.History/LoggedIn", empty[0..0], timeout_ms)
+    if !res.ok { return .None }
+    pb_decode_logged_in_reply(res.payload.view_of())
+}
+
+pub fn daemon_grpc_register_command_output(
+    dcfg: DaemonConfig,
+    req: PbRegisterCommandOutputRequest,
+    timeout_ms: i32,
+) -> GrpcCallResult needs { DaemonNative } {
+    let enc = pb_encode_register_command_output_req(req)
+    daemon_grpc_call_dcfg(dcfg, "/history.History/RegisterCommandOutput", enc.view_of(), timeout_ms)
+}
+
+pub fn daemon_grpc_get_command_output(
+    dcfg: DaemonConfig,
+    req: PbGetCommandOutputRequest,
+    timeout_ms: i32,
+) -> (i32, Option<PbGetCommandOutputResponse>) needs { DaemonNative } {
+    let enc = pb_encode_get_command_output_req(req)
+    let res = daemon_grpc_call_dcfg(dcfg, "/history.History/GetCommandOutput", enc.view_of(), timeout_ms)
+    if !res.ok { return (res.grpc_status, .None) }
+    (0i32, pb_decode_get_command_output_resp(res.payload.view_of()))
+}
+
+pub fn daemon_grpc_search_service(
+    dcfg: DaemonConfig,
+    reqs: [PbSearchSvcRequest],
+    timeout_ms: i32,
+) -> Option<Vec<PbSearchSvcResponse>> needs { DaemonNative } {
+    let frames: Vec<Vec<u8>> = Vec.with_capacity(reqs.len())
+    for i in 0u64..reqs.len() {
+        frames.push(pb_encode_search_svc_req(reqs[i]))
+    }
+    let res = daemon_grpc_call_stream_dcfg(dcfg, "/search.Search/Search", frames.view_of(), timeout_ms)
+    if !res.ok { return .None }
+    let out: Vec<PbSearchSvcResponse> = Vec.with_capacity(res.stream_payloads.len())
+    for i in 0u64..res.stream_payloads.len() {
+        let dec = pb_decode_search_svc_resp(res.stream_payloads[i].view_of())?
+        out.push(dec)
+    }
+    .Some(out)
+}
+
+pub fn daemon_grpc_prepare_index(
+    dcfg: DaemonConfig,
+    shells: [str],
+    timeout_ms: i32,
+) -> bool needs { DaemonNative } {
+    let sh_vec: Vec<str> = []
+    for i in 0u64..shells.len() { sh_vec.push(shells[i].clone()) }
+    let enc = pb_encode_prepare_index_req(PbPrepareIndexRequest { shells: sh_vec })
+    daemon_grpc_call_dcfg(dcfg, "/search.Search/PrepareIndex", enc.view_of(), timeout_ms).ok
+}
+
+pub fn daemon_grpc_rebuild_index(dcfg: DaemonConfig, timeout_ms: i32) -> bool needs { DaemonNative } {
+    let empty: [u8; 0] = []
+    daemon_grpc_call_dcfg(dcfg, "/search.Search/RebuildIndex", empty[0..0], timeout_ms).ok
 }

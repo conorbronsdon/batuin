@@ -1020,3 +1020,240 @@ test "track_b_output: secret redaction, 1 MiB head+tail truncation, ANSI/CR stri
         assert saved_cli.output.contains("ok")
     }
 }
+
+test "w2_track_a: hook install across all 9 harnesses, idempotency, preservation & runtime parsing" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative, DaemonNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-w2-hooks")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let home = "${root}/home"
+        let exe = "/usr/local/bin/batuin"
+
+        // Pre-seed user configs to verify non-destructive preservation
+        ensure_parent_dir("${home}/.claude/settings.json")
+        let _ = try {
+            std.sys.write_text(
+                "${home}/.claude/settings.json",
+                "{\"theme\":\"dark\",\"hooks\":{\"PreToolUse\":[{\"matcher\":\"^Write$\",\"hooks\":[{\"type\":\"command\",\"command\":\"lint-write\"}]}]}}\n",
+            )?
+        } catch { _ => assert false }
+
+        ensure_parent_dir("${home}/.codex/config.toml")
+        let _ = try {
+            std.sys.write_text("${home}/.codex/config.toml", "model = \"o3\"\napproval_policy = \"on-request\"\n")?
+        } catch { _ => assert false }
+
+        ensure_parent_dir("${home}/.kiro/hooks/atuin.json")
+        let _ = try {
+            std.sys.write_text(
+                "${home}/.kiro/hooks/atuin.json",
+                "{\"version\":\"v1\",\"hooks\":[{\"name\":\"custom-audit\",\"trigger\":\"PreToolUse\",\"matcher\":\"read_file\",\"action\":{\"type\":\"command\",\"command\":\"echo audit\"}}]}\n",
+            )?
+        } catch { _ => assert false }
+
+        // Install all 9 harnesses and verify idempotency on second pass
+        let all9 = supported_hook_harnesses()
+        assert all9.len() == 9u64
+        for h in all9 {
+            let p1_opt = hook_install_for_home(home, h, exe)
+            let .Some(p1) = p1_opt else { assert false; return }
+            let txt1 = try { std.sys.Fs.read_text(p1)? } catch { _ => "" }
+            assert txt1.len() > 0u64
+
+            let p2_opt = hook_install_for_home(home, h, exe)
+            let .Some(p2) = p2_opt else { assert false; return }
+            assert p2 == p1
+            let txt2 = try { std.sys.Fs.read_text(p2)? } catch { _ => "" }
+            assert txt2 == txt1
+        }
+
+        // Verify per-harness schema & preservation
+        let cc_txt = try { std.sys.Fs.read_text("${home}/.claude/settings.json")? } catch { _ => "" }
+        assert cc_txt.contains("lint-write")
+        assert cc_txt.contains("\"theme\"")
+        assert cc_txt.contains("/usr/local/bin/batuin hook claude-code")
+        assert cc_txt.contains("PostToolUseFailure")
+
+        let cx_hooks = try { std.sys.Fs.read_text("${home}/.codex/hooks.json")? } catch { _ => "" }
+        assert cx_hooks.contains("/usr/local/bin/batuin hook codex")
+        let cx_toml = try { std.sys.Fs.read_text("${home}/.codex/config.toml")? } catch { _ => "" }
+        assert cx_toml.contains("model = \"o3\"")
+        assert cx_toml.contains("hooks.state.")
+        assert cx_toml.contains("trusted_hash = \"sha256:")
+        assert cx_toml.contains(":pre_tool_use:0:0")
+        assert cx_toml.contains(":post_tool_use:0:0")
+
+        let cop_txt = try { std.sys.Fs.read_text("${home}/.copilot/hooks/atuin.json")? } catch { _ => "" }
+        assert cop_txt.contains("\"version\"")
+        assert cop_txt.contains("/usr/local/bin/batuin hook copilot")
+
+        let oc_ts = try { std.sys.Fs.read_text("${home}/.config/opencode/plugins/atuin.ts")? } catch { _ => "" }
+        assert oc_ts.contains("AtuinPlugin")
+        assert oc_ts.contains("tool.execute.before")
+
+        let pi_ts = try { std.sys.Fs.read_text("${home}/.pi/agent/extensions/atuin.ts")? } catch { _ => "" }
+        assert pi_ts.contains("ATUIN_AUTHOR = \"pi\"")
+
+        let omp_ts = try { std.sys.Fs.read_text("${home}/.omp/agent/extensions/atuin.ts")? } catch { _ => "" }
+        assert omp_ts.contains("ATUIN_AUTHOR = \"omp\"")
+
+        let grk_txt = try { std.sys.Fs.read_text("${home}/.grok/hooks/atuin.json")? } catch { _ => "" }
+        assert grk_txt.contains("/usr/local/bin/batuin hook grok")
+
+        let amp_ts = try { std.sys.Fs.read_text("${home}/.config/amp/plugins/atuin.ts")? } catch { _ => "" }
+        assert amp_ts.contains("agent.end")
+        assert amp_ts.contains("threads")
+
+        let kiro_txt = try { std.sys.Fs.read_text("${home}/.kiro/hooks/atuin.json")? } catch { _ => "" }
+        assert kiro_txt.contains("\"v1\"")
+        assert kiro_txt.contains("custom-audit")
+        assert kiro_txt.contains("atuin-pre")
+        assert kiro_txt.contains("atuin-post")
+        assert kiro_txt.contains("execute_bash")
+
+        // Auto-detection across all 9 installed directories
+        let det_all = detect_installed_hook_harnesses(home)
+        assert det_all.len() == 9u64
+
+        // Auto-detect on a partial home containing only .copilot and .kiro
+        let partial_home = "${root}/partial_home"
+        ensure_parent_dir("${partial_home}/.copilot/sentinel")
+        ensure_parent_dir("${partial_home}/.kiro/sentinel")
+        let _ = try { std.sys.write_text("${partial_home}/.copilot/sentinel", "")? } catch { _ => () }
+        let _ = try { std.sys.write_text("${partial_home}/.kiro/sentinel", "")? } catch { _ => () }
+        let det_part = detect_installed_hook_harnesses(partial_home)
+        assert det_part.len() == 2u64
+        assert det_part[0] == "copilot"
+        assert det_part[1] == "kiro"
+
+        // Runtime hook parsing: Copilot camelCase + JSON-stringified toolArgs + missing toolUseId correlation
+        let cfg = td_make_isolated_config("${root}/rt")
+        let cop_pre = "{\"hookEventName\":\"PreToolUse\",\"sessionId\":\"s_cop\",\"toolName\":\"bash\",\"toolArgs\":\"{\\\"command\\\":\\\"make test\\\"}\",\"cwd\":\"/work\"}"
+        let cop_post = "{\"hookEventName\":\"PostToolUse\",\"sessionId\":\"s_cop\",\"toolName\":\"bash\",\"toolArgs\":\"{\\\"command\\\":\\\"make test\\\"}\",\"cwd\":\"/work\",\"toolResult\":{\"textResultForLlm\":\"failed\\n<shellId: s1 completed with exit code 42>\"}}"
+        let h1 = handle_agent_hook_json(cfg.clone(), "copilot", cop_pre)
+        let h2 = handle_agent_hook_json(cfg.clone(), "copilot", cop_post)
+        assert h1.is_some()
+        assert h1 == h2
+
+        // Kiro execute_bash + Exit Code trailer + Grok run_terminal_command + background skip
+        let kiro_post = "{\"hook_event_name\":\"PostToolUse\",\"session_id\":\"s_k\",\"tool_name\":\"execute_bash\",\"tool_input\":{\"command\":\"cargo check\"},\"tool_response\":\"error\\nExit Code: 7\"}"
+        assert handle_agent_hook_json(cfg.clone(), "kiro", kiro_post).is_some()
+        let grok_pre = "{\"hook_event_name\":\"PreToolUse\",\"session_id\":\"s_g\",\"tool_name\":\"run_terminal_command\",\"tool_input\":{\"command\":\"ls -la\"}}"
+        assert handle_agent_hook_json(cfg.clone(), "grok", grok_pre).is_some()
+        let bg_skip = "{\"hook_event_name\":\"PreToolUse\",\"session_id\":\"s_bg\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"sleep 60\",\"run_in_background\":true}}"
+        assert handle_agent_hook_json(cfg.clone(), "claude-code", bg_skip).is_none()
+
+        // Verify correlated exit code 42 in history.db
+        let hdb = try { open_history_db(cfg.db_path, true)? } catch { _ => { assert false; return } }
+        defer hdb.close()
+        let cop_id = h1 ?? ""
+        let cop_row_opt = try { history_load_by_id(hdb, cop_id)? } catch { _ => .None }
+        let .Some(cop_row) = cop_row_opt else { assert false; return }
+        assert cop_row.exit == 42i64
+        assert cop_row.author == .Some("copilot")
+
+        // Verify cfg.threads_capture_tools = false skips output.db storage while keeping history
+        let cfg_notools = td_make_isolated_config("${root}/rt_notools")
+        cfg_notools.threads_capture_tools = false
+        let nt_post = "{\"hook_event_name\":\"PostToolUse\",\"tool_use_id\":\"tu_nt\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"echo hi\"},\"tool_response\":{\"exit_code\":0,\"stdout\":\"hi\"}}"
+        let nt_id = handle_agent_hook_json(cfg_notools.clone(), "claude-code", nt_post) ?? ""
+        assert nt_id.len() > 0u64
+        let odb_exists = try { std.sys.Fs.exists(resolve_output_db_path(cfg_notools))? } catch { _ => false }
+        assert !odb_exists
+    }
+}
+
+test "w2_track_a: mcp install across amp, copilot, kiro, cursor, codex, opencode, gemini, windsurf & auto-detect" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative, DaemonNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-w2-mcp")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let home = "${root}/home"
+        let exe = "/usr/local/bin/batuin"
+
+        // Pre-seed sibling servers & TOML settings to prove zero clobbering
+        ensure_parent_dir("${home}/.config/amp/settings.json")
+        let _ = try { std.sys.write_text("${home}/.config/amp/settings.json", "{\"amp.theme\":\"dark\",\"amp.mcpServers\":{\"linear\":{\"command\":\"lin-mcp\"}}}\n")? } catch { _ => assert false }
+        ensure_parent_dir("${home}/.codex/config.toml")
+        let _ = try { std.sys.write_text("${home}/.codex/config.toml", "model = \"gpt-5\"\n")? } catch { _ => assert false }
+        ensure_parent_dir("${home}/.config/opencode/opencode.json")
+        let _ = try { std.sys.write_text("${home}/.config/opencode/opencode.json", "{\"theme\":\"opencode\",\"mcp\":{\"other\":{\"type\":\"local\",\"command\":[\"other\"]}}}\n")? } catch { _ => assert false }
+        ensure_parent_dir("${home}/.kiro/settings/mcp.json")
+        let _ = try { std.sys.write_text("${home}/.kiro/settings/mcp.json", "{\"mcpServers\":{\"existing\":{\"command\":\"ex\"}}}\n")? } catch { _ => assert false }
+
+        let all_agents = supported_mcp_agents()
+        assert all_agents.len() == 12u64
+        for agent in all_agents {
+            let p1_opt = mcp_install_for_home(home, agent, exe)
+            let .Some(p1) = p1_opt else { assert false; return }
+            let txt1 = try { std.sys.Fs.read_text(p1)? } catch { _ => "" }
+            assert txt1.contains(exe)
+            // Idempotent re-install
+            let p2_opt = mcp_install_for_home(home, agent, exe)
+            assert p2_opt == .Some(p1.clone())
+            let txt2 = try { std.sys.Fs.read_text(p1)? } catch { _ => "" }
+            assert txt2 == txt1
+        }
+
+        // Verify exact formats & preserved siblings
+        let amp_txt = try { std.sys.Fs.read_text("${home}/.config/amp/settings.json")? } catch { _ => "" }
+        assert amp_txt.contains("amp.mcpServers")
+        assert amp_txt.contains("lin-mcp")
+        assert amp_txt.contains("\"atuin\"")
+
+        let cop_txt = try { std.sys.Fs.read_text("${home}/.copilot/mcp-config.json")? } catch { _ => "" }
+        assert cop_txt.contains("\"mcpServers\"")
+        assert cop_txt.contains("\"atuin\"")
+
+        let kiro_txt = try { std.sys.Fs.read_text("${home}/.kiro/settings/mcp.json")? } catch { _ => "" }
+        assert kiro_txt.contains("\"existing\"")
+        assert kiro_txt.contains("\"atuin\"")
+
+        let oc_txt = try { std.sys.Fs.read_text("${home}/.config/opencode/opencode.json")? } catch { _ => "" }
+        assert oc_txt.contains("\"other\"")
+        assert oc_txt.contains("\"type\":\"local\"")
+        assert oc_txt.contains("\"enabled\":true")
+
+        let cx_txt = try { std.sys.Fs.read_text("${home}/.codex/config.toml")? } catch { _ => "" }
+        assert cx_txt.contains("model = \"gpt-5\"")
+        assert cx_txt.contains("[mcp_servers.atuin]")
+        assert cx_txt.contains("args = [\"mcp\"]")
+
+        let cur_txt = try { std.sys.Fs.read_text("${home}/.cursor/mcp.json")? } catch { _ => "" }
+        assert cur_txt.contains("\"mcpServers\"")
+        let gem_txt = try { std.sys.Fs.read_text("${home}/.gemini/settings.json")? } catch { _ => "" }
+        assert gem_txt.contains("\"mcpServers\"")
+        let ws_txt = try { std.sys.Fs.read_text("${home}/.codeium/windsurf/mcp_config.json")? } catch { _ => "" }
+        assert ws_txt.contains("\"mcpServers\"")
+
+        // Zero-arg `batuin mcp install` auto-detect across multiple fake agent dirs under isolated HOME
+        let auto_home = "${root}/auto_home"
+        ensure_parent_dir("${auto_home}/.config/amp/keep")
+        ensure_parent_dir("${auto_home}/.copilot/keep")
+        ensure_parent_dir("${auto_home}/.kiro/keep")
+        ensure_parent_dir("${auto_home}/.cursor/keep")
+        let _ = try { std.sys.write_text("${auto_home}/.config/amp/keep", "")? } catch { _ => () }
+        let _ = try { std.sys.write_text("${auto_home}/.copilot/keep", "")? } catch { _ => () }
+        let _ = try { std.sys.write_text("${auto_home}/.kiro/keep", "")? } catch { _ => () }
+        let _ = try { std.sys.write_text("${auto_home}/.cursor/keep", "")? } catch { _ => () }
+
+        let det = detect_installed_mcp_agents(auto_home)
+        assert det.len() == 4u64
+
+        let cfg_auto = td_make_isolated_config("${root}/auto_cfg")
+        let base_patch = std.sys.EnvPatch.new()
+        let patch = try { base_patch.set("HOME", auto_home)? } catch { _ => std.sys.EnvPatch.new() }
+        provide { std.sys.Env.Overlay(move patch) } {
+            let args_auto: [str; 3] = ["batuin", "mcp", "install"]
+            assert cmd_mcp(cfg_auto, args_auto[0..3]) == 0u8
+        }
+        assert try { std.sys.Fs.exists("${auto_home}/.config/amp/settings.json")? } catch { _ => false }
+        assert try { std.sys.Fs.exists("${auto_home}/.copilot/mcp-config.json")? } catch { _ => false }
+        assert try { std.sys.Fs.exists("${auto_home}/.kiro/settings/mcp.json")? } catch { _ => false }
+        assert try { std.sys.Fs.exists("${auto_home}/.cursor/mcp.json")? } catch { _ => false }
+    }
+}

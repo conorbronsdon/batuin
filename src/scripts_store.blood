@@ -336,7 +336,7 @@ pub fn scripts_rebuild(cfg: Config) -> (u64, u64) needs { SqliteNative, SodiumNa
     (applied, failed)
 }
 
-// ---------- Template substitution (`{{ var }}` & `{{ var | default("...") }}`) ----------
+// ---------- Mini-Jinja2 recursive-descent template engine ----------
 
 priv fn lookup_template_var(vars: [TemplateVar], key: str) -> Option<str> {
     // Last occurrence wins when a flag is repeated
@@ -350,105 +350,1372 @@ priv fn lookup_template_var(vars: [TemplateVar], key: str) -> Option<str> {
     .None
 }
 
-priv fn parse_template_expr(expr: str) -> (str, Option<str>) {
-    let trimmed = expr.trim()
-    let pipe_opt: Option<u64> = try { .Some(trimmed.find("|")?) } catch { std.NotFound { .. } => .None }
-    let .Some(ppos) = pipe_opt else {
-        return (trimmed, .None)
-    }
-    let var_name = trimmed[0..ppos].trim()
-    let rest = trimmed[(ppos + 1u64)..trimmed.len()].trim()
-    if rest.starts_with("default(") && rest.ends_with(")") && rest.len() >= 9u64 {
-        let inner = rest[8..(rest.len() - 1u64)].trim()
-        if inner.len() >= 2u64 {
-            let first = inner.byte(0u64)
-            let last = inner.byte(inner.len() - 1u64)
-            if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
-                return (var_name, .Some(inner[1..(inner.len() - 1u64)].clone()))
-            }
-        }
-        return (var_name, .Some(inner))
-    }
-    (var_name, .None)
+priv fn jinja_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
 }
 
-/// Renders Jinja/MiniJinja-style `{{ var }}` and `{{ var | default("val") }}` placeholders.
-/// Fails with `SyncError` listing the missing variable name if an unsubstituted placeholder has no default.
-pub fn render_script_template(template: str, vars: [TemplateVar]) -> str fails { SyncError } {
-    let raw: [u8] = template
-    let n = raw.len()
-    let out = std.bytes.Bytes.with_capacity(n + 64u64)
+priv fn jinja_is_ident_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+priv fn jinja_is_ident_cont(b: u8) -> bool {
+    jinja_is_ident_start(b) || (b >= '0' && b <= '9')
+}
+
+priv fn jinja_ascii_lower(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c >= 'A' && c <= 'Z' { out.push_byte(c + 32u8) } else { out.push_byte(c) }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn jinja_ascii_upper(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c >= 'a' && c <= 'z' { out.push_byte(c - 32u8) } else { out.push_byte(c) }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn jinja_ascii_title(s: str) -> str {
+    let b: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let new_word = true
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let is_alpha = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if is_alpha {
+            if new_word {
+                if c >= 'a' && c <= 'z' { out.push_byte(c - 32u8) } else { out.push_byte(c) }
+                new_word = false
+            } else {
+                if c >= 'A' && c <= 'Z' { out.push_byte(c + 32u8) } else { out.push_byte(c) }
+            }
+        } else {
+            out.push_byte(c)
+            new_word = !(c >= '0' && c <= '9')
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn jinja_str_replace(haystack: str, old: str, new_s: str) -> str {
+    if old.len() == 0u64 { return haystack.clone() }
+    let hb: [u8] = haystack
+    let ob: [u8] = old
+    let hn = hb.len()
+    let on = ob.len()
+    if on > hn { return haystack.clone() }
+    let out = std.bytes.Bytes.with_capacity(hn + 16u64)
+    let i: u64 = 0u64
+    while i < hn {
+        let matched = false
+        if i + on <= hn {
+            matched = true
+            for k in 0u64..on {
+                if hb[i + k] != ob[k] { matched = false; break }
+            }
+        }
+        if matched {
+            out.push_str(new_s)
+            i += on
+        } else {
+            out.push_byte(hb[i])
+            i += 1u64
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => haystack.clone() }
+}
+
+priv fn jinja_utf8_chars(s: str) -> Vec<str> {
+    let b: [u8] = s
+    let n = b.len()
+    let out: Vec<str> = []
     let i: u64 = 0u64
     while i < n {
-        if i + 1u64 < n && raw[i] == '{' && raw[i + 1u64] == '{' {
-            // Find matching `}}`
-            let j = i + 2u64
-            let found = false
-            while j + 1u64 < n {
-                if raw[j] == '}' && raw[j + 1u64] == '}' {
-                    found = true
-                    break
+        let c = b[i]
+        let step: u64 = if c < 0x80u8 { 1u64 }
+            else if (c & 0xe0u8) == 0xc0u8 { 2u64 }
+            else if (c & 0xf0u8) == 0xe0u8 { 3u64 }
+            else if (c & 0xf8u8) == 0xf0u8 { 4u64 }
+            else { 1u64 }
+        let end = if i + step <= n { i + step } else { n }
+        out.push(s[i..end].clone())
+        i = end
+    }
+    out
+}
+
+priv fn jinja_strip_trailing_ws(s: str) -> str {
+    let b: [u8] = s
+    let end = b.len()
+    while end > 0u64 && jinja_is_ws(b[end - 1u64]) {
+        end -= 1u64
+    }
+    s[0..end].clone()
+}
+
+priv fn jinja_strip_leading_ws(s: str) -> str {
+    let b: [u8] = s
+    let start: u64 = 0u64
+    while start < b.len() && jinja_is_ws(b[start]) {
+        start += 1u64
+    }
+    s[start..b.len()].clone()
+}
+
+priv fn jinja_strip_first_newline(s: str) -> str {
+    let b: [u8] = s
+    if b.len() >= 2u64 && b[0] == '\r' && b[1] == '\n' {
+        return s[2..b.len()].clone()
+    }
+    if b.len() >= 1u64 && b[0] == '\n' {
+        return s[1..b.len()].clone()
+    }
+    s.clone()
+}
+
+// --- Template-level lexer ---
+
+priv const TPL_TEXT: u8 = 0u8
+priv const TPL_EXPR: u8 = 1u8
+priv const TPL_STMT: u8 = 2u8
+priv const TPL_COMMENT: u8 = 3u8
+
+priv struct TplTok {
+    kind: u8,
+    text: str,
+    trim_left: bool,
+    trim_right: bool,
+}
+
+priv fn find_tag_close(raw: [u8], start: u64, c1: u8, c2: u8) -> Option<u64> {
+    let n = raw.len()
+    let i = start
+    let in_sq = false
+    let in_dq = false
+    let esc = false
+    while i + 1u64 < n {
+        let ch = raw[i]
+        if esc {
+            esc = false
+            i += 1u64
+            continue
+        }
+        if in_sq {
+            if ch == '\\' { esc = true }
+            else if ch == '\'' { in_sq = false }
+            i += 1u64
+            continue
+        }
+        if in_dq {
+            if ch == '\\' { esc = true }
+            else if ch == '"' { in_dq = false }
+            i += 1u64
+            continue
+        }
+        if ch == '\'' { in_sq = true; i += 1u64; continue }
+        if ch == '"' { in_dq = true; i += 1u64; continue }
+        if ch == c1 && raw[i + 1u64] == c2 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn lex_template_tokens(template: str) -> Vec<TplTok> {
+    let raw: [u8] = template
+    let n = raw.len()
+    let toks: Vec<TplTok> = []
+    let text_start: u64 = 0u64
+    let i: u64 = 0u64
+
+    while i < n {
+        if i + 1u64 < n && raw[i] == '{' && (raw[i + 1u64] == '{' || raw[i + 1u64] == '%' || raw[i + 1u64] == '#') {
+            let tag_ch = raw[i + 1u64]
+            let close_opt: Option<u64> = if tag_ch == '{' {
+                find_tag_close(raw, i + 2u64, '}', '}')
+            } else if tag_ch == '%' {
+                find_tag_close(raw, i + 2u64, '%', '}')
+            } else {
+                // Comments don't parse string quotes; find literal `#}`
+                let j = i + 2u64
+                let f: Option<u64> = .None
+                while j + 1u64 < n {
+                    if raw[j] == '#' && raw[j + 1u64] == '}' { f = .Some(j); break }
+                    j += 1u64
                 }
-                j += 1u64
+                f
             }
-            if found {
-                let expr = try { std.text.from_utf8_slice(raw[(i + 2u64)..j])? } catch {
-                    std.Malformed { .. } => "",
+            if close_opt is .Some(close_pos) {
+                if i > text_start {
+                    let tstr = try { std.text.from_utf8_slice(raw[text_start..i])? } catch { std.Malformed { .. } => "" }
+                    toks.push(TplTok { kind: TPL_TEXT, text: tstr, trim_left: false, trim_right: false })
                 }
-                let (vname, def_opt) = parse_template_expr(expr)
-                if lookup_template_var(vars, vname) is .Some(val) {
-                    out.push_str(val)
-                } else if def_opt is .Some(defv) {
-                    out.push_str(defv)
-                } else {
-                    fail SyncError { message: "missing template variable '${vname}' (pass -v ${vname}=VALUE)" }
+                let inner_start = i + 2u64
+                let inner_end = close_pos
+                let trim_l = false
+                let trim_r = false
+                if inner_start < inner_end && raw[inner_start] == '-' {
+                    trim_l = true
+                    inner_start += 1u64
                 }
-                i = j + 2u64
+                if inner_end > inner_start && raw[inner_end - 1u64] == '-' {
+                    trim_r = true
+                    inner_end -= 1u64
+                }
+                let inner = try { std.text.from_utf8_slice(raw[inner_start..inner_end])? } catch { std.Malformed { .. } => "" }
+                let kind = if tag_ch == '{' { TPL_EXPR }
+                    else if tag_ch == '%' { TPL_STMT }
+                    else { TPL_COMMENT }
+                toks.push(TplTok { kind, text: inner.trim().clone(), trim_left: trim_l, trim_right: trim_r })
+                i = close_pos + 2u64
+                text_start = i
                 continue
             }
         }
-        out.push_byte(raw[i])
         i += 1u64
     }
+    if text_start < n {
+        let tstr = try { std.text.from_utf8_slice(raw[text_start..n])? } catch { std.Malformed { .. } => "" }
+        toks.push(TplTok { kind: TPL_TEXT, text: tstr, trim_left: false, trim_right: false })
+    }
+
+    // Apply whitespace control (`{%-`, `-%}`, `{{-`, `-}}`, `{#-`, `-#}`) + trim_blocks after Stmt/Comment
+    for k in 0u64..toks.len() {
+        let kind = toks[k].kind
+        let tl = toks[k].trim_left
+        let tr = toks[k].trim_right
+        if kind != TPL_TEXT {
+            if tl && k > 0u64 && toks[k - 1u64].kind == TPL_TEXT {
+                toks[k - 1u64].text = jinja_strip_trailing_ws(toks[k - 1u64].text)
+            }
+            if tr && k + 1u64 < toks.len() && toks[k + 1u64].kind == TPL_TEXT {
+                toks[k + 1u64].text = jinja_strip_leading_ws(toks[k + 1u64].text)
+            } else if !tr && (kind == TPL_STMT || kind == TPL_COMMENT) && k + 1u64 < toks.len() && toks[k + 1u64].kind == TPL_TEXT {
+                // Match MiniJinja trim_blocks(true): strip single trailing newline after block/comment tag
+                toks[k + 1u64].text = jinja_strip_first_newline(toks[k + 1u64].text)
+            }
+        }
+    }
+
+    // Drop comments and empty text tokens
+    let cleaned: Vec<TplTok> = []
+    for k in 0u64..toks.len() {
+        if toks[k].kind == TPL_COMMENT { continue }
+        if toks[k].kind == TPL_TEXT && toks[k].text.len() == 0u64 { continue }
+        cleaned.push(TplTok {
+            kind: toks[k].kind,
+            text: toks[k].text.clone(),
+            trim_left: toks[k].trim_left,
+            trim_right: toks[k].trim_right,
+        })
+    }
+    cleaned
+}
+
+// --- Template AST ---
+
+priv struct IfBranch {
+    cond: str,
+    body: Vec<TemplateNode>,
+}
+
+priv enum TemplateNode {
+    Text { text: str },
+    Expr { expr: str },
+    If { branches: Vec<IfBranch>, else_body: Vec<TemplateNode> },
+    For { var_name: str, iter_expr: str, body: Vec<TemplateNode>, else_body: Vec<TemplateNode> },
+}
+
+priv fn stmt_head_and_rest(stmt: str) -> (str, str) {
+    let t = stmt.trim()
+    let b: [u8] = t
+    let i: u64 = 0u64
+    while i < b.len() && !jinja_is_ws(b[i]) {
+        i += 1u64
+    }
+    let head = t[0..i].clone()
+    let rest = t[i..b.len()].trim().clone()
+    (head, rest)
+}
+
+priv fn parse_for_header(rest: str) -> Option<(str, str)> {
+    let t = rest.trim()
+    let b: [u8] = t
+    let i: u64 = 0u64
+    if i >= b.len() || !jinja_is_ident_start(b[i]) { return .None }
+    while i < b.len() && jinja_is_ident_cont(b[i]) { i += 1u64 }
+    let var_name = t[0..i].clone()
+    while i < b.len() && jinja_is_ws(b[i]) { i += 1u64 }
+    if i + 2u64 > b.len() || t[i..(i + 2u64)] != "in" { return .None }
+    i += 2u64
+    if i >= b.len() || !jinja_is_ws(b[i]) { return .None }
+    let iter_expr = t[i..b.len()].trim().clone()
+    if iter_expr.len() == 0u64 { return .None }
+    .Some((var_name, iter_expr))
+}
+
+/// Parses a sequence of template nodes until EOF or one of the stop keywords (`elif`, `else`, `endif`, `endfor`).
+/// Returns `(nodes, stop_keyword, stop_rest)` where `stop_keyword` is `""` on EOF.
+priv fn parse_template_block(
+    toks: [TplTok],
+    mut pos: u64,
+    allow_if_stops: bool,
+    allow_for_stops: bool,
+) -> (Vec<TemplateNode>, str, str) fails { SyncError } {
+    let nodes: Vec<TemplateNode> = []
+    while pos < toks.len() {
+        let tok = toks[pos]
+        if tok.kind == TPL_TEXT {
+            nodes.push(TemplateNode.Text { text: tok.text.clone() })
+            pos += 1u64
+        } else if tok.kind == TPL_EXPR {
+            nodes.push(TemplateNode.Expr { expr: tok.text.clone() })
+            pos += 1u64
+        } else if tok.kind == TPL_STMT {
+            let (kw, rest) = stmt_head_and_rest(tok.text)
+            if kw == "if" {
+                if rest.len() == 0u64 {
+                    fail SyncError { message: "template syntax error: empty {% if %} condition" }
+                }
+                pos += 1u64
+                let branches: Vec<IfBranch> = []
+                let else_body: Vec<TemplateNode> = []
+                let cur_cond = rest
+                let closed = false
+                while !closed {
+                    let (body, stop_kw, stop_rest) = parse_template_block(toks, mut pos, true, false)?
+                    branches.push(IfBranch { cond: cur_cond.clone(), body })
+                    if stop_kw == "elif" {
+                        if stop_rest.len() == 0u64 {
+                            fail SyncError { message: "template syntax error: empty {% elif %} condition" }
+                        }
+                        cur_cond = stop_rest
+                    } else if stop_kw == "else" {
+                        let (eb, end_kw, _end_rest) = parse_template_block(toks, mut pos, true, false)?
+                        if end_kw != "endif" {
+                            fail SyncError { message: "template syntax error: expected {% endif %} after {% else %}" }
+                        }
+                        else_body = eb
+                        closed = true
+                    } else if stop_kw == "endif" {
+                        closed = true
+                    } else {
+                        fail SyncError { message: "template syntax error: unclosed {% if %} block (missing {% endif %})" }
+                    }
+                }
+                nodes.push(TemplateNode.If { branches, else_body })
+            } else if kw == "for" {
+                let .Some((vname, iter_expr)) = parse_for_header(rest) else {
+                    fail SyncError { message: "template syntax error: invalid {% for %} header '${rest}'" }
+                }
+                pos += 1u64
+                let (body, stop_kw, _stop_rest) = parse_template_block(toks, mut pos, false, true)?
+                let else_body: Vec<TemplateNode> = []
+                if stop_kw == "else" {
+                    let (eb, end_kw, _end_rest) = parse_template_block(toks, mut pos, false, true)?
+                    if end_kw != "endfor" {
+                        fail SyncError { message: "template syntax error: expected {% endfor %} after {% else %}" }
+                    }
+                    else_body = eb
+                } else if stop_kw != "endfor" {
+                    fail SyncError { message: "template syntax error: unclosed {% for %} block (missing {% endfor %})" }
+                }
+                nodes.push(TemplateNode.For { var_name: vname, iter_expr, body, else_body })
+            } else if kw == "elif" || kw == "endif" {
+                if !allow_if_stops {
+                    fail SyncError { message: "template syntax error: unexpected {% ${kw} %}" }
+                }
+                pos += 1u64
+                return (nodes, kw, rest)
+            } else if kw == "else" {
+                if !allow_if_stops && !allow_for_stops {
+                    fail SyncError { message: "template syntax error: unexpected {% else %}" }
+                }
+                pos += 1u64
+                return (nodes, kw, rest)
+            } else if kw == "endfor" {
+                if !allow_for_stops {
+                    fail SyncError { message: "template syntax error: unexpected {% endfor %}" }
+                }
+                pos += 1u64
+                return (nodes, kw, rest)
+            } else {
+                fail SyncError { message: "template syntax error: unsupported block tag '{% ${kw} %}'" }
+            }
+        } else {
+            pos += 1u64
+        }
+    }
+    (nodes, "", "")
+}
+
+priv fn parse_template_ast(template: str) -> Vec<TemplateNode> fails { SyncError } {
+    let toks = lex_template_tokens(template)
+    let pos: u64 = 0u64
+    let (nodes, stop_kw, _) = parse_template_block(toks.view_of(), mut pos, false, false)?
+    if stop_kw.len() > 0u64 {
+        fail SyncError { message: "template syntax error: unexpected {% ${stop_kw} %}" }
+    }
+    nodes
+}
+
+// --- Expression lexer, runtime values & recursive-descent evaluator ---
+
+priv const ETOK_IDENT: u8 = 0u8
+priv const ETOK_STR: u8 = 1u8
+priv const ETOK_INT: u8 = 2u8
+priv const ETOK_PIPE: u8 = 3u8
+priv const ETOK_LPAREN: u8 = 4u8
+priv const ETOK_RPAREN: u8 = 5u8
+priv const ETOK_LBRACKET: u8 = 6u8
+priv const ETOK_RBRACKET: u8 = 7u8
+priv const ETOK_COMMA: u8 = 8u8
+priv const ETOK_DOT: u8 = 9u8
+priv const ETOK_EQ: u8 = 10u8
+priv const ETOK_NE: u8 = 11u8
+priv const ETOK_LT: u8 = 12u8
+priv const ETOK_LE: u8 = 13u8
+priv const ETOK_GT: u8 = 14u8
+priv const ETOK_GE: u8 = 15u8
+priv const ETOK_PLUS: u8 = 16u8
+priv const ETOK_MINUS: u8 = 17u8
+priv const ETOK_TILDE: u8 = 18u8
+priv const ETOK_EOF: u8 = 19u8
+
+priv struct ExprTok {
+    kind: u8,
+    text: str,
+    int_val: i64,
+}
+
+priv fn lex_expr_tokens(expr: str) -> Vec<ExprTok> fails { SyncError } {
+    let b: [u8] = expr
+    let n = b.len()
+    let out: Vec<ExprTok> = []
+    let i: u64 = 0u64
+
+    while i < n {
+        let c = b[i]
+        if jinja_is_ws(c) { i += 1u64; continue }
+        if c == '\'' || c == '"' {
+            let quote = c
+            i += 1u64
+            let sbuf = std.bytes.Bytes.with_capacity(32u64)
+            let closed = false
+            while i < n {
+                let ch = b[i]
+                if ch == '\\' && i + 1u64 < n {
+                    let nx = b[i + 1u64]
+                    if nx == 'n' { sbuf.push_byte('\n') }
+                    else if nx == 'r' { sbuf.push_byte('\r') }
+                    else if nx == 't' { sbuf.push_byte('\t') }
+                    else { sbuf.push_byte(nx) }
+                    i += 2u64
+                    continue
+                }
+                if ch == quote {
+                    closed = true
+                    i += 1u64
+                    break
+                }
+                sbuf.push_byte(ch)
+                i += 1u64
+            }
+            if !closed {
+                fail SyncError { message: "template expression error: unterminated string literal" }
+            }
+            let s = try { sbuf.to_str()? } catch { std.Malformed { .. } => "" }
+            out.push(ExprTok { kind: ETOK_STR, text: s, int_val: 0i64 })
+            continue
+        }
+        if c >= '0' && c <= '9' {
+            let start = i
+            while i < n && b[i] >= '0' && b[i] <= '9' { i += 1u64 }
+            let num_str = expr[start..i].clone()
+            let iv = try { std.num.parse_i64(num_str)? } catch { _ => 0i64 }
+            out.push(ExprTok { kind: ETOK_INT, text: num_str, int_val: iv })
+            continue
+        }
+        if jinja_is_ident_start(c) {
+            let start = i
+            while i < n && jinja_is_ident_cont(b[i]) { i += 1u64 }
+            out.push(ExprTok { kind: ETOK_IDENT, text: expr[start..i].clone(), int_val: 0i64 })
+            continue
+        }
+        if i + 1u64 < n {
+            let nx = b[i + 1u64]
+            if c == '=' && nx == '=' { out.push(ExprTok { kind: ETOK_EQ, text: "==", int_val: 0i64 }); i += 2u64; continue }
+            if c == '!' && nx == '=' { out.push(ExprTok { kind: ETOK_NE, text: "!=", int_val: 0i64 }); i += 2u64; continue }
+            if c == '<' && nx == '=' { out.push(ExprTok { kind: ETOK_LE, text: "<=", int_val: 0i64 }); i += 2u64; continue }
+            if c == '>' && nx == '=' { out.push(ExprTok { kind: ETOK_GE, text: ">=", int_val: 0i64 }); i += 2u64; continue }
+        }
+        if c == '|' { out.push(ExprTok { kind: ETOK_PIPE, text: "|", int_val: 0i64 }); i += 1u64; continue }
+        if c == '(' { out.push(ExprTok { kind: ETOK_LPAREN, text: "(", int_val: 0i64 }); i += 1u64; continue }
+        if c == ')' { out.push(ExprTok { kind: ETOK_RPAREN, text: ")", int_val: 0i64 }); i += 1u64; continue }
+        if c == '[' { out.push(ExprTok { kind: ETOK_LBRACKET, text: "[", int_val: 0i64 }); i += 1u64; continue }
+        if c == ']' { out.push(ExprTok { kind: ETOK_RBRACKET, text: "]", int_val: 0i64 }); i += 1u64; continue }
+        if c == ',' { out.push(ExprTok { kind: ETOK_COMMA, text: ",", int_val: 0i64 }); i += 1u64; continue }
+        if c == '.' { out.push(ExprTok { kind: ETOK_DOT, text: ".", int_val: 0i64 }); i += 1u64; continue }
+        if c == '<' { out.push(ExprTok { kind: ETOK_LT, text: "<", int_val: 0i64 }); i += 1u64; continue }
+        if c == '>' { out.push(ExprTok { kind: ETOK_GT, text: ">", int_val: 0i64 }); i += 1u64; continue }
+        if c == '+' { out.push(ExprTok { kind: ETOK_PLUS, text: "+", int_val: 0i64 }); i += 1u64; continue }
+        if c == '-' { out.push(ExprTok { kind: ETOK_MINUS, text: "-", int_val: 0i64 }); i += 1u64; continue }
+        if c == '~' { out.push(ExprTok { kind: ETOK_TILDE, text: "~", int_val: 0i64 }); i += 1u64; continue }
+        fail SyncError { message: "template expression error: unexpected character in '${expr}'" }
+    }
+    out.push(ExprTok { kind: ETOK_EOF, text: "", int_val: 0i64 })
+    out
+}
+
+priv enum JinjaVal {
+    Undefined { name: str },
+    Str { s: str },
+    Int { n: i64 },
+    Bool { b: bool },
+    List { items: Vec<str> },
+}
+
+priv fn jinja_val_is_undefined(v: JinjaVal) -> bool {
+    match v {
+        JinjaVal.Undefined { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn jinja_val_is_truthy(v: JinjaVal) -> bool {
+    match v {
+        JinjaVal.Undefined { .. } => false,
+        JinjaVal.Bool { b } => b,
+        JinjaVal.Int { n } => n != 0i64,
+        JinjaVal.List { items } => items.len() > 0u64,
+        JinjaVal.Str { s } => {
+            if s.len() == 0u64 { return false }
+            let low = jinja_ascii_lower(s.trim())
+            if low == "false" || low == "0" { return false }
+            true
+        },
+    }
+}
+
+priv fn jinja_val_to_str(v: JinjaVal) -> str {
+    match v {
+        JinjaVal.Undefined { .. } => "",
+        JinjaVal.Str { s } => s.clone(),
+        JinjaVal.Int { n } => "${n}",
+        JinjaVal.Bool { b } => if b { "true" } else { "false" },
+        JinjaVal.List { items } => {
+            let out = std.bytes.Bytes.with_capacity(64u64)
+            for i in 0u64..items.len() {
+                if i > 0u64 { out.push_str(", ") }
+                out.push_str(items[i])
+            }
+            try { out.to_str()? } catch { std.Malformed { .. } => "" }
+        },
+    }
+}
+
+priv fn jinja_val_as_i64(v: JinjaVal) -> Option<i64> {
+    match v {
+        JinjaVal.Int { n } => .Some(n),
+        JinjaVal.Str { s } => try { .Some(std.num.parse_i64(s.trim())?) } catch { _ => .None },
+        _ => .None,
+    }
+}
+
+priv fn jinja_val_to_list(v: JinjaVal) -> Vec<str> {
+    match v {
+        JinjaVal.Undefined { .. } => [],
+        JinjaVal.List { items } => {
+            let out: Vec<str> = Vec.with_capacity(items.len())
+            for i in 0u64..items.len() { out.push(items[i].clone()) }
+            out
+        },
+        JinjaVal.Int { n } => ["${n}"],
+        JinjaVal.Bool { b } => [if b { "true" } else { "false" }],
+        JinjaVal.Str { s } => {
+            let t = s.trim()
+            if t.len() == 0u64 { return [] }
+            let out: Vec<str> = []
+            if t.contains("\n") {
+                let parts = t.split("\n")
+                for i in 0u64..parts.len() {
+                    let p = parts[i].trim()
+                    if p.len() > 0u64 { out.push(p.clone()) }
+                }
+                return out
+            }
+            if t.contains(",") {
+                let parts = t.split(",")
+                for i in 0u64..parts.len() {
+                    let p = parts[i].trim()
+                    if p.len() > 0u64 { out.push(p.clone()) }
+                }
+                return out
+            }
+            // Split on whitespace
+            let bs: [u8] = t
+            let idx: u64 = 0u64
+            while idx < bs.len() {
+                while idx < bs.len() && jinja_is_ws(bs[idx]) { idx += 1u64 }
+                if idx >= bs.len() { break }
+                let st = idx
+                while idx < bs.len() && !jinja_is_ws(bs[idx]) { idx += 1u64 }
+                out.push(t[st..idx].clone())
+            }
+            out
+        },
+    }
+}
+
+priv fn jinja_val_eq(a: JinjaVal, b: JinjaVal) -> bool {
+    if jinja_val_is_undefined(a) && jinja_val_is_undefined(b) { return true }
+    if jinja_val_is_undefined(a) || jinja_val_is_undefined(b) { return false }
+    if a is JinjaVal.Bool { b: ab } {
+        if b is JinjaVal.Bool { b: bb } { return ab == bb }
+        return jinja_ascii_lower(jinja_val_to_str(b)) == (if ab { "true" } else { "false" })
+    }
+    if b is JinjaVal.Bool { b: bb } {
+        return jinja_ascii_lower(jinja_val_to_str(a)) == (if bb { "true" } else { "false" })
+    }
+    if jinja_val_as_i64(a) is .Some(ai) && jinja_val_as_i64(b) is .Some(bi) {
+        return ai == bi
+    }
+    jinja_val_to_str(a) == jinja_val_to_str(b)
+}
+
+priv fn jinja_val_cmp(a: JinjaVal, b: JinjaVal) -> i32 {
+    if jinja_val_as_i64(a) is .Some(ai) && jinja_val_as_i64(b) is .Some(bi) {
+        if ai < bi { return -1i32 }
+        if ai > bi { return 1i32 }
+        return 0i32
+    }
+    let sa = jinja_val_to_str(a)
+    let sb = jinja_val_to_str(b)
+    if sa < sb { -1i32 } else if sa > sb { 1i32 } else { 0i32 }
+}
+
+priv fn jinja_val_in(needle: JinjaVal, container: JinjaVal) -> bool {
+    if jinja_val_is_undefined(container) { return false }
+    let ns = jinja_val_to_str(needle)
+    match container {
+        JinjaVal.List { items } => {
+            for i in 0u64..items.len() {
+                if items[i] == ns { return true }
+            }
+            false
+        },
+        _ => jinja_val_to_str(container).contains(ns),
+    }
+}
+
+priv struct LoopFrame {
+    var_name: str,
+    var_value: str,
+    index0: i64,
+    length: i64,
+}
+
+priv struct JinjaEnv {
+    base_vars: Vec<TemplateVar>,
+    loops: Vec<LoopFrame>,
+}
+
+priv fn jinja_env_lookup(env: JinjaEnv, name: str) -> JinjaVal {
+    // Check loop metadata (`loop.index`, `loop.index0`, `loop.first`, `loop.last`, `loop.length`)
+    if name.starts_with("loop.") && env.loops.len() > 0u64 {
+        let top = env.loops[env.loops.len() - 1u64]
+        let prop = name[5..name.len()]
+        if prop == "index" { return JinjaVal.Int { n: top.index0 + 1i64 } }
+        if prop == "index0" { return JinjaVal.Int { n: top.index0 } }
+        if prop == "first" { return JinjaVal.Bool { b: top.index0 == 0i64 } }
+        if prop == "last" { return JinjaVal.Bool { b: top.index0 + 1i64 == top.length } }
+        if prop == "length" { return JinjaVal.Int { n: top.length } }
+    }
+    // Check inner-most loop variables first
+    let li = env.loops.len()
+    while li > 0u64 {
+        li -= 1u64
+        if env.loops[li].var_name == name {
+            return JinjaVal.Str { s: env.loops[li].var_value.clone() }
+        }
+    }
+    // Check base template vars
+    if lookup_template_var(env.base_vars.view_of(), name) is .Some(val) {
+        return JinjaVal.Str { s: val }
+    }
+    JinjaVal.Undefined { name: name.clone() }
+}
+
+priv fn jinja_apply_filter(move val: JinjaVal, fname: str, args: Vec<JinjaVal>) -> JinjaVal fails { SyncError } {
+    if fname == "default" || fname == "d" {
+        let fallback = if args.len() > 0u64 { jinja_val_to_str(args[0]) } else { "" }
+        let check_falsy = if args.len() > 1u64 { jinja_val_is_truthy(args[1]) } else { false }
+        if jinja_val_is_undefined(val) {
+            return JinjaVal.Str { s: fallback }
+        }
+        if check_falsy && !jinja_val_is_truthy(val) {
+            return JinjaVal.Str { s: fallback }
+        }
+        return val
+    }
+    if fname == "length" {
+        return match val {
+            JinjaVal.Undefined { .. } => JinjaVal.Int { n: 0i64 },
+            JinjaVal.List { items } => JinjaVal.Int { n: items.len().to_i64() },
+            _ => {
+                let chars = jinja_utf8_chars(jinja_val_to_str(val))
+                JinjaVal.Int { n: chars.len().to_i64() }
+            },
+        }
+    }
+    // Propagate Undefined through other filters so missing vars fail cleanly on output
+    if jinja_val_is_undefined(val) {
+        return val
+    }
+    if fname == "upper" {
+        return JinjaVal.Str { s: jinja_ascii_upper(jinja_val_to_str(val)) }
+    }
+    if fname == "lower" {
+        return JinjaVal.Str { s: jinja_ascii_lower(jinja_val_to_str(val)) }
+    }
+    if fname == "title" {
+        return JinjaVal.Str { s: jinja_ascii_title(jinja_val_to_str(val)) }
+    }
+    if fname == "trim" {
+        return JinjaVal.Str { s: jinja_val_to_str(val).trim().clone() }
+    }
+    if fname == "replace" {
+        let old = if args.len() > 0u64 { jinja_val_to_str(args[0]) } else { "" }
+        let new_s = if args.len() > 1u64 { jinja_val_to_str(args[1]) } else { "" }
+        return JinjaVal.Str { s: jinja_str_replace(jinja_val_to_str(val), old, new_s) }
+    }
+    if fname == "split" {
+        let s = jinja_val_to_str(val)
+        if args.len() == 0u64 {
+            // Split on whitespace
+            let out: Vec<str> = []
+            let bs: [u8] = s
+            let idx: u64 = 0u64
+            while idx < bs.len() {
+                while idx < bs.len() && jinja_is_ws(bs[idx]) { idx += 1u64 }
+                if idx >= bs.len() { break }
+                let st = idx
+                while idx < bs.len() && !jinja_is_ws(bs[idx]) { idx += 1u64 }
+                out.push(s[st..idx].clone())
+            }
+            return JinjaVal.List { items: out }
+        }
+        let delim = jinja_val_to_str(args[0])
+        if delim.len() == 0u64 {
+            return JinjaVal.List { items: jinja_utf8_chars(s) }
+        }
+        let parts = s.split(delim)
+        let out: Vec<str> = Vec.with_capacity(parts.len())
+        for i in 0u64..parts.len() { out.push(parts[i].clone()) }
+        return JinjaVal.List { items: out }
+    }
+    if fname == "join" {
+        let sep = if args.len() > 0u64 { jinja_val_to_str(args[0]) } else { "" }
+        let items: Vec<str> = match val {
+            JinjaVal.List { items: ls } => {
+                let copy: Vec<str> = Vec.with_capacity(ls.len())
+                for i in 0u64..ls.len() { copy.push(ls[i].clone()) }
+                copy
+            },
+            _ => jinja_utf8_chars(jinja_val_to_str(val)),
+        }
+        let out = std.bytes.Bytes.with_capacity(64u64)
+        for i in 0u64..items.len() {
+            if i > 0u64 { out.push_str(sep) }
+            out.push_str(items[i])
+        }
+        let joined = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+        return JinjaVal.Str { s: joined }
+    }
+    if fname == "first" {
+        return match val {
+            JinjaVal.List { items } => {
+                if items.len() > 0u64 { JinjaVal.Str { s: items[0].clone() } } else { JinjaVal.Str { s: "" } }
+            },
+            _ => {
+                let chars = jinja_utf8_chars(jinja_val_to_str(val))
+                if chars.len() > 0u64 { JinjaVal.Str { s: chars[0].clone() } } else { JinjaVal.Str { s: "" } }
+            },
+        }
+    }
+    if fname == "last" {
+        return match val {
+            JinjaVal.List { items } => {
+                if items.len() > 0u64 { JinjaVal.Str { s: items[items.len() - 1u64].clone() } } else { JinjaVal.Str { s: "" } }
+            },
+            _ => {
+                let chars = jinja_utf8_chars(jinja_val_to_str(val))
+                if chars.len() > 0u64 { JinjaVal.Str { s: chars[chars.len() - 1u64].clone() } } else { JinjaVal.Str { s: "" } }
+            },
+        }
+    }
+    if fname == "reverse" {
+        return match val {
+            JinjaVal.List { items } => {
+                let out: Vec<str> = Vec.with_capacity(items.len())
+                let i = items.len()
+                while i > 0u64 {
+                    i -= 1u64
+                    out.push(items[i].clone())
+                }
+                JinjaVal.List { items: out }
+            },
+            _ => {
+                let chars = jinja_utf8_chars(jinja_val_to_str(val))
+                let out = std.bytes.Bytes.with_capacity(chars.len() * 2u64)
+                let i = chars.len()
+                while i > 0u64 {
+                    i -= 1u64
+                    out.push_str(chars[i])
+                }
+                let rev = try { out.to_str()? } catch { std.Malformed { .. } => "" }
+                JinjaVal.Str { s: rev }
+            },
+        }
+    }
+    fail SyncError { message: "template expression error: unknown filter '${fname}'" }
+}
+
+priv fn expr_peek(toks: [ExprTok], pos: u64) -> ExprTok {
+    if pos < toks.len() {
+        ExprTok { kind: toks[pos].kind, text: toks[pos].text.clone(), int_val: toks[pos].int_val }
+    } else {
+        ExprTok { kind: ETOK_EOF, text: "", int_val: 0i64 }
+    }
+}
+
+priv fn expr_is_kw(tok: ExprTok, kw: str) -> bool {
+    tok.kind == ETOK_IDENT && tok.text == kw
+}
+
+priv fn eval_expr_or(toks: [ExprTok], mut pos: u64, env: JinjaEnv) -> JinjaVal fails { SyncError } {
+    let left = eval_expr_and(toks, mut pos, env)?
+    while expr_is_kw(expr_peek(toks, pos), "or") {
+        pos += 1u64
+        let right = eval_expr_and(toks, mut pos, env)?
+        if !jinja_val_is_truthy(left) {
+            left = right
+        }
+    }
+    left
+}
+
+priv fn eval_expr_and(toks: [ExprTok], mut pos: u64, env: JinjaEnv) -> JinjaVal fails { SyncError } {
+    let left = eval_expr_not(toks, mut pos, env)?
+    while expr_is_kw(expr_peek(toks, pos), "and") {
+        pos += 1u64
+        let right = eval_expr_not(toks, mut pos, env)?
+        if jinja_val_is_truthy(left) {
+            left = right
+        } else {
+            left = JinjaVal.Bool { b: false }
+        }
+    }
+    left
+}
+
+priv fn eval_expr_not(toks: [ExprTok], mut pos: u64, env: JinjaEnv) -> JinjaVal fails { SyncError } {
+    if expr_is_kw(expr_peek(toks, pos), "not") {
+        pos += 1u64
+        let sub = eval_expr_not(toks, mut pos, env)?
+        return JinjaVal.Bool { b: !jinja_val_is_truthy(sub) }
+    }
+    eval_expr_cmp(toks, mut pos, env)?
+}
+
+priv fn eval_expr_cmp(toks: [ExprTok], mut pos: u64, env: JinjaEnv) -> JinjaVal fails { SyncError } {
+    let left = eval_expr_add(toks, mut pos, env)?
+    let t = expr_peek(toks, pos)
+    if t.kind == ETOK_EQ {
+        pos += 1u64
+        let right = eval_expr_add(toks, mut pos, env)?
+        return JinjaVal.Bool { b: jinja_val_eq(left, right) }
+    }
+    if t.kind == ETOK_NE {
+        pos += 1u64
+        let right = eval_expr_add(toks, mut pos, env)?
+        return JinjaVal.Bool { b: !jinja_val_eq(left, right) }
+    }
+    if t.kind == ETOK_LT {
+        pos += 1u64
+        let right = eval_expr_add(toks, mut pos, env)?
+        return JinjaVal.Bool { b: jinja_val_cmp(left, right) < 0i32 }
+    }
+    if t.kind == ETOK_LE {
+        pos += 1u64
+        let right = eval_expr_add(toks, mut pos, env)?
+        return JinjaVal.Bool { b: jinja_val_cmp(left, right) <= 0i32 }
+    }
+    if t.kind == ETOK_GT {
+        pos += 1u64
+        let right = eval_expr_add(toks, mut pos, env)?
+        return JinjaVal.Bool { b: jinja_val_cmp(left, right) > 0i32 }
+    }
+    if t.kind == ETOK_GE {
+        pos += 1u64
+        let right = eval_expr_add(toks, mut pos, env)?
+        return JinjaVal.Bool { b: jinja_val_cmp(left, right) >= 0i32 }
+    }
+    if expr_is_kw(t, "in") {
+        pos += 1u64
+        let right = eval_expr_add(toks, mut pos, env)?
+        return JinjaVal.Bool { b: jinja_val_in(left, right) }
+    }
+    if expr_is_kw(t, "not") && expr_is_kw(expr_peek(toks, pos + 1u64), "in") {
+        pos += 2u64
+        let right = eval_expr_add(toks, mut pos, env)?
+        return JinjaVal.Bool { b: !jinja_val_in(left, right) }
+    }
+    if expr_is_kw(t, "is") {
+        pos += 1u64
+        let neg = false
+        if expr_is_kw(expr_peek(toks, pos), "not") {
+            neg = true
+            pos += 1u64
+        }
+        let test_tok = expr_peek(toks, pos)
+        if test_tok.kind != ETOK_IDENT {
+            fail SyncError { message: "template expression error: expected test name after 'is'" }
+        }
+        pos += 1u64
+        let res = if test_tok.text == "defined" {
+            !jinja_val_is_undefined(left)
+        } else if test_tok.text == "undefined" {
+            jinja_val_is_undefined(left)
+        } else {
+            fail SyncError { message: "template expression error: unknown test '${test_tok.text}'" }
+        }
+        return JinjaVal.Bool { b: if neg { !res } else { res } }
+    }
+    left
+}
+
+priv fn eval_expr_add(toks: [ExprTok], mut pos: u64, env: JinjaEnv) -> JinjaVal fails { SyncError } {
+    let left = eval_expr_filter(toks, mut pos, env)?
+    while true {
+        let t = expr_peek(toks, pos)
+        if t.kind == ETOK_PLUS {
+            pos += 1u64
+            let right = eval_expr_filter(toks, mut pos, env)?
+            if jinja_val_as_i64(left) is .Some(ai) && jinja_val_as_i64(right) is .Some(bi) {
+                left = JinjaVal.Int { n: ai + bi }
+            } else {
+                left = JinjaVal.Str { s: "${jinja_val_to_str(left)}${jinja_val_to_str(right)}" }
+            }
+            continue
+        }
+        if t.kind == ETOK_MINUS {
+            pos += 1u64
+            let right = eval_expr_filter(toks, mut pos, env)?
+            let ai = jinja_val_as_i64(left) ?? 0i64
+            let bi = jinja_val_as_i64(right) ?? 0i64
+            left = JinjaVal.Int { n: ai - bi }
+            continue
+        }
+        if t.kind == ETOK_TILDE {
+            pos += 1u64
+            let right = eval_expr_filter(toks, mut pos, env)?
+            left = JinjaVal.Str { s: "${jinja_val_to_str(left)}${jinja_val_to_str(right)}" }
+            continue
+        }
+        break
+    }
+    left
+}
+
+priv fn eval_expr_filter(toks: [ExprTok], mut pos: u64, env: JinjaEnv) -> JinjaVal fails { SyncError } {
+    let val = eval_expr_primary(toks, mut pos, env)?
+    while expr_peek(toks, pos).kind == ETOK_PIPE {
+        pos += 1u64
+        let fn_tok = expr_peek(toks, pos)
+        if fn_tok.kind != ETOK_IDENT {
+            fail SyncError { message: "template expression error: expected filter name after '|'" }
+        }
+        let fname = fn_tok.text.clone()
+        pos += 1u64
+        let fargs: Vec<JinjaVal> = []
+        if expr_peek(toks, pos).kind == ETOK_LPAREN {
+            pos += 1u64
+            while expr_peek(toks, pos).kind != ETOK_RPAREN && expr_peek(toks, pos).kind != ETOK_EOF {
+                fargs.push(eval_expr_or(toks, mut pos, env)?)
+                if expr_peek(toks, pos).kind == ETOK_COMMA {
+                    pos += 1u64
+                } else {
+                    break
+                }
+            }
+            if expr_peek(toks, pos).kind != ETOK_RPAREN {
+                fail SyncError { message: "template expression error: missing ')' in filter '${fname}'" }
+            }
+            pos += 1u64
+        }
+        val = jinja_apply_filter(move val, fname, fargs)?
+    }
+    val
+}
+
+priv fn eval_expr_primary(toks: [ExprTok], mut pos: u64, env: JinjaEnv) -> JinjaVal fails { SyncError } {
+    let t = expr_peek(toks, pos)
+    if t.kind == ETOK_STR {
+        pos += 1u64
+        return JinjaVal.Str { s: t.text.clone() }
+    }
+    if t.kind == ETOK_INT {
+        pos += 1u64
+        return JinjaVal.Int { n: t.int_val }
+    }
+    if t.kind == ETOK_MINUS {
+        pos += 1u64
+        let sub = eval_expr_primary(toks, mut pos, env)?
+        let iv = jinja_val_as_i64(sub) ?? 0i64
+        return JinjaVal.Int { n: 0i64 - iv }
+    }
+    if t.kind == ETOK_LPAREN {
+        pos += 1u64
+        let inner = eval_expr_or(toks, mut pos, env)?
+        if expr_peek(toks, pos).kind != ETOK_RPAREN {
+            fail SyncError { message: "template expression error: missing closing ')'" }
+        }
+        pos += 1u64
+        return inner
+    }
+    if t.kind == ETOK_LBRACKET {
+        pos += 1u64
+        let items: Vec<str> = []
+        while expr_peek(toks, pos).kind != ETOK_RBRACKET && expr_peek(toks, pos).kind != ETOK_EOF {
+            let elem = eval_expr_or(toks, mut pos, env)?
+            items.push(jinja_val_to_str(elem))
+            if expr_peek(toks, pos).kind == ETOK_COMMA {
+                pos += 1u64
+            } else {
+                break
+            }
+        }
+        if expr_peek(toks, pos).kind != ETOK_RBRACKET {
+            fail SyncError { message: "template expression error: missing closing ']'" }
+        }
+        pos += 1u64
+        return JinjaVal.List { items }
+    }
+    if t.kind == ETOK_IDENT {
+        pos += 1u64
+        if t.text == "true" || t.text == "True" { return JinjaVal.Bool { b: true } }
+        if t.text == "false" || t.text == "False" { return JinjaVal.Bool { b: false } }
+        if t.text == "none" || t.text == "None" { return JinjaVal.Str { s: "" } }
+        // Support dotted attribute access such as `loop.index`, `loop.first`, etc.
+        let full = t.text.clone()
+        while expr_peek(toks, pos).kind == ETOK_DOT {
+            pos += 1u64
+            let attr = expr_peek(toks, pos)
+            if attr.kind != ETOK_IDENT {
+                fail SyncError { message: "template expression error: expected attribute name after '.'" }
+            }
+            full = "${full}.${attr.text}"
+            pos += 1u64
+        }
+        return jinja_env_lookup(env, full)
+    }
+    fail SyncError { message: "template expression error: unexpected token '${t.text}'" }
+}
+
+priv fn eval_jinja_expr(expr: str, env: JinjaEnv) -> JinjaVal fails { SyncError } {
+    let toks = lex_expr_tokens(expr)?
+    let pos: u64 = 0u64
+    eval_expr_or(toks.view_of(), mut pos, env)?
+}
+
+priv fn render_template_nodes(nodes: [TemplateNode], mut env: JinjaEnv, mut out: std.bytes.Bytes) fails { SyncError } {
+    for i in 0u64..nodes.len() {
+        match nodes[i] {
+            TemplateNode.Text { text } => {
+                out.push_str(text)
+            },
+            TemplateNode.Expr { expr } => {
+                let v = eval_jinja_expr(expr, env)?
+                if v is JinjaVal.Undefined { name } {
+                    fail SyncError { message: "missing template variable '${name}' (pass -v ${name}=VALUE)" }
+                }
+                out.push_str(jinja_val_to_str(v))
+            },
+            TemplateNode.If { branches, else_body } => {
+                let matched = false
+                for bi in 0u64..branches.len() {
+                    let cv = eval_jinja_expr(branches[bi].cond, env)?
+                    if jinja_val_is_truthy(cv) {
+                        render_template_nodes(branches[bi].body.view_of(), mut env, mut out)?
+                        matched = true
+                        break
+                    }
+                }
+                if !matched && else_body.len() > 0u64 {
+                    render_template_nodes(else_body.view_of(), mut env, mut out)?
+                }
+            },
+            TemplateNode.For { var_name, iter_expr, body, else_body } => {
+                let iv = eval_jinja_expr(iter_expr, env)?
+                let items = jinja_val_to_list(iv)
+                if items.len() == 0u64 {
+                    if else_body.len() > 0u64 {
+                        render_template_nodes(else_body.view_of(), mut env, mut out)?
+                    }
+                } else {
+                    let total_len = items.len().to_i64()
+                    for idx in 0u64..items.len() {
+                        env.loops.push(LoopFrame {
+                            var_name: var_name.clone(),
+                            var_value: items[idx].clone(),
+                            index0: idx.to_i64(),
+                            length: total_len,
+                        })
+                        let ok_res: Option<str> = try {
+                            render_template_nodes(body.view_of(), mut env, mut out)?
+                            .None
+                        } catch {
+                            SyncError { message } => .Some(message),
+                        }
+                        let _ = try { let _ = env.loops.pop()?; () } catch { _ => () }
+                        if ok_res is .Some(msg) {
+                            fail SyncError { message: msg }
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Renders Mini-Jinja2 script templates supporting `{{ expr | filter }}`, `{# comments #}`,
+/// nested `{% if %}`/`{% elif %}`/`{% else %}`/`{% endif %}`, nested `{% for %}`/`{% else %}`/`{% endfor %}`
+/// with `loop.index`/`loop.index0`/`loop.first`/`loop.last`/`loop.length`, and `{%-`/`-%}`/`{{-`/`-}}`
+/// whitespace control. Fails with `SyncError` if an unguarded variable is missing.
+pub fn render_script_template(template: str, vars: [TemplateVar]) -> str fails { SyncError } {
+    let nodes = parse_template_ast(template)?
+    let base: Vec<TemplateVar> = Vec.with_capacity(vars.len())
+    for i in 0u64..vars.len() {
+        base.push(TemplateVar { key: vars[i].key.clone(), value: vars[i].value.clone() })
+    }
+    let env = JinjaEnv { base_vars: base, loops: [] }
+    let out = std.bytes.Bytes.with_capacity(template.len() + 64u64)
+    render_template_nodes(nodes.view_of(), mut env, mut out)?
     try { out.to_str()? } catch { std.Malformed { .. } => template.clone() }
+}
+
+// --- Static variable extraction (`extract_template_vars` & `extract_required_template_vars`) ---
+
+priv fn str_vec_contains(xs: [str], needle: str) -> bool {
+    for i in 0u64..xs.len() {
+        if xs[i] == needle { return true }
+    }
+    false
+}
+
+priv fn str_vec_push_unique(mut xs: Vec<str>, val: str) {
+    if val.len() == 0u64 { return }
+    if !str_vec_contains(xs.view_of(), val) {
+        xs.push(val.clone())
+    }
+}
+
+priv fn is_jinja_keyword_or_builtin(name: str) -> bool {
+    name == "and" || name == "or" || name == "not" || name == "in" || name == "is"
+        || name == "true" || name == "True" || name == "false" || name == "False"
+        || name == "none" || name == "None" || name == "defined" || name == "undefined"
+        || name == "loop"
+}
+
+/// Collects variable roots referenced in an expression.
+/// When `skip_defaulted` is true, variables that feed directly into a `| default(...)` or `| d(...)`
+/// filter chain are omitted (while any identifier inside the fallback argument is still inspected).
+priv fn collect_expr_vars_filtered(
+    expr: str,
+    skip_defaulted: bool,
+    bound: [str],
+    guarded: [str],
+    mut out: Vec<str>,
+) {
+    let toks_opt: Option<Vec<ExprTok>> = try { .Some(lex_expr_tokens(expr)?) } catch { _ => .None }
+    let .Some(toks) = toks_opt else { return }
+    let n = toks.len()
+    let i: u64 = 0u64
+    while i < n {
+        let t = toks[i]
+        if t.kind == ETOK_EOF { break }
+        if t.kind == ETOK_PIPE {
+            // Skip filter name right after `|`
+            i += 1u64
+            if i < n && toks[i].kind == ETOK_IDENT { i += 1u64 }
+            continue
+        }
+        if t.kind == ETOK_IDENT {
+            // Skip `is [not] defined|undefined` test keywords
+            if t.text == "is" {
+                i += 1u64
+                if i < n && toks[i].kind == ETOK_IDENT && toks[i].text == "not" { i += 1u64 }
+                if i < n && toks[i].kind == ETOK_IDENT { i += 1u64 }
+                continue
+            }
+            if is_jinja_keyword_or_builtin(t.text) {
+                // If `loop.prop`, skip `.prop` too
+                i += 1u64
+                while i + 1u64 < n && toks[i].kind == ETOK_DOT && toks[i + 1u64].kind == ETOK_IDENT {
+                    i += 2u64
+                }
+                continue
+            }
+            let root = t.text.clone()
+            let j = i + 1u64
+            while j + 1u64 < n && toks[j].kind == ETOK_DOT && toks[j + 1u64].kind == ETOK_IDENT {
+                j += 2u64
+            }
+            // Check whether this variable expression is followed by a filter chain containing `default` or `d`
+            let has_default = false
+            if skip_defaulted {
+                let k = j
+                while k < n && toks[k].kind == ETOK_PIPE {
+                    k += 1u64
+                    if k < n && toks[k].kind == ETOK_IDENT {
+                        let fnm = toks[k].text
+                        if fnm == "default" || fnm == "d" {
+                            has_default = true
+                            break
+                        }
+                        k += 1u64
+                        if k < n && toks[k].kind == ETOK_LPAREN {
+                            let depth: i32 = 1i32
+                            k += 1u64
+                            while k < n && depth > 0i32 {
+                                if toks[k].kind == ETOK_LPAREN { depth += 1i32 }
+                                else if toks[k].kind == ETOK_RPAREN { depth -= 1i32 }
+                                k += 1u64
+                            }
+                        }
+                    } else {
+                        break
+                    }
+                }
+            }
+            if !has_default && !str_vec_contains(bound, root) && !str_vec_contains(guarded, root) {
+                str_vec_push_unique(mut out, root)
+            }
+            i = j
+            continue
+        }
+        i += 1u64
+    }
+}
+
+priv fn collect_required_from_nodes(
+    nodes: [TemplateNode],
+    bound: [str],
+    guarded: [str],
+    mut out: Vec<str>,
+) {
+    for i in 0u64..nodes.len() {
+        match nodes[i] {
+            TemplateNode.Text { .. } => {},
+            TemplateNode.Expr { expr } => {
+                collect_expr_vars_filtered(expr, true, bound, guarded, mut out)
+            },
+            TemplateNode.If { branches, else_body } => {
+                // Any variable tested in an `if`/`elif` condition is treated as explicitly guarded
+                // by the template author (`{% if var %}...{% endif %}` or `{% if var is defined %}`).
+                let all_cond_vars: Vec<str> = []
+                for bi in 0u64..branches.len() {
+                    let b_cond_vars: Vec<str> = []
+                    collect_expr_vars_filtered(branches[bi].cond, false, bound, guarded, mut b_cond_vars)
+                    let next_guarded: Vec<str> = Vec.with_capacity(guarded.len() + b_cond_vars.len())
+                    for g in 0u64..guarded.len() { next_guarded.push(guarded[g].clone()) }
+                    for c in 0u64..b_cond_vars.len() {
+                        str_vec_push_unique(mut next_guarded, b_cond_vars[c].clone())
+                        str_vec_push_unique(mut all_cond_vars, b_cond_vars[c].clone())
+                    }
+                    collect_required_from_nodes(branches[bi].body.view_of(), bound, next_guarded.view_of(), mut out)
+                }
+                if else_body.len() > 0u64 {
+                    let else_guarded: Vec<str> = Vec.with_capacity(guarded.len() + all_cond_vars.len())
+                    for g in 0u64..guarded.len() { else_guarded.push(guarded[g].clone()) }
+                    for c in 0u64..all_cond_vars.len() { str_vec_push_unique(mut else_guarded, all_cond_vars[c].clone()) }
+                    collect_required_from_nodes(else_body.view_of(), bound, else_guarded.view_of(), mut out)
+                }
+            },
+            TemplateNode.For { var_name, iter_expr, body, else_body } => {
+                collect_expr_vars_filtered(iter_expr, true, bound, guarded, mut out)
+                let next_bound: Vec<str> = Vec.with_capacity(bound.len() + 1u64)
+                for b in 0u64..bound.len() { next_bound.push(bound[b].clone()) }
+                str_vec_push_unique(mut next_bound, var_name.clone())
+                collect_required_from_nodes(body.view_of(), next_bound.view_of(), guarded, mut out)
+                if else_body.len() > 0u64 {
+                    collect_required_from_nodes(else_body.view_of(), bound, guarded, mut out)
+                }
+            },
+        }
+    }
+}
+
+/// Collects template variables that are REQUIRED (referenced outside `default(...)`,
+/// not bound as `{% for %}` loop variables, and not guarded by `{% if var %}` / `is defined`).
+pub fn extract_required_template_vars(template: str) -> Vec<str> {
+    let nodes_opt: Option<Vec<TemplateNode>> = try { .Some(parse_template_ast(template)?) } catch { _ => .None }
+    let .Some(nodes) = nodes_opt else {
+        return extract_template_vars(template)
+    }
+    let out: Vec<str> = []
+    let empty_bound: Vec<str> = []
+    let empty_guarded: Vec<str> = []
+    collect_required_from_nodes(nodes.view_of(), empty_bound.view_of(), empty_guarded.view_of(), mut out)
+    out
 }
 
 /// Extracts all unique template variable names referenced in `{{ ... }}` placeholders.
 pub fn extract_template_vars(template: str) -> Vec<str> {
-    let raw: [u8] = template
-    let n = raw.len()
+    let toks = lex_template_tokens(template)
     let out: Vec<str> = []
-    let i: u64 = 0u64
-    while i + 1u64 < n {
-        if raw[i] == '{' && raw[i + 1u64] == '{' {
-            let j = i + 2u64
-            let found = false
-            while j + 1u64 < n {
-                if raw[j] == '}' && raw[j + 1u64] == '}' {
-                    found = true
-                    break
-                }
-                j += 1u64
-            }
-            if found {
-                let expr = try { std.text.from_utf8_slice(raw[(i + 2u64)..j])? } catch {
-                    std.Malformed { .. } => "",
-                }
-                let (vname, _def_opt) = parse_template_expr(expr)
-                if vname.len() > 0u64 {
-                    let dup = false
-                    for k in 0u64..out.len() {
-                        if out[k] == vname { dup = true; break }
-                    }
-                    if !dup { out.push(vname) }
-                }
-                i = j + 2u64
-                continue
-            }
+    let empty: Vec<str> = []
+    for i in 0u64..toks.len() {
+        if toks[i].kind == TPL_EXPR {
+            collect_expr_vars_filtered(toks[i].text, false, empty.view_of(), empty.view_of(), mut out)
         }
-        i += 1u64
     }
     out
+}
+
+priv fn scripts_read_stdin_line(max_bytes: u64) -> Option<str> needs { std.sys.Stdio } {
+    let cap = if max_bytes > 0u64 { max_bytes } else { 4096u64 }
+    let line = std.bytes.Bytes.with_capacity(64u64)
+    let got_any = false
+    let one = std.bytes.Bytes.with_capacity(4u64)
+    while line.len() < cap {
+        one.clear()
+        let n = try { std.sys.Stdio.read_in_max(mut one, 1u64)? } catch { _ => 0u64 }
+        if n == 0u64 { break }
+        got_any = true
+        let bv = one.view_of()
+        if bv.len() == 0u64 { break }
+        let b = bv[0]
+        if b == '\n' { break }
+        if b != '\r' { line.push_byte(b) }
+    }
+    if !got_any { return .None }
+    let s = try { line.to_str()? } catch { std.Malformed { .. } => "" }
+    .Some(s)
+}
+
+priv fn scripts_eprint(s: str) needs { std.sys.Stdio } {
+    let b: [u8] = s
+    let _ = try { std.sys.Stdio.write_err_bytes(b)? } catch { _ => () }
 }
 
 // ---------- $EDITOR and Shebang execution ----------
@@ -878,7 +2145,48 @@ pub fn run_scripts_run(cfg: Config, name: str, vars: [TemplateVar]) -> u8
         std.sys.Stdio.eprintln("Error: script '${name}' not found")
         return 1u8
     }
-    let rendered = try { render_script_template(s.script, vars)? } catch {
+    let merged_vars: Vec<TemplateVar> = Vec.with_capacity(vars.len() + 4u64)
+    for vi in 0u64..vars.len() {
+        merged_vars.push(TemplateVar { key: vars[vi].key.clone(), value: vars[vi].value.clone() })
+    }
+    let req_vars = extract_required_template_vars(s.script)
+    let missing_vars: Vec<str> = []
+    for ri in 0u64..req_vars.len() {
+        let vname = req_vars[ri]
+        if lookup_template_var(merged_vars.view_of(), vname).is_none() {
+            missing_vars.push(vname.clone())
+        }
+    }
+    if missing_vars.len() > 0u64 {
+        if sys_isatty_stdin() || std.sys.Stdio.is_tty(0i32) {
+            for mi in 0u64..missing_vars.len() {
+                let mv = missing_vars[mi]
+                scripts_eprint("Enter value for ${mv}: ")
+                let val_opt = scripts_read_stdin_line(4096u64)
+                let .Some(val) = val_opt else {
+                    std.sys.Stdio.eprintln("\nbatuin scripts run: missing value for required variable '${mv}' (pass -v ${mv}=<value>)")
+                    return 1u8
+                }
+                merged_vars.push(TemplateVar { key: mv.clone(), value: val })
+            }
+        } else {
+            let names_buf = std.bytes.Bytes.with_capacity(64u64)
+            let hints_buf = std.bytes.Bytes.with_capacity(96u64)
+            for mi in 0u64..missing_vars.len() {
+                if mi > 0u64 {
+                    names_buf.push_str(", ")
+                    hints_buf.push_byte(' ')
+                }
+                names_buf.push_str(missing_vars[mi])
+                hints_buf.push_str("-v ${missing_vars[mi]}=<value>")
+            }
+            let names_s = try { names_buf.to_str()? } catch { std.Malformed { .. } => "" }
+            let hints_s = try { hints_buf.to_str()? } catch { std.Malformed { .. } => "" }
+            std.sys.Stdio.eprintln("batuin scripts run: missing required variable(s): ${names_s} (pass ${hints_s})")
+            return 1u8
+        }
+    }
+    let rendered = try { render_script_template(s.script, merged_vars.view_of())? } catch {
         SyncError { message } => {
             std.sys.Stdio.eprintln("batuin scripts run: ${message}")
             return 1u8

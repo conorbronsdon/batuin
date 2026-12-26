@@ -1043,3 +1043,554 @@ test "r2c daemon_grpc: blocking daemon_grpc_call client helper over live Unix h2
         assert st_resp.healthy && st_resp.version == "0.1.0" && st_resp.pid == 999i64
     }
 }
+
+// ============================================================================
+// Wave 2 Track B: Full Daemon gRPC RPCs, Loopback TCP, Systemd Socket,
+// Autostart Lock, Live Thread Watcher, and VT100 Virtual Screen Tests
+// ============================================================================
+
+test "w2b daemon_grpc: all 8 new RPCs + PrepareIndex/RebuildIndex over live Unix h2c socket" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative, OpenSslNative, DaemonNative } {
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-w2b-rpc")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+
+        let cfg = Config.default_with_dirs("${base}/cfg", "${base}/data")
+        cfg.sync_records = true
+        cfg.secrets_filter = true
+        let sock_path = "${base}/atuin.sock"
+        let dcfg = DaemonConfig {
+            enabled: true,
+            autostart: false,
+            sync_frequency: 300i64,
+            socket_path: sock_path.clone(),
+            pidfile_path: "${base}/daemon.pid",
+            log_path: "${base}/daemon.log",
+        }
+
+        let spb: [u8] = sock_path
+        let lfd = DaemonNative.unix_listen(spb, 16i32)
+        assert lfd >= 0i32
+        defer {
+            let _ = DaemonNative.fd_close(lfd)
+            let _ = DaemonNative.unlink(spb)
+        }
+
+        let st = DaemonState.new(1_740_000_000_000_000_000i64, 0i64)
+        let _ = daemon_refresh_index(cfg, mut st)
+
+        // Seed 3 history entries via StartHistory + EndHistory (with records.db populated)
+        let ids: Vec<str> = []
+        let cmds: [str; 3] = ["git status --short", "cargo test --workspace", "kubectl get pods -A"]
+        let shells: [str; 3] = ["zsh", "bash", "zsh"]
+        for i in 0u64..3u64 {
+            let sfd = DaemonNative.unix_connect(spb, 1000i32)
+            assert sfd >= 0i32
+            let sreq = pb_encode_start_history_req(PbStartHistoryRequest {
+                timestamp: 1_740_000_001_000_000_000i64 + (i.to_i64() * 1_000_000_000i64),
+                command: cmds[i].clone(),
+                cwd: if i == 0u64 { "/work/alpha" } else { "/work/beta" },
+                session: "sess-w2b",
+                hostname: "host-w2b:dev",
+                author: "dev",
+                intent: "",
+                shell: shells[i].clone(),
+                author_kind: 1i64,
+            })
+            assert daemon_grpc_send_request(sfd, "/history.History/StartHistory", sreq.view_of(), 1000i32)
+            assert daemon_step_once(cfg, dcfg, lfd, mut st, 200i32)
+            let sres = daemon_grpc_recv_response(sfd, 1000i32)
+            let _ = DaemonNative.fd_close(sfd)
+            assert sres.ok
+            let .Some(sdec) = pb_decode_start_history_resp(sres.payload.view_of()) else { assert false; return }
+            assert sdec.id.len() == 32u64
+            ids.push(sdec.id.clone())
+
+            let efd = DaemonNative.unix_connect(spb, 1000i32)
+            assert efd >= 0i32
+            let ereq = pb_encode_end_history_req(PbEndHistoryRequest {
+                id: sdec.id.clone(),
+                exit: 0i64,
+                duration: 50_000_000i64,
+            })
+            assert daemon_grpc_send_request(efd, "/history.History/EndHistory", ereq.view_of(), 1000i32)
+            assert daemon_step_once(cfg, dcfg, lfd, mut st, 200i32)
+            let eres = daemon_grpc_recv_response(efd, 1000i32)
+            let _ = DaemonNative.fd_close(efd)
+            assert eres.ok
+        }
+
+        // 1. `/search.Search/PrepareIndex` + `/search.Search/RebuildIndex`
+        let pfd = DaemonNative.unix_connect(spb, 1000i32)
+        assert pfd >= 0i32
+        let preq = pb_encode_prepare_index_req(PbPrepareIndexRequest { shells: ["zsh", "bash"] })
+        assert daemon_grpc_send_request(pfd, "/search.Search/PrepareIndex", preq.view_of(), 1000i32)
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 200i32)
+        let pres = daemon_grpc_recv_response(pfd, 1000i32)
+        let _ = DaemonNative.fd_close(pfd)
+        assert pres.ok
+        assert st.prepared_shells.len() == 2u64
+
+        let reloads_before = st.index_reloads
+        let rfd = DaemonNative.unix_connect(spb, 1000i32)
+        assert rfd >= 0i32
+        let empty_pb: [u8; 0] = []
+        assert daemon_grpc_send_request(rfd, "/search.Search/RebuildIndex", empty_pb[0..0], 1000i32)
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 200i32)
+        let rres = daemon_grpc_recv_response(rfd, 1000i32)
+        let _ = DaemonNative.fd_close(rfd)
+        assert rres.ok
+        assert st.index_reloads == reloads_before + 1u64
+
+        // 2. `/search.Search/Search` bidi-streaming (2 queries in one stream, incl. shell filter + directory filter)
+        let qfd = DaemonNative.unix_connect(spb, 1000i32)
+        assert qfd >= 0i32
+        let q1 = pb_encode_search_svc_req(PbSearchSvcRequest {
+            query: "cargo",
+            query_id: 101u64,
+            filter_mode: 0u64,
+            context: .Some(PbSearchContext {
+                session_id: "sess-w2b",
+                cwd: "/work/beta",
+                hostname: "host-w2b:dev",
+                host_id: "h1",
+                git_root: .None,
+            }),
+            shells: ["bash"],
+        })
+        let q2 = pb_encode_search_svc_req(PbSearchSvcRequest {
+            query: "git",
+            query_id: 102u64,
+            filter_mode: 3u64, // DIRECTORY
+            context: .Some(PbSearchContext {
+                session_id: "sess-w2b",
+                cwd: "/work/alpha",
+                hostname: "host-w2b:dev",
+                host_id: "h1",
+                git_root: .None,
+            }),
+            shells: ["zsh"],
+        })
+        let qframes: Vec<Vec<u8>> = [q1, q2]
+        assert daemon_grpc_send_stream_request(qfd, "/search.Search/Search", qframes.view_of(), 1000i32)
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 200i32)
+        let qres = daemon_grpc_recv_response(qfd, 1000i32)
+        let _ = DaemonNative.fd_close(qfd)
+        assert qres.ok
+        assert qres.stream_payloads.len() == 2u64
+        let .Some(sr1) = pb_decode_search_svc_resp(qres.stream_payloads[0].view_of()) else { assert false; return }
+        let .Some(sr2) = pb_decode_search_svc_resp(qres.stream_payloads[1].view_of()) else { assert false; return }
+        assert sr1.query_id == 101u64 && sr1.ids.len() == 1u64 && sr1.ids[0] == ids[1]
+        assert sr2.query_id == 102u64 && sr2.ids.len() == 1u64 && sr2.ids[0] == ids[0]
+
+        // 3. `/history.History/DeleteHistory` (client-streamed 2 chunks -> deletes ids[1] & ids[2])
+        let dfd = DaemonNative.unix_connect(spb, 1000i32)
+        assert dfd >= 0i32
+        let dchunk1 = pb_encode_delete_history_req(PbDeleteHistoryRequest { ids: [ids[1].clone()] })
+        let dchunk2 = pb_encode_delete_history_req(PbDeleteHistoryRequest { ids: [ids[2].clone(), "00000000000000000000000000000000"] })
+        let dframes: Vec<Vec<u8>> = [dchunk1, dchunk2]
+        assert daemon_grpc_send_stream_request(dfd, "/history.History/DeleteHistory", dframes.view_of(), 1000i32)
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 200i32)
+        let dres = daemon_grpc_recv_response(dfd, 1000i32)
+        let _ = DaemonNative.fd_close(dfd)
+        assert dres.ok
+        let .Some(drep) = pb_decode_delete_history_reply(dres.payload.view_of()) else { assert false; return }
+        assert drep.deleted == 2u64
+        assert st.index_table.rows == 1u64
+
+        // 4. `/history.History/RebuildHistory` (wipe history.db then rebuild from records.db -> restores surviving ids[0] only!)
+        let wdb = try { open_history_db(cfg.db_path, false)? } catch { _ => { assert false; return } }
+        let _ = try { wdb.exec("DELETE FROM history")? } catch { _ => () }
+        wdb.close()
+
+        let rbfd = DaemonNative.unix_connect(spb, 1000i32)
+        assert rbfd >= 0i32
+        assert daemon_grpc_send_request(rbfd, "/history.History/RebuildHistory", empty_pb[0..0], 1000i32)
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 200i32)
+        let rbres = daemon_grpc_recv_response(rbfd, 1000i32)
+        let _ = DaemonNative.fd_close(rbfd)
+        assert rbres.ok
+        assert st.index_table.rows == 1u64
+        assert st.index_table.id_str(0u64) == ids[0]
+
+        // 5. `/history.History/CompactStore`
+        let cfd = DaemonNative.unix_connect(spb, 1000i32)
+        assert cfd >= 0i32
+        assert daemon_grpc_send_request(cfd, "/history.History/CompactStore", empty_pb[0..0], 1000i32)
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 200i32)
+        let cres = daemon_grpc_recv_response(cfd, 1000i32)
+        let _ = DaemonNative.fd_close(cfd)
+        assert cres.ok
+        let .Some(crep) = pb_decode_compact_store_reply(cres.payload.view_of()) else { assert false; return }
+        assert crep.rewritten == 0u64
+
+        // 6. `/history.History/ImportHistory` (isolated bash histfile inside TempDir)
+        let hist_path = "${base}/bash_hist_import.txt"
+        let _ = try {
+            std.sys.write_text(hist_path, "echo imported_alpha_cmd\necho imported_beta_cmd\n")?
+        } catch { _ => { assert false; return } }
+        let ifd = DaemonNative.unix_connect(spb, 1000i32)
+        assert ifd >= 0i32
+        let ireq = pb_encode_import_history_req(PbImportHistoryRequest {
+            shell: "bash",
+            histfile: .Some(hist_path),
+            fish_history: .None,
+        })
+        assert daemon_grpc_send_request(ifd, "/history.History/ImportHistory", ireq.view_of(), 1000i32)
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 200i32)
+        let ires = daemon_grpc_recv_response(ifd, 1000i32)
+        let _ = DaemonNative.fd_close(ifd)
+        assert ires.ok
+        assert st.index_table.rows == 3u64
+
+        // 7. `/history.History/LoggedIn` (logged_out -> write session -> sync + resets last_sync_ns)
+        let l1fd = DaemonNative.unix_connect(spb, 1000i32)
+        assert l1fd >= 0i32
+        assert daemon_grpc_send_request(l1fd, "/history.History/LoggedIn", empty_pb[0..0], 1000i32)
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 200i32)
+        let l1res = daemon_grpc_recv_response(l1fd, 1000i32)
+        let _ = DaemonNative.fd_close(l1fd)
+        assert l1res.ok
+        let .Some(l1rep) = pb_decode_logged_in_reply(l1res.payload.view_of()) else { assert false; return }
+        assert !l1rep.logged_in && l1rep.status == "logged_out"
+
+        let _ = try { std.sys.write_text(cfg.session_path, "test-session-token-xyz\n")? } catch { _ => () }
+        st.last_sync_ns = 999_999i64
+        let l2fd = DaemonNative.unix_connect(spb, 1000i32)
+        assert l2fd >= 0i32
+        assert daemon_grpc_send_request(l2fd, "/history.History/LoggedIn", empty_pb[0..0], 1000i32)
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 200i32)
+        let l2res = daemon_grpc_recv_response(l2fd, 1000i32)
+        let _ = DaemonNative.fd_close(l2fd)
+        assert l2res.ok
+        let .Some(l2rep) = pb_decode_logged_in_reply(l2res.payload.view_of()) else { assert false; return }
+        assert l2rep.logged_in && l2rep.status == "sync"
+        assert st.last_sync_ns == 0i64
+
+        // 8. `/history.History/RegisterCommandOutput` + `/history.History/GetCommandOutput`
+        let raw_cap = "\x1b[32mLine 0\x1b[0m\nold\rLine 1\nLine 2 token=ghp_1234567890abcdef1234567890abcdef1234\nLine 3\nLine 4\n"
+        let raw_cap_len = raw_cap.len()
+        let rco_fd = DaemonNative.unix_connect(spb, 1000i32)
+        assert rco_fd >= 0i32
+        let rco_req = pb_encode_register_command_output_req(PbRegisterCommandOutputRequest {
+            history_id: ids[0].clone(),
+            capture: .Some(PbCommandCapture {
+                output_start: raw_cap,
+                output_end: .None,
+                meta: .Some(PbCommandCaptureMeta {
+                    output_observed_bytes: raw_cap_len,
+                    terminal_width: 120u64,
+                    terminal_height: 40u64,
+                }),
+            }),
+        })
+        assert daemon_grpc_send_request(rco_fd, "/history.History/RegisterCommandOutput", rco_req.view_of(), 1000i32)
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 200i32)
+        let rco_res = daemon_grpc_recv_response(rco_fd, 1000i32)
+        let _ = DaemonNative.fd_close(rco_fd)
+        assert rco_res.ok
+
+        // Duplicate registration returns ALREADY_EXISTS (6)
+        let rco_dup = DaemonNative.unix_connect(spb, 1000i32)
+        assert rco_dup >= 0i32
+        assert daemon_grpc_send_request(rco_dup, "/history.History/RegisterCommandOutput", rco_req.view_of(), 1000i32)
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 200i32)
+        let rco_dup_res = daemon_grpc_recv_response(rco_dup, 1000i32)
+        let _ = DaemonNative.fd_close(rco_dup)
+        assert !rco_dup_res.ok && rco_dup_res.grpc_status == 6i32
+
+        // GetCommandOutput for missing ID returns NOT_FOUND (5)
+        let gco_miss = DaemonNative.unix_connect(spb, 1000i32)
+        assert gco_miss >= 0i32
+        let gco_miss_req = pb_encode_get_command_output_req(PbGetCommandOutputRequest {
+            id: "11111111111111111111111111111111",
+            line_ranges: [PbPyStyleIdxRange { start: 0i64, end: -1i64 }],
+        })
+        assert daemon_grpc_send_request(gco_miss, "/history.History/GetCommandOutput", gco_miss_req.view_of(), 1000i32)
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 200i32)
+        let gco_miss_res = daemon_grpc_recv_response(gco_miss, 1000i32)
+        let _ = DaemonNative.fd_close(gco_miss)
+        assert !gco_miss_res.ok && gco_miss_res.grpc_status == 5i32
+
+        // GetCommandOutput with inclusive ranges [0, 1] and [-3, -1]
+        let gco_fd = DaemonNative.unix_connect(spb, 1000i32)
+        assert gco_fd >= 0i32
+        let gco_req = pb_encode_get_command_output_req(PbGetCommandOutputRequest {
+            id: ids[0].clone(),
+            line_ranges: [
+                PbPyStyleIdxRange { start: 0i64, end: 1i64 },
+                PbPyStyleIdxRange { start: -3i64, end: -1i64 },
+            ],
+        })
+        assert daemon_grpc_send_request(gco_fd, "/history.History/GetCommandOutput", gco_req.view_of(), 1000i32)
+        assert daemon_step_once(cfg, dcfg, lfd, mut st, 200i32)
+        let gco_res = daemon_grpc_recv_response(gco_fd, 1000i32)
+        let _ = DaemonNative.fd_close(gco_fd)
+        assert gco_res.ok
+        let .Some(gco) = pb_decode_get_command_output_resp(gco_res.payload.view_of()) else { assert false; return }
+        assert gco.total_lines == 5u64
+        assert gco.chunks.len() == 2u64
+        assert gco.chunks[0].line_range.start == 0i64 && gco.chunks[0].line_range.end == 1i64
+        assert gco.chunks[0].content == "Line 0\nLine 1"
+        assert gco.chunks[1].line_range.start == 2i64 && gco.chunks[1].line_range.end == 4i64
+        assert !gco.chunks[1].content.contains("ghp_123456")
+        assert gco.chunks[1].content.contains("[REDACTED]")
+        assert gco.chunks[1].content.contains("Line 4")
+    }
+}
+
+test "w2b daemon_tcp: loopback 127.0.0.1 TCP gRPC + NDJSON + config loading" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative, OpenSslNative, DaemonNative } {
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-w2b-tcp")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+
+        let cfg = Config.default_with_dirs("${base}/cfg", "${base}/data")
+        let _ = try { std.sys.Fs.make_dir_all("${base}/cfg")? } catch { _ => () }
+        let _ = try {
+            std.sys.write_text(
+                "${base}/cfg/config.toml",
+                "[daemon]\nenabled = true\nautostart = true\ntcp_port = 18889\nsystemd_socket = true\n",
+            )?
+        } catch { _ => () }
+        let parsed_dcfg = load_daemon_config(cfg)
+        assert parsed_dcfg.enabled
+        assert parsed_dcfg.autostart
+        assert parsed_dcfg.tcp_port == 18889u64
+        assert parsed_dcfg.use_tcp
+        assert parsed_dcfg.systemd_socket
+
+        // Bind ephemeral loopback TCP port (port 0 -> kernel assigns free port on 127.0.0.1)
+        let tfd = DaemonNative.tcp_listen(0u16, 16i32)
+        assert tfd >= 0i32
+        defer { let _ = DaemonNative.fd_close(tfd) }
+        let bound_port = DaemonNative.sock_local_port(tfd)
+        assert bound_port > 0i32 && bound_port <= 65535i32
+
+        let dcfg = DaemonConfig {
+            enabled: true,
+            autostart: false,
+            sync_frequency: 300i64,
+            socket_path: "",
+            pidfile_path: "${base}/daemon.pid",
+            log_path: "${base}/daemon.log",
+            tcp_port: bound_port.to_u64(),
+            systemd_socket: false,
+            use_tcp: true,
+        }
+        let st = DaemonState.new(1_740_000_000_000_000_000i64, 0i64)
+        let _ = daemon_refresh_index(cfg, mut st)
+
+        // 1. NDJSON status over loopback TCP
+        let c1 = DaemonNative.tcp_connect(bound_port.to_u16(), 1000i32)
+        assert c1 >= 0i32
+        let req1: [u8] = "{\"op\":\"status\"}\n"
+        assert DaemonNative.fd_write_all(c1, req1, 1000i32) == 0i32
+        assert daemon_step_once(cfg, dcfg, tfd, mut st, 200i32)
+        let reply1 = r2c_read_fd_line(c1, 1000i32) ?? ""
+        let _ = DaemonNative.fd_close(c1)
+        assert reply1.contains("\"ok\":true")
+        assert reply1.contains("\"use_tcp\":true")
+        assert reply1.contains("\"tcp_port\":${bound_port}")
+
+        // 2. gRPC Status + StartHistory over loopback TCP
+        let c2 = DaemonNative.tcp_connect(bound_port.to_u16(), 1000i32)
+        assert c2 >= 0i32
+        let empty_pb: [u8; 0] = []
+        assert daemon_grpc_send_request(c2, "/history.History/Status", empty_pb[0..0], 1000i32)
+        assert daemon_step_once(cfg, dcfg, tfd, mut st, 200i32)
+        let gres = daemon_grpc_recv_response(c2, 1000i32)
+        let _ = DaemonNative.fd_close(c2)
+        assert gres.ok
+        let .Some(srep) = pb_decode_status_resp(gres.payload.view_of()) else { assert false; return }
+        assert srep.healthy && srep.version == BATUIN_VERSION
+    }
+}
+
+test "w2b daemon_systemd_autostart: LISTEN_PID/LISTEN_FDS validation and autostart cooldown lock" {
+    provide { std.sys.Host, DaemonNative } {
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-w2b-sysd")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+
+        // Systemd socket activation validation (LISTEN_PID == getpid() && LISTEN_FDS >= 1 => fd 3)
+        let my_pid = DaemonNative.getpid()
+        let pid_str = "${my_pid}"
+        let wrong_pid_str = "${my_pid + 99999i64}"
+        let pid_b: [u8] = pid_str
+        let wrong_b: [u8] = wrong_pid_str
+        let fds1: [u8] = "1"
+        let fds2: [u8] = "2"
+        let fds0: [u8] = "0"
+        let bad: [u8] = "abc"
+        assert DaemonNative.systemd_validate(my_pid, pid_b, fds1) == 3i32
+        assert DaemonNative.systemd_validate(my_pid, pid_b, fds2) == 3i32
+        assert DaemonNative.systemd_validate(my_pid, wrong_b, fds1) == -1i32
+        assert DaemonNative.systemd_validate(my_pid, pid_b, fds0) == -1i32
+        assert DaemonNative.systemd_validate(my_pid, pid_b, bad) == -1i32
+
+        // Autostart lock cooldown prevents concurrent hook fork-bombs
+        let dcfg_off = DaemonConfig {
+            enabled: true,
+            autostart: false,
+            sync_frequency: 300i64,
+            socket_path: "${base}/a.sock",
+            pidfile_path: "${base}/a.pid",
+            log_path: "${base}/a.log",
+        }
+        assert !daemon_should_try_autostart(dcfg_off, 5000i64)
+
+        let dcfg_on = DaemonConfig {
+            enabled: true,
+            autostart: true,
+            sync_frequency: 300i64,
+            socket_path: "${base}/b.sock",
+            pidfile_path: "${base}/b.pid",
+            log_path: "${base}/b.log",
+        }
+        assert daemon_should_try_autostart(dcfg_on, 5000i64)
+        // Second immediate call within 5s cooldown MUST be suppressed
+        assert !daemon_should_try_autostart(dcfg_on, 5000i64)
+        // With 0ms cooldown, lock is immediately re-acquirable
+        assert daemon_should_try_autostart(dcfg_on, 0i64)
+    }
+}
+
+test "w2b daemon_threads_watcher: live incremental transcript capture watcher" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative, DaemonNative } {
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-w2b-twatch")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+
+        let cfg = Config.default_with_dirs("${base}/cfg", "${base}/data")
+        cfg.threads_capture = true
+        let fake_home = "${base}/home"
+        let cc_dir = "${fake_home}/.claude/projects/demo-proj"
+        let _ = try { std.sys.Fs.make_dir_all(cc_dir)? } catch { _ => { assert false; return } }
+
+        let session_file = "${cc_dir}/sess-live-001.jsonl"
+        let line1 = "{\"type\":\"user\",\"uuid\":\"m1\",\"sessionId\":\"sess-live-001\",\"timestamp\":\"2026-04-01T10:00:00Z\",\"cwd\":\"/work/demo\",\"gitBranch\":\"main\",\"message\":{\"role\":\"user\",\"content\":\"fix the daemon watcher\"}}\n"
+        let line2 = "{\"type\":\"assistant\",\"uuid\":\"m2\",\"parentUuid\":\"m1\",\"sessionId\":\"sess-live-001\",\"timestamp\":\"2026-04-01T10:00:05Z\",\"cwd\":\"/work/demo\",\"gitBranch\":\"main\",\"message\":{\"role\":\"assistant\",\"model\":\"claude-opus-4-6\",\"content\":[{\"type\":\"text\",\"text\":\"Watching transcript directories incrementally.\"}]}}\n"
+        let _ = try { std.sys.write_text(session_file, "${line1}${line2}")? } catch { _ => { assert false; return } }
+
+        let st = DaemonState.new(1_740_000_000_000_000_000i64, 0i64)
+
+        // Pass 1: discovers new file and imports both messages
+        let n1 = daemon_watch_threads_once(cfg, mut st, .Some(fake_home.clone()))
+        assert n1 == 2u64
+        assert st.threads_watch_imports == 2u64
+
+        // Pass 2: file unchanged -> zero work / zero new imports
+        let n2 = daemon_watch_threads_once(cfg, mut st, .Some(fake_home.clone()))
+        assert n2 == 0u64
+
+        // Pass 3: append a 3rd message -> size/mtime changes -> incremental import of 1 message
+        let line3 = "{\"type\":\"user\",\"uuid\":\"m3\",\"parentUuid\":\"m2\",\"sessionId\":\"sess-live-001\",\"timestamp\":\"2026-04-01T10:01:00Z\",\"cwd\":\"/work/demo\",\"gitBranch\":\"main\",\"message\":{\"role\":\"user\",\"content\":\"now add tests\"}}\n"
+        let _ = try { std.sys.write_text(session_file, "${line1}${line2}${line3}")? } catch { _ => { assert false; return } }
+        let n3 = daemon_watch_threads_once(cfg, mut st, .Some(fake_home.clone()))
+        assert n3 == 1u64
+        assert st.threads_watch_imports == 3u64
+
+        // Disabled config skips watching completely
+        cfg.threads_capture = false
+        let n4 = daemon_watch_threads_once(cfg, mut st, .Some(fake_home))
+        assert n4 == 0u64
+    }
+}
+
+test "w2b vt100_screen: CR progress bars, CSI cursor/erase/scroll, UTF-8, alt-screen, OSC, and bounded scrollback" {
+    provide { std.sys.Host } {
+        // 1. Carriage-return progress bar overwrite + SGR stripping
+        let s1 = Vt100Screen.new()
+        s1.feed_str("\x1b[33mDownloading 10%\x1b[0m\r\x1b[33mDownloading 50%\x1b[0m\r\x1b[32mDownloading 100%\x1b[0m\nAll done\n")
+        assert s1.to_clean_text() == "Downloading 100%\nAll done"
+
+        // 2. CSI cursor movement (H/f/A/B/C/D/G) + Erase in Line (K) + Erase in Display (J) + Insert/Delete (@/P)
+        let s2 = Vt100Screen.with_size(6u64, 20u64, 64u64)
+        s2.feed_str("hello world\x1b[1;7HBLOOD\x1b[K")
+        assert s2.line_text(0u64) == "hello BLOOD"
+        s2.feed_str("\x1b[2;1Habcdef\x1b[2;3H\x1b[2P") // delete 2 chars at col 3 ('c','d') -> "abef"
+        assert s2.line_text(1u64) == "abef"
+        s2.feed_str("\x1b[2;3H\x1b[2@XY") // insert 2 spaces and write XY -> "abXYef"
+        assert s2.line_text(1u64) == "abXYef"
+        s2.feed_str("\x1b[1;1H\x1b[2J\x1b[1;1Hfresh")
+        assert s2.to_clean_text() == "fresh"
+
+        // 3. Tab stops (\t), backspace (\x08), line wrap, and resize
+        let s3 = Vt100Screen.with_size(4u64, 10u64, 64u64)
+        s3.feed_str("a\tb\n1234567890XYZ\nfoo\x08\x08ar")
+        assert s3.line_text(0u64) == "a       b"
+        assert s3.line_text(1u64) == "1234567890"
+        assert s3.line_text(2u64) == "XYZ"
+        assert s3.line_text(3u64) == "far"
+        s3.resize(6u64, 12u64)
+        assert s3.rows == 6u64 && s3.cols == 12u64
+        assert s3.line_text(0u64) == "a       b"
+
+        // 4. Bounded scrollback ring buffer (never grows unbounded)
+        let s4 = Vt100Screen.with_size(2u64, 20u64, 3u64)
+        for i in 0u64..10u64 {
+            s4.feed_str("line-${i}\n")
+        }
+        assert s4.scrollback_len() == 3u64
+        let txt4 = s4.to_clean_text()
+        assert !txt4.contains("line-0")
+        assert !txt4.contains("line-5")
+        assert txt4.contains("line-8")
+        assert txt4.contains("line-9")
+
+        // 5. Streaming multi-byte UTF-8 split byte-by-byte (Korean + emoji)
+        let s5 = Vt100Screen.with_size(4u64, 40u64, 64u64)
+        let utf8_msg = "안녕 🚀 바투인"
+        let utf8_bytes: [u8] = utf8_msg
+        for bi in 0u64..utf8_bytes.len() {
+            s5.feed(utf8_bytes[bi..(bi + 1u64)])
+        }
+        assert s5.to_clean_text() == utf8_msg
+
+        // 6. Alternate screen suppression (?1049h/l, ?47h/l, ?1047h/l) + OSC (BEL and ST) stripping
+        let s6 = Vt100Screen.with_size(10u64, 80u64, 64u64)
+        s6.feed_str("\x1b]0;Window Title\x07\x1b]8;;https://example.com\x1b\\before-tui\x1b]8;;\x1b\\\n")
+        s6.feed_str("\x1b[?1049hFULLSCREEN VIM NOISE\x1b[2;1HMORE TUI GARBAGE\x1b[?1049l")
+        s6.feed_str("after-tui\n")
+        s6.feed_str("\x1b[?47hALT47 NOISE\x1b[?47l")
+        s6.feed_str("final-line")
+        assert !s6.in_alternate_screen()
+        let txt6 = s6.to_clean_text()
+        assert txt6 == "before-tui\nafter-tui\nfinal-line"
+        assert !txt6.contains("VIM NOISE")
+        assert !txt6.contains("ALT47")
+        assert !txt6.contains("Window Title")
+
+        // Unclosed alt-screen leaves main screen intact and sets in_alternate_screen()
+        let s6b = Vt100Screen.with_size(6u64, 40u64, 64u64)
+        s6b.feed_str("kept-before\n\x1b[?1047hUNCLOSED TUI")
+        assert s6b.in_alternate_screen()
+        assert s6b.to_clean_text() == "kept-before"
+
+        // 7. End-to-end clean_output_for_storage + OscStreamParser integration with secret redaction
+        let cfg = Config.default_with_dirs("/tmp/batuin-vt-cfg", "/tmp/batuin-vt-data")
+        cfg.secrets_filter = true
+        let dirty = "\x1b]0;build\x07step 1\rstep 2\n\x1b[?1049hTUI FRAME\x1b[?1049lkey=ghp_1234567890abcdef1234567890abcdef1234\n"
+        let cleaned = clean_output_for_storage(cfg, dirty)
+        assert cleaned.contains("step 2")
+        assert !cleaned.contains("step 1")
+        assert !cleaned.contains("TUI FRAME")
+        assert !cleaned.contains("ghp_123456")
+        assert cleaned.contains("[REDACTED]")
+
+        let parser = OscStreamParser.with_size(24u64, 80u64)
+        let stream_txt = "\x1b]18188735;C;hid_vt_1;cargo build\x07\x1b[32m0%\r100% ok\x1b[0m\n\x1b[?1049hTUI\x1b[?1049lready\n\x1b]18188735;D;hid_vt_1;0\x07"
+        let stream_b: [u8] = stream_txt
+        let cmds = parser.feed(stream_b)
+        assert cmds.len() == 1u64
+        assert cmds[0].history_id == "hid_vt_1"
+        assert cmds[0].command == "cargo build"
+        assert cmds[0].exit_code == 0i64
+        assert cmds[0].output == "100% ok\nready"
+    }
+}

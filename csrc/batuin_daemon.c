@@ -15,8 +15,11 @@
 #  endif
 #endif
 
+#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
 #include <sodium.h>
@@ -144,6 +147,138 @@ int64_t batuin_daemon_getpid(void) {
 
 int64_t batuin_daemon_getuid(void) {
     return (int64_t)getuid();
+}
+
+int64_t batuin_daemon_now_ns(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+/*
+ * Standard sd_listen_fds validation helper: returns SD_LISTEN_FDS_START (3)
+ * when listen_pid == expected_pid and listen_fds >= 1, else -1.
+ */
+int32_t batuin_daemon_systemd_validate(
+    int64_t expected_pid,
+    const uint8_t *listen_pid,
+    size_t listen_pid_len,
+    const uint8_t *listen_fds,
+    size_t listen_fds_len
+) {
+    if (expected_pid <= 0) return -1;
+    if (!listen_pid || listen_pid_len == 0 || !listen_fds || listen_fds_len == 0) return -1;
+
+    char *cpid = dup_cstr(listen_pid, listen_pid_len);
+    char *cfds = dup_cstr(listen_fds, listen_fds_len);
+    if (!cpid || !cfds) {
+        free(cpid);
+        free(cfds);
+        return -1;
+    }
+
+    char *endp1 = NULL;
+    long long parsed_pid = strtoll(cpid, &endp1, 10);
+    int pid_ok = (endp1 != cpid && *endp1 == '\0' && parsed_pid == (long long)expected_pid);
+
+    char *endp2 = NULL;
+    long long parsed_fds = strtoll(cfds, &endp2, 10);
+    int fds_ok = (endp2 != cfds && *endp2 == '\0' && parsed_fds >= 1);
+
+    free(cpid);
+    free(cfds);
+    return (pid_ok && fds_ok) ? 3 : -1;
+}
+
+/*
+ * Systemd socket activation (sd_listen_fds protocol):
+ * checks LISTEN_PID == getpid() and LISTEN_FDS >= 1, verifies fd 3 is open,
+ * sets FD_CLOEXEC and O_NONBLOCK on fd 3, and returns 3 (or -1 if not present).
+ */
+int32_t batuin_daemon_systemd_listen_fd(void) {
+    const char *env_pid = getenv("LISTEN_PID");
+    const char *env_fds = getenv("LISTEN_FDS");
+    if (!env_pid || !env_fds) return -1;
+
+    int32_t fd = batuin_daemon_systemd_validate(
+        (int64_t)getpid(),
+        (const uint8_t *)env_pid,
+        strlen(env_pid),
+        (const uint8_t *)env_fds,
+        strlen(env_fds)
+    );
+    if (fd < 0) return -1;
+
+    int fd_flags = fcntl(fd, F_GETFD, 0);
+    if (fd_flags < 0) return -1;
+    (void)fcntl(fd, F_SETFD, fd_flags | FD_CLOEXEC);
+
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) {
+        (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+    }
+    return fd;
+}
+
+/*
+ * Cross-process autostart cooldown guard using an advisory fcntl lock + timestamp file.
+ * Returns:
+ *   1 = caller won the lock and cooldown elapsed (safe to spawn daemon)
+ *   0 = another process holds the lock or cooldown has not elapsed (skip spawn)
+ *  -1 = invalid path or I/O error
+ */
+int32_t batuin_daemon_try_autostart_lock(
+    const uint8_t *lock_path,
+    size_t lock_len,
+    int64_t cooldown_ms
+) {
+    if (!lock_path || lock_len == 0) return -1;
+    char *cpath = dup_cstr(lock_path, lock_len);
+    if (!cpath) return -1;
+    ensure_parent_dirs(cpath);
+
+    int fd = open(cpath, O_RDWR | O_CREAT, 0600);
+    free(cpath);
+    if (fd < 0) return -1;
+    set_cloexec(fd);
+
+    struct flock fl;
+    memset(&fl, 0, sizeof(fl));
+    fl.l_type = F_WRLCK;
+    fl.l_whence = SEEK_SET;
+    fl.l_start = 0;
+    fl.l_len = 0;
+    if (fcntl(fd, F_SETLK, &fl) != 0) {
+        close(fd);
+        return 0;
+    }
+
+    int64_t now_ms = batuin_daemon_now_ns() / 1000000LL;
+    char buf[64];
+    ssize_t n = pread(fd, buf, sizeof(buf) - 1, 0);
+    if (n > 0 && cooldown_ms > 0) {
+        buf[n] = '\0';
+        char *endp = NULL;
+        long long prev_ms = strtoll(buf, &endp, 10);
+        if (endp != buf && prev_ms > 0 && (now_ms - (int64_t)prev_ms) >= 0 && (now_ms - (int64_t)prev_ms) < cooldown_ms) {
+            fl.l_type = F_UNLCK;
+            (void)fcntl(fd, F_SETLK, &fl);
+            close(fd);
+            return 0;
+        }
+    }
+
+    int wn = snprintf(buf, sizeof(buf), "%lld\n", (long long)now_ms);
+    if (wn > 0) {
+        if (ftruncate(fd, 0) == 0) {
+            ssize_t wrc = pwrite(fd, buf, (size_t)wn, 0);
+            (void)wrc;
+        }
+    }
+    fl.l_type = F_UNLCK;
+    (void)fcntl(fd, F_SETLK, &fl);
+    close(fd);
+    return 1;
 }
 
 int32_t batuin_daemon_pid_alive(int64_t pid) {
@@ -619,6 +754,108 @@ int32_t batuin_daemon_unix_connect(const uint8_t *path, size_t path_len, int32_t
     if (crc != 0) {
         close(fd);
         return -cerr;
+    }
+    return (int32_t)fd;
+}
+
+/* ---------- Loopback-Only TCP Server & Client (daemon.tcp_port) ---------- */
+
+int32_t batuin_daemon_tcp_listen(uint16_t port, int32_t backlog) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -errno;
+    set_cloexec(fd);
+
+    int one = 1;
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); /* 127.0.0.1 only for security */
+    addr.sin_port = htons(port);
+
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        int e = errno;
+        close(fd);
+        return -e;
+    }
+
+    int bl = backlog > 0 ? backlog : 32;
+    if (listen(fd, bl) != 0) {
+        int e = errno;
+        close(fd);
+        return -e;
+    }
+    return (int32_t)fd;
+}
+
+int32_t batuin_daemon_sock_local_port(int32_t fd) {
+    if (fd < 0) return -EINVAL;
+    struct sockaddr_in addr;
+    socklen_t alen = sizeof(addr);
+    memset(&addr, 0, sizeof(addr));
+    if (getsockname(fd, (struct sockaddr *)&addr, &alen) != 0) {
+        return -errno;
+    }
+    if (addr.sin_family != AF_INET) return -EAFNOSUPPORT;
+    return (int32_t)ntohs(addr.sin_port);
+}
+
+int32_t batuin_daemon_tcp_connect(uint16_t port, int32_t timeout_ms) {
+    if (port == 0) return -EINVAL;
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -errno;
+    set_cloexec(fd);
+
+    int one = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+
+    int fl = fcntl(fd, F_GETFL, 0);
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); /* 127.0.0.1 only */
+    addr.sin_port = htons(port);
+
+    int crc = connect(fd, (struct sockaddr *)&addr, sizeof(addr));
+    if (crc != 0) {
+        if (errno != EINPROGRESS) {
+            int e = errno;
+            close(fd);
+            return -e;
+        }
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        int eff_timeout = timeout_ms > 0 ? timeout_ms : 1000;
+        int prc = poll(&pfd, 1, eff_timeout);
+        if (prc <= 0) {
+            int e = (prc == 0) ? ETIMEDOUT : errno;
+            close(fd);
+            return -e;
+        }
+        int so_err = 0;
+        socklen_t slen = sizeof(so_err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) != 0 || so_err != 0) {
+            int e = so_err != 0 ? so_err : errno;
+            close(fd);
+            return -e;
+        }
+    }
+
+    if (fl >= 0) (void)fcntl(fd, F_SETFL, fl & ~O_NONBLOCK);
+    if (timeout_ms > 0) {
+        struct timeval tv;
+        tv.tv_sec = timeout_ms / 1000;
+        tv.tv_usec = (timeout_ms % 1000) * 1000;
+        (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     }
     return (int32_t)fd;
 }

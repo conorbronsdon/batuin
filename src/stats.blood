@@ -71,99 +71,379 @@ priv fn parse_month_name(s: str) -> Option<i64> {
     .None
 }
 
+priv fn parse_weekday_name(s: str) -> Option<i64> {
+    if s == "sunday" || s == "sun" { return .Some(0i64) }
+    if s == "monday" || s == "mon" { return .Some(1i64) }
+    if s == "tuesday" || s == "tue" || s == "tues" { return .Some(2i64) }
+    if s == "wednesday" || s == "wed" || s == "weds" { return .Some(3i64) }
+    if s == "thursday" || s == "thu" || s == "thur" || s == "thurs" { return .Some(4i64) }
+    if s == "friday" || s == "fri" { return .Some(5i64) }
+    if s == "saturday" || s == "sat" { return .Some(6i64) }
+    .None
+}
+
 priv fn parse_i64_opt_stats(s: str) -> Option<i64> {
     try { .Some(std.num.parse_i64(s)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
 }
 
-/// Parses a human period specification for `batuin stats [PERIOD...]` into `(after_ns, before_ns)`
-/// where `after_ns` is exclusive lower bound (or inclusive -1ns) and `before_ns` is upper bound.
-/// Supports: `today`, `yesterday`, `this week`, `last week`, `this month`, `last month`,
-/// `this year`, `last year`, `last N days/weeks/hours`, `YYYY-MM-DD`, `YYYY-MM`, `YYYY`,
-/// month names, and relative expressions (`7d`, `24h`, `2w`).
-pub fn parse_stats_period(period: str, now_ns: i64, tz_offset_secs: i64) -> (Option<i64>, Option<i64>) {
-    let raw = ascii_to_lower_str(period.trim())
+priv fn stats_is_leap_year(yr: i64) -> bool {
+    (yr % 4i64 == 0i64 && yr % 100i64 != 0i64) || (yr % 400i64 == 0i64)
+}
+
+priv fn stats_days_in_month(yr: i64, mo: i64) -> i64 {
+    if mo == 1i64 || mo == 3i64 || mo == 5i64 || mo == 7i64 || mo == 8i64 || mo == 10i64 || mo == 12i64 {
+        return 31i64
+    }
+    if mo == 4i64 || mo == 6i64 || mo == 9i64 || mo == 11i64 {
+        return 30i64
+    }
+    if mo == 2i64 {
+        return if stats_is_leap_year(yr) { 29i64 } else { 28i64 }
+    }
+    0i64
+}
+
+priv fn stats_normalize_spaces(s: str) -> str {
+    let lower = ascii_to_lower_str(s.trim())
+    let b: [u8] = lower
+    let out = std.bytes.Bytes.with_capacity(b.len())
+    let prev_ws = false
+    for i in 0u64..b.len() {
+        let c = b[i]
+        let ws = c == ' ' || c == '\t' || c == '\r' || c == '\n'
+        if ws {
+            if !prev_ws && out.len() > 0u64 {
+                out.push_byte(' ')
+            }
+            prev_ws = true
+        } else {
+            out.push_byte(c)
+            prev_ws = false
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => lower }
+}
+
+priv fn parse_ordinal_day(tok: str) -> Option<i64> {
+    let t = tok.trim().clone()
+    while t.ends_with(",") { t = t[0..(t.len() - 1u64)].trim().clone() }
+    if t.len() >= 3u64 {
+        let suf = t[(t.len() - 2u64)..t.len()]
+        if suf == "st" || suf == "nd" || suf == "rd" || suf == "th" {
+            t = t[0..(t.len() - 2u64)].clone()
+        }
+    }
+    let d_opt = parse_i64_opt_stats(t)
+    if d_opt is .Some(d) {
+        if d >= 1i64 && d <= 31i64 { return .Some(d) }
+    }
+    .None
+}
+
+priv fn parse_rel_count(tok: str) -> Option<i64> {
+    if tok == "a" || tok == "an" || tok == "one" { return .Some(1i64) }
+    parse_i64_opt_stats(tok)
+}
+
+priv fn subtract_calendar_months(yr: i64, mo: i64, da: i64, n_months: i64) -> (i64, i64, i64) {
+    let total_m = yr * 12i64 + (mo - 1i64) - n_months
+    let ny = if total_m >= 0i64 { total_m / 12i64 } else { (total_m - 11i64) / 12i64 }
+    let nm = total_m - ny * 12i64 + 1i64
+    let max_d = stats_days_in_month(ny, nm)
+    let nd = if da > max_d { max_d } else { da }
+    (ny, nm, nd)
+}
+
+priv fn compute_relative_offset_start_secs(
+    n: i64,
+    unit: str,
+    now_s: i64,
+    tz_offset_secs: i64,
+    cy: i64,
+    cm: i64,
+    cd: i64,
+    local_time_of_day_s: i64,
+) -> Option<i64> {
+    if n < 0i64 { return .None }
+    if unit == "s" || unit == "sec" || unit == "secs" || unit == "second" || unit == "seconds" {
+        return .Some(now_s - n)
+    }
+    if unit == "m" || unit == "min" || unit == "mins" || unit == "minute" || unit == "minutes" {
+        return .Some(now_s - n * 60i64)
+    }
+    if unit == "h" || unit == "hr" || unit == "hrs" || unit == "hour" || unit == "hours" {
+        return .Some(now_s - n * 3600i64)
+    }
+    if unit == "d" || unit == "day" || unit == "days" {
+        return .Some(now_s - n * 86400i64)
+    }
+    if unit == "w" || unit == "wk" || unit == "wks" || unit == "week" || unit == "weeks" {
+        return .Some(now_s - n * 604800i64)
+    }
+    if unit == "mo" || unit == "mos" || unit == "month" || unit == "months" {
+        let (ny, nm, nd) = subtract_calendar_months(cy, cm, cd, n)
+        let base_utc = civil_date_to_epoch_secs(ny, nm, nd) - tz_offset_secs + local_time_of_day_s
+        return .Some(base_utc)
+    }
+    if unit == "y" || unit == "yr" || unit == "yrs" || unit == "year" || unit == "years" {
+        let ny = cy - n
+        let max_d = stats_days_in_month(ny, cm)
+        let nd = if cd > max_d { max_d } else { cd }
+        let base_utc = civil_date_to_epoch_secs(ny, cm, nd) - tz_offset_secs + local_time_of_day_s
+        return .Some(base_utc)
+    }
+    .None
+}
+
+priv fn parse_slash_or_dot_date(raw: str, cy: i64, cm: i64, cd: i64, tz_offset_secs: i64, dialect: str) -> Option<(i64, i64)> {
+    let sep = if raw.contains("/") { "/" } else if raw.contains(".") { "." } else { return .None }
+    let parts = raw.split(sep)
+    if parts.len() != 2u64 && parts.len() != 3u64 { return .None }
+    let .Some(p0) = parse_i64_opt_stats(parts[0]) else { return .None }
+    let .Some(p1) = parse_i64_opt_stats(parts[1]) else { return .None }
+
+    let is_uk = ascii_to_lower_str(dialect.trim()) == "uk" || sep == "."
+    let yr = cy
+    if parts.len() == 3u64 {
+        let .Some(yraw) = parse_i64_opt_stats(parts[2]) else { return .None }
+        if parts[2].len() == 2u64 {
+            yr = 2000i64 + yraw
+        } else if yraw >= 1970i64 && yraw <= 2999i64 {
+            yr = yraw
+        } else {
+            return .None
+        }
+    }
+    let mo = if is_uk { p1 } else { p0 }
+    let da = if is_uk { p0 } else { p1 }
+    if mo < 1i64 || mo > 12i64 { return .None }
+    let max_d = stats_days_in_month(yr, mo)
+    if da < 1i64 || da > max_d { return .None }
+    if parts.len() == 2u64 {
+        if mo > cm || (mo == cm && da > cd) {
+            yr = cy - 1i64
+        }
+    }
+    let start_u = civil_date_to_epoch_secs(yr, mo, da) - tz_offset_secs
+    let ns: i64 = 1_000_000_000i64
+    .Some((start_u * ns, (start_u + 86400i64) * ns))
+}
+
+priv fn is_relative_ago_spec(norm: str) -> bool {
+    norm.ends_with(" ago")
+}
+
+/// Parses natural-language dates, calendar spans, slash dates (honoring `dialect` `"us"` vs `"uk"`),
+/// relative offsets, named weekdays/months, and ranges (`"from <start> to <end>"`, `"since <start>"`)
+/// into an inclusive-start, exclusive-end nanosecond interval `[start_ns, end_ns)`.
+pub fn parse_natural_date_range(spec: str, now_ns: i64, tz_offset_secs: i64, dialect: str) -> Option<(i64, i64)> {
+    let raw = stats_normalize_spaces(spec)
     if raw.len() == 0u64 || raw == "all" {
-        return (.None, .None)
+        return .None
     }
 
-    let now_s = now_ns / 1_000_000_000i64
-    let local_s = now_s + tz_offset_secs
-    let (cy, cm, cd, _ch, cwd) = epoch_secs_to_civil(local_s)
-    let today_start_utc = civil_date_to_epoch_secs(cy, cm, cd) - tz_offset_secs
     let ns: i64 = 1_000_000_000i64
+    let now_s = now_ns / ns
+    let local_s = now_s + tz_offset_secs
+    let (cy, cm, cd, ch, cwd) = epoch_secs_to_civil(local_s)
+    let today_start_utc = civil_date_to_epoch_secs(cy, cm, cd) - tz_offset_secs
+    let local_tod = local_s - (civil_date_to_epoch_secs(cy, cm, cd))
 
-    if raw == "today" {
-        return (.Some(today_start_utc * ns - 1i64), .Some((today_start_utc + 86400i64) * ns))
+    // Ranges: "from <start> to <end>"
+    if raw.starts_with("from ") {
+        let rest = raw[5..raw.len()].trim()
+        let to_pos_opt: Option<u64> = try { .Some(rest.find(" to ")?) } catch { std.NotFound { .. } => .None }
+        if to_pos_opt is .Some(tp) {
+            let lhs = rest[0..tp].trim()
+            let rhs = rest[(tp + 4u64)..rest.len()].trim()
+            if parse_natural_date_range(lhs, now_ns, tz_offset_secs, dialect) is .Some((s_start, _)) {
+                if parse_natural_date_range(rhs, now_ns, tz_offset_secs, dialect) is .Some((e_start, e_end)) {
+                    let end_bound = if is_relative_ago_spec(rhs) { e_start } else { e_end }
+                    if end_bound >= s_start {
+                        return .Some((s_start, end_bound))
+                    }
+                    return .Some((end_bound, s_start))
+                }
+            }
+            return .None
+        }
+    }
+
+    // Ranges: "since <start>"
+    if raw.starts_with("since ") {
+        let rest = raw[6..raw.len()].trim()
+        if parse_natural_date_range(rest, now_ns, tz_offset_secs, dialect) is .Some((s_start, _)) {
+            return .Some((s_start, now_ns + 1i64))
+        }
+        return .None
+    }
+
+    // Named instants and calendar periods
+    if raw == "now" {
+        return .Some((now_ns, now_ns + 1i64))
+    }
+    if raw == "today" || raw == "day" {
+        return .Some((today_start_utc * ns, (today_start_utc + 86400i64) * ns))
     }
     if raw == "yesterday" {
         let ystart = today_start_utc - 86400i64
-        return (.Some(ystart * ns - 1i64), .Some(today_start_utc * ns))
+        return .Some((ystart * ns, today_start_utc * ns))
+    }
+    if raw == "this hour" || raw == "hour" {
+        let hstart = today_start_utc + ch * 3600i64
+        return .Some((hstart * ns, (hstart + 3600i64) * ns))
+    }
+    if raw == "last hour" {
+        return .Some(((now_s - 3600i64) * ns, now_ns + 1i64))
     }
     if raw == "this week" || raw == "week" {
         // Week starting Monday (cwd: 0=Sun -> 6 days back, 1=Mon -> 0 days back)
         let days_since_mon = if cwd == 0i64 { 6i64 } else { cwd - 1i64 }
         let wstart = today_start_utc - days_since_mon * 86400i64
-        return (.Some(wstart * ns - 1i64), .Some((today_start_utc + 86400i64) * ns))
+        return .Some((wstart * ns, (wstart + 7i64 * 86400i64) * ns))
     }
     if raw == "last week" {
         let days_since_mon = if cwd == 0i64 { 6i64 } else { cwd - 1i64 }
         let this_wstart = today_start_utc - days_since_mon * 86400i64
         let prev_wstart = this_wstart - 7i64 * 86400i64
-        return (.Some(prev_wstart * ns - 1i64), .Some(this_wstart * ns))
+        return .Some((prev_wstart * ns, this_wstart * ns))
     }
     if raw == "this month" || raw == "month" {
         let mstart = civil_date_to_epoch_secs(cy, cm, 1i64) - tz_offset_secs
         let ny = if cm == 12i64 { cy + 1i64 } else { cy }
         let nm = if cm == 12i64 { 1i64 } else { cm + 1i64 }
         let mend = civil_date_to_epoch_secs(ny, nm, 1i64) - tz_offset_secs
-        return (.Some(mstart * ns - 1i64), .Some(mend * ns))
+        return .Some((mstart * ns, mend * ns))
     }
     if raw == "last month" {
         let py = if cm == 1i64 { cy - 1i64 } else { cy }
         let pm = if cm == 1i64 { 12i64 } else { cm - 1i64 }
         let pstart = civil_date_to_epoch_secs(py, pm, 1i64) - tz_offset_secs
         let pend = civil_date_to_epoch_secs(cy, cm, 1i64) - tz_offset_secs
-        return (.Some(pstart * ns - 1i64), .Some(pend * ns))
+        return .Some((pstart * ns, pend * ns))
     }
     if raw == "this year" || raw == "year" {
         let ystart = civil_date_to_epoch_secs(cy, 1i64, 1i64) - tz_offset_secs
         let yend = civil_date_to_epoch_secs(cy + 1i64, 1i64, 1i64) - tz_offset_secs
-        return (.Some(ystart * ns - 1i64), .Some(yend * ns))
+        return .Some((ystart * ns, yend * ns))
     }
     if raw == "last year" {
         let ystart = civil_date_to_epoch_secs(cy - 1i64, 1i64, 1i64) - tz_offset_secs
         let yend = civil_date_to_epoch_secs(cy, 1i64, 1i64) - tz_offset_secs
-        return (.Some(ystart * ns - 1i64), .Some(yend * ns))
+        return .Some((ystart * ns, yend * ns))
     }
 
-    // Month name (e.g. "january", "dec")
+    // Relative "<N|a|an> <unit> ago"
+    if raw.ends_with(" ago") {
+        let body = raw[0..(raw.len() - 4u64)].trim()
+        let parts = body.split(" ")
+        if parts.len() == 2u64 {
+            if parse_rel_count(parts[0]) is .Some(n) {
+                if compute_relative_offset_start_secs(n, parts[1], now_s, tz_offset_secs, cy, cm, cd, local_tod) is .Some(start_s) {
+                    return .Some((start_s * ns, now_ns + 1i64))
+                }
+            }
+        }
+    }
+
+    // "last <weekday>" / "last <month>" / "last <N> <unit>"
+    if raw.starts_with("last ") {
+        let rest = raw[5..raw.len()].trim()
+        if parse_weekday_name(rest) is .Some(target_wd) {
+            let diff = (cwd - target_wd + 7i64) % 7i64
+            if diff == 0i64 { diff = 7i64 }
+            let dstart = today_start_utc - diff * 86400i64
+            return .Some((dstart * ns, (dstart + 86400i64) * ns))
+        }
+        if parse_month_name(rest) is .Some(mo) {
+            let yr = if mo >= cm { cy - 1i64 } else { cy }
+            let mstart = civil_date_to_epoch_secs(yr, mo, 1i64) - tz_offset_secs
+            let ny = if mo == 12i64 { yr + 1i64 } else { yr }
+            let nm = if mo == 12i64 { 1i64 } else { mo + 1i64 }
+            let mend = civil_date_to_epoch_secs(ny, nm, 1i64) - tz_offset_secs
+            return .Some((mstart * ns, mend * ns))
+        }
+        let parts = rest.split(" ")
+        if parts.len() >= 2u64 {
+            if parse_rel_count(parts[0]) is .Some(n) {
+                if compute_relative_offset_start_secs(n, parts[1], now_s, tz_offset_secs, cy, cm, cd, local_tod) is .Some(start_s) {
+                    return .Some((start_s * ns, now_ns + 1i64))
+                }
+            }
+        }
+    }
+
+    // "this <weekday>" or bare "<weekday>"
+    let wd_check = if raw.starts_with("this ") { raw[5..raw.len()].trim() } else { raw }
+    if parse_weekday_name(wd_check) is .Some(target_wd) {
+        let diff = (cwd - target_wd + 7i64) % 7i64
+        let dstart = today_start_utc - diff * 86400i64
+        return .Some((dstart * ns, (dstart + 86400i64) * ns))
+    }
+
+    // Named month: bare "january", "march 2025", "march 15", "march 15 2025", "15 march", "15 march 2025"
     if parse_month_name(raw) is .Some(mo) {
         let yr = if mo > cm { cy - 1i64 } else { cy }
         let mstart = civil_date_to_epoch_secs(yr, mo, 1i64) - tz_offset_secs
         let ny = if mo == 12i64 { yr + 1i64 } else { yr }
         let nm = if mo == 12i64 { 1i64 } else { mo + 1i64 }
         let mend = civil_date_to_epoch_secs(ny, nm, 1i64) - tz_offset_secs
-        return (.Some(mstart * ns - 1i64), .Some(mend * ns))
+        return .Some((mstart * ns, mend * ns))
     }
-
-    // "last N days/weeks/months/hours"
-    if raw.starts_with("last ") {
-        let rest = raw[5..raw.len()].trim()
-        let parts = rest.split(" ")
-        if parts.len() >= 2u64 {
-            if parse_i64_opt_stats(parts[0]) is .Some(n) {
-                let unit = parts[1]
-                let secs: i64 = if unit.starts_with("day") { n * 86400i64 }
-                    else if unit.starts_with("week") { n * 604800i64 }
-                    else if unit.starts_with("hour") { n * 3600i64 }
-                    else if unit.starts_with("month") { n * 30i64 * 86400i64 }
-                    else if unit.starts_with("year") { n * 365i64 * 86400i64 }
-                    else { 0i64 }
-                if secs > 0i64 {
-                    return (.Some((now_s - secs) * ns - 1i64), .Some(now_ns + 1i64))
+    let mparts = raw.split(" ")
+    if mparts.len() == 2u64 || mparts.len() == 3u64 {
+        // "<month> <day|year> [year]"
+        if parse_month_name(mparts[0]) is .Some(mo) {
+            if mparts.len() == 2u64 {
+                // Distinguish "<month> <4-digit-year>" from "<month> <day>"
+                if mparts[1].len() == 4u64 {
+                    if parse_i64_opt_stats(mparts[1]) is .Some(yr) && yr >= 1970i64 && yr <= 2999i64 {
+                        let mstart = civil_date_to_epoch_secs(yr, mo, 1i64) - tz_offset_secs
+                        let ny = if mo == 12i64 { yr + 1i64 } else { yr }
+                        let nm = if mo == 12i64 { 1i64 } else { mo + 1i64 }
+                        let mend = civil_date_to_epoch_secs(ny, nm, 1i64) - tz_offset_secs
+                        return .Some((mstart * ns, mend * ns))
+                    }
+                }
+                if parse_ordinal_day(mparts[1]) is .Some(da) {
+                    let yr = if mo > cm || (mo == cm && da > cd) { cy - 1i64 } else { cy }
+                    if da <= stats_days_in_month(yr, mo) {
+                        let dstart = civil_date_to_epoch_secs(yr, mo, da) - tz_offset_secs
+                        return .Some((dstart * ns, (dstart + 86400i64) * ns))
+                    }
+                }
+            } else if parse_ordinal_day(mparts[1]) is .Some(da) {
+                if parse_i64_opt_stats(mparts[2]) is .Some(yr) && yr >= 1970i64 && yr <= 2999i64 {
+                    if da <= stats_days_in_month(yr, mo) {
+                        let dstart = civil_date_to_epoch_secs(yr, mo, da) - tz_offset_secs
+                        return .Some((dstart * ns, (dstart + 86400i64) * ns))
+                    }
                 }
             }
         }
+        // "<day> <month> [year]"
+        if parse_ordinal_day(mparts[0]) is .Some(da) {
+            let mtok = mparts[1].clone()
+            while mtok.ends_with(",") { mtok = mtok[0..(mtok.len() - 1u64)].trim().clone() }
+            if parse_month_name(mtok) is .Some(mo) {
+                let yr = if mparts.len() == 3u64 {
+                    parse_i64_opt_stats(mparts[2]) ?? -1i64
+                } else if mo > cm || (mo == cm && da > cd) {
+                    cy - 1i64
+                } else {
+                    cy
+                }
+                if yr >= 1970i64 && yr <= 2999i64 && da <= stats_days_in_month(yr, mo) {
+                    let dstart = civil_date_to_epoch_secs(yr, mo, da) - tz_offset_secs
+                    return .Some((dstart * ns, (dstart + 86400i64) * ns))
+                }
+            }
+        }
+    }
+
+    // Slash / dot dates honoring dialect ("us": MM/DD/YYYY, "uk": DD/MM/YYYY)
+    if parse_slash_or_dot_date(raw, cy, cm, cd, tz_offset_secs, dialect) is .Some(pair) {
+        return .Some(pair)
     }
 
     // Exact YYYY-MM-DD (single calendar day)
@@ -172,8 +452,10 @@ pub fn parse_stats_period(period: str, now_ns: i64, tz_offset_secs: i64) -> (Opt
         let m_opt = parse_i64_opt_stats(raw[5..7])
         let d_opt = parse_i64_opt_stats(raw[8..10])
         if y_opt is .Some(yr) && m_opt is .Some(mo) && d_opt is .Some(da) {
-            let start_u = civil_date_to_epoch_secs(yr, mo, da) - tz_offset_secs
-            return (.Some(start_u * ns - 1i64), .Some((start_u + 86400i64) * ns))
+            if mo >= 1i64 && mo <= 12i64 && da >= 1i64 && da <= stats_days_in_month(yr, mo) {
+                let start_u = civil_date_to_epoch_secs(yr, mo, da) - tz_offset_secs
+                return .Some((start_u * ns, (start_u + 86400i64) * ns))
+            }
         }
     }
 
@@ -187,7 +469,7 @@ pub fn parse_stats_period(period: str, now_ns: i64, tz_offset_secs: i64) -> (Opt
                 let ny = if mo == 12i64 { yr + 1i64 } else { yr }
                 let nm = if mo == 12i64 { 1i64 } else { mo + 1i64 }
                 let end_u = civil_date_to_epoch_secs(ny, nm, 1i64) - tz_offset_secs
-                return (.Some(start_u * ns - 1i64), .Some(end_u * ns))
+                return .Some((start_u * ns, end_u * ns))
             }
         }
     }
@@ -198,16 +480,34 @@ pub fn parse_stats_period(period: str, now_ns: i64, tz_offset_secs: i64) -> (Opt
             if yr >= 1970i64 && yr <= 2999i64 {
                 let start_u = civil_date_to_epoch_secs(yr, 1i64, 1i64) - tz_offset_secs
                 let end_u = civil_date_to_epoch_secs(yr + 1i64, 1i64, 1i64) - tz_offset_secs
-                return (.Some(start_u * ns - 1i64), .Some(end_u * ns))
+                return .Some((start_u * ns, end_u * ns))
             }
         }
     }
 
     // Fallback to parse_time_filter_ns (e.g., "7d ago", "24h", ISO timestamp)
     if parse_time_filter_ns(raw, now_ns, tz_offset_secs) is .Some(start_ns) {
-        return (.Some(start_ns - 1i64), .Some(now_ns + 1i64))
+        return .Some((start_ns, now_ns + 1i64))
+    }
+    .None
+}
+
+/// Parses a human period specification for `batuin stats [PERIOD...]` honoring `dialect` (`"us"`/`"uk"`)
+/// into `(after_ns, before_ns)` SQL bounds (`timestamp > after_ns AND timestamp < before_ns`).
+pub fn parse_stats_period_dialect(period: str, now_ns: i64, tz_offset_secs: i64, dialect: str) -> (Option<i64>, Option<i64>) {
+    let raw = stats_normalize_spaces(period)
+    if raw.len() == 0u64 || raw == "all" {
+        return (.None, .None)
+    }
+    if parse_natural_date_range(raw, now_ns, tz_offset_secs, dialect) is .Some((start_ns, end_ns)) {
+        return (.Some(start_ns - 1i64), .Some(end_ns))
     }
     (.None, .None)
+}
+
+/// Backward-compatible wrapper defaulting to `"us"` dialect.
+pub fn parse_stats_period(period: str, now_ns: i64, tz_offset_secs: i64) -> (Option<i64>, Option<i64>) {
+    parse_stats_period_dialect(period, now_ns, tz_offset_secs, "us")
 }
 
 priv fn stats_str_list_contains(list: [str], needle: str) -> bool {
@@ -572,7 +872,7 @@ pub fn run_stats_period(
 
     let now_ns = sys_wall_time_ns()
     let tz_off = resolve_tz_offset_secs(cfg.timezone, now_ns / 1_000_000_000i64)
-    let (after_opt, before_opt) = parse_stats_period(period, now_ns, tz_off)
+    let (after_opt, before_opt) = parse_stats_period_dialect(period, now_ns, tz_off, cfg.dialect)
 
     let cwd_opt: Option<str> = if filter_mode == FilterMode.Directory { .Some(sys_cwd()) } else { .None }
     let ws_opt: Option<str> = if filter_mode == FilterMode.Workspace { find_workspace_root(sys_cwd()) } else { .None }
