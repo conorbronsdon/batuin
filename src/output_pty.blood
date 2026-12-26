@@ -597,11 +597,861 @@ pub fn strip_ansi_for_index(raw: str) -> str {
     try { std.text.from_utf8(out)? } catch { std.Malformed { .. } => "" }
 }
 
-/// Applies secret redaction (when `cfg.secrets_filter` is enabled) and head+tail size truncation
-/// before persisting captured command output into `output.db`.
-pub fn prepare_output_for_storage(cfg: Config, raw: str) -> str {
-    let sanitized = if cfg.secrets_filter { redact_output_secrets(raw) } else { raw.clone() }
+// ---------- Pure-Blood Bounded VT100 Virtual Terminal Screen Buffer ----------
+
+priv const VT_ST_GROUND: u8 = 0u8
+priv const VT_ST_ESC: u8 = 1u8
+priv const VT_ST_CSI: u8 = 2u8
+priv const VT_ST_OSC: u8 = 3u8
+priv const VT_ST_OSC_ESC: u8 = 4u8
+priv const VT_ST_ESC_CHARSET: u8 = 5u8
+priv const VT_ST_DCS: u8 = 6u8
+priv const VT_ST_DCS_ESC: u8 = 7u8
+
+pub const VT100_DEFAULT_ROWS: u64 = 24u64
+pub const VT100_DEFAULT_COLS: u64 = 80u64
+pub const VT100_DEFAULT_SCROLLBACK: u64 = 4096u64
+
+/// Pure-Blood bounded VT100 virtual terminal screen buffer for clean command output capture.
+/// Emulates a `rows x cols` grid with O(1) ring-buffered scrollback, UTF-8 decoding across
+/// chunk boundaries, `\r`/`\n`/`\t`/`\x08`, standard CSI cursor/erase/edit/scroll sequences,
+/// alternate-screen suppression (`?1049h`/`?47h`/`?1047h`), and OSC/DCS stripping.
+pub struct Vt100Screen {
+    pub rows: u64,
+    pub cols: u64,
+    pub max_scrollback: u64,
+    pub cursor_row: u64,
+    pub cursor_col: u64,
+    pub observed_bytes: u64,
+    priv pending_wrap: bool,
+    priv saved_row: u64,
+    priv saved_col: u64,
+    priv cells: Vec<u32>,
+    priv in_alt_screen: bool,
+    priv main_cells: Vec<u32>,
+    priv main_row: u64,
+    priv main_col: u64,
+    priv main_pending_wrap: bool,
+    priv scrollback: Vec<str>,
+    priv scrollback_head: u64,
+    priv scrollback_count: u64,
+    priv parse_state: u8,
+    priv csi_buf: Vec<u8>,
+    priv utf8_cp: u32,
+    priv utf8_rem: u8,
+}
+
+priv fn vt_make_blank_cells(rows: u64, cols: u64) -> Vec<u32> {
+    let total = rows * cols
+    let cells: Vec<u32> = Vec.with_capacity(total)
+    for _i in 0u64..total { cells.push(0x20u32) }
+    cells
+}
+
+priv fn vt_push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp < 0x10000u32 {
+        out.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp <= 0x10ffffu32 {
+        out.push_byte((0xf0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else {
+        // U+FFFD replacement character
+        out.push_byte(0xefu8)
+        out.push_byte(0xbfu8)
+        out.push_byte(0xbdu8)
+    }
+}
+
+priv fn vt_render_row_from_cells(cells: [u32], row: u64, cols: u64) -> str {
+    let base = row * cols
+    if base + cols > cells.len() { return "" }
+    let end = cols
+    while end > 0u64 && cells[base + end - 1u64] == 0x20u32 {
+        end -= 1u64
+    }
+    if end == 0u64 { return "" }
+    let out = std.bytes.Bytes.with_capacity(end)
+    for c in 0u64..end {
+        vt_push_utf8_cp(mut out, cells[base + c])
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+pub fn Vt100Screen.with_size(rows: u64, cols: u64, max_scrollback: u64) -> Vt100Screen {
+    let eff_rows = if rows > 0u64 { rows } else { 1u64 }
+    let eff_cols = if cols > 0u64 { cols } else { 1u64 }
+    Vt100Screen {
+        rows: eff_rows,
+        cols: eff_cols,
+        max_scrollback,
+        cursor_row: 0u64,
+        cursor_col: 0u64,
+        observed_bytes: 0u64,
+        pending_wrap: false,
+        saved_row: 0u64,
+        saved_col: 0u64,
+        cells: vt_make_blank_cells(eff_rows, eff_cols),
+        in_alt_screen: false,
+        main_cells: [],
+        main_row: 0u64,
+        main_col: 0u64,
+        main_pending_wrap: false,
+        scrollback: [],
+        scrollback_head: 0u64,
+        scrollback_count: 0u64,
+        parse_state: VT_ST_GROUND,
+        csi_buf: [],
+        utf8_cp: 0u32,
+        utf8_rem: 0u8,
+    }
+}
+
+pub fn Vt100Screen.new() -> Vt100Screen {
+    Vt100Screen.with_size(VT100_DEFAULT_ROWS, VT100_DEFAULT_COLS, VT100_DEFAULT_SCROLLBACK)
+}
+
+pub fn Vt100Screen.in_alternate_screen(s: Vt100Screen) -> bool {
+    s.in_alt_screen
+}
+
+pub fn Vt100Screen.scrollback_len(s: Vt100Screen) -> u64 {
+    s.scrollback_count
+}
+
+pub fn Vt100Screen.reset(mut s: Vt100Screen) {
+    s.cells = vt_make_blank_cells(s.rows, s.cols)
+    s.cursor_row = 0u64
+    s.cursor_col = 0u64
+    s.pending_wrap = false
+    s.saved_row = 0u64
+    s.saved_col = 0u64
+    s.in_alt_screen = false
+    s.main_cells = []
+    s.main_row = 0u64
+    s.main_col = 0u64
+    s.main_pending_wrap = false
+    s.scrollback = []
+    s.scrollback_head = 0u64
+    s.scrollback_count = 0u64
+    s.parse_state = VT_ST_GROUND
+    s.csi_buf.clear()
+    s.utf8_cp = 0u32
+    s.utf8_rem = 0u8
+    s.observed_bytes = 0u64
+}
+
+pub fn Vt100Screen.resize(mut s: Vt100Screen, new_rows: u64, new_cols: u64) {
+    let nr = if new_rows > 0u64 { new_rows } else { 1u64 }
+    let nc = if new_cols > 0u64 { new_cols } else { 1u64 }
+    if nr == s.rows && nc == s.cols { return }
+    let next = vt_make_blank_cells(nr, nc)
+    let copy_r = std.num.min(s.rows, nr)
+    let copy_c = std.num.min(s.cols, nc)
+    for r in 0u64..copy_r {
+        for c in 0u64..copy_c {
+            next[r * nc + c] = s.cells[r * s.cols + c]
+        }
+    }
+    s.cells = next
+    if s.in_alt_screen && s.main_cells.len() == s.rows * s.cols {
+        let next_main = vt_make_blank_cells(nr, nc)
+        for r in 0u64..copy_r {
+            for c in 0u64..copy_c {
+                next_main[r * nc + c] = s.main_cells[r * s.cols + c]
+            }
+        }
+        s.main_cells = next_main
+        if s.main_row >= nr { s.main_row = nr - 1u64 }
+        if s.main_col >= nc { s.main_col = nc - 1u64 }
+    }
+    s.rows = nr
+    s.cols = nc
+    if s.cursor_row >= nr { s.cursor_row = nr - 1u64 }
+    if s.cursor_col >= nc { s.cursor_col = nc - 1u64 }
+    s.pending_wrap = false
+}
+
+priv fn vt_push_scrollback(mut s: Vt100Screen, line: str) {
+    if s.max_scrollback == 0u64 { return }
+    if s.scrollback.len() < s.max_scrollback {
+        s.scrollback.push(line.clone())
+        s.scrollback_count = s.scrollback.len()
+    } else {
+        s.scrollback[s.scrollback_head] = line.clone()
+        s.scrollback_head = (s.scrollback_head + 1u64) % s.max_scrollback
+        s.scrollback_count = s.max_scrollback
+    }
+}
+
+priv fn vt_clear_row(mut s: Vt100Screen, row: u64) {
+    if row >= s.rows { return }
+    let base = row * s.cols
+    for c in 0u64..s.cols {
+        s.cells[base + c] = 0x20u32
+    }
+}
+
+priv fn vt_scroll_up(mut s: Vt100Screen, count: u64) {
+    if count == 0u64 || s.rows == 0u64 { return }
+    let n = std.num.min(count, s.rows)
+    if !s.in_alt_screen {
+        for r in 0u64..n {
+            let line = vt_render_row_from_cells(s.cells.view_of(), r, s.cols)
+            vt_push_scrollback(mut s, line)
+        }
+    }
+    if n < s.rows {
+        let keep_rows = s.rows - n
+        for r in 0u64..keep_rows {
+            let dst_base = r * s.cols
+            let src_base = (r + n) * s.cols
+            for c in 0u64..s.cols {
+                s.cells[dst_base + c] = s.cells[src_base + c]
+            }
+        }
+        for r in keep_rows..s.rows {
+            vt_clear_row(mut s, r)
+        }
+    } else {
+        for r in 0u64..s.rows {
+            vt_clear_row(mut s, r)
+        }
+    }
+}
+
+priv fn vt_scroll_down(mut s: Vt100Screen, count: u64) {
+    if count == 0u64 || s.rows == 0u64 { return }
+    let n = std.num.min(count, s.rows)
+    if n < s.rows {
+        let r_i = (s.rows - 1u64).to_i64()
+        let n_i = n.to_i64()
+        while r_i >= n_i {
+            let dst_base = r_i.to_u64() * s.cols
+            let src_base = (r_i - n_i).to_u64() * s.cols
+            for c in 0u64..s.cols {
+                s.cells[dst_base + c] = s.cells[src_base + c]
+            }
+            r_i -= 1i64
+        }
+        for r in 0u64..n {
+            vt_clear_row(mut s, r)
+        }
+    } else {
+        for r in 0u64..s.rows {
+            vt_clear_row(mut s, r)
+        }
+    }
+}
+
+priv fn vt_enter_alt_screen(mut s: Vt100Screen) {
+    if s.in_alt_screen { return }
+    let saved: Vec<u32> = Vec.with_capacity(s.cells.len())
+    for i in 0u64..s.cells.len() { saved.push(s.cells[i]) }
+    s.main_cells = saved
+    s.main_row = s.cursor_row
+    s.main_col = s.cursor_col
+    s.main_pending_wrap = s.pending_wrap
+    s.in_alt_screen = true
+    s.cells = vt_make_blank_cells(s.rows, s.cols)
+    s.cursor_row = 0u64
+    s.cursor_col = 0u64
+    s.pending_wrap = false
+}
+
+priv fn vt_leave_alt_screen(mut s: Vt100Screen) {
+    if !s.in_alt_screen { return }
+    if s.main_cells.len() == s.rows * s.cols {
+        s.cells = s.main_cells.clone()
+    } else {
+        s.cells = vt_make_blank_cells(s.rows, s.cols)
+    }
+    s.main_cells = []
+    s.cursor_row = std.num.min(s.main_row, s.rows - 1u64)
+    s.cursor_col = std.num.min(s.main_col, s.cols - 1u64)
+    s.pending_wrap = s.main_pending_wrap
+    s.in_alt_screen = false
+}
+
+priv fn vt_put_codepoint(mut s: Vt100Screen, cp: u32) {
+    if s.in_alt_screen { return }
+    if s.pending_wrap {
+        s.pending_wrap = false
+        s.cursor_col = 0u64
+        if s.cursor_row + 1u64 < s.rows {
+            s.cursor_row += 1u64
+        } else {
+            vt_scroll_up(mut s, 1u64)
+        }
+    }
+    let idx = s.cursor_row * s.cols + s.cursor_col
+    if idx < s.cells.len() {
+        s.cells[idx] = cp
+    }
+    if s.cursor_col + 1u64 < s.cols {
+        s.cursor_col += 1u64
+    } else {
+        s.pending_wrap = true
+    }
+}
+
+priv fn vt_line_feed(mut s: Vt100Screen, reset_col: bool) {
+    if s.in_alt_screen { return }
+    s.pending_wrap = false
+    if reset_col { s.cursor_col = 0u64 }
+    if s.cursor_row + 1u64 < s.rows {
+        s.cursor_row += 1u64
+    } else {
+        vt_scroll_up(mut s, 1u64)
+    }
+}
+
+priv fn vt_parse_csi_params(buf: [u8], start: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let cur: u64 = 0u64
+    let has_digit = false
+    for i in start..buf.len() {
+        let ch = buf[i]
+        if ch >= '0' && ch <= '9' {
+            cur = cur * 10u64 + (ch - '0').to_u64()
+            has_digit = true
+        } else if ch == ';' || ch == ':' {
+            out.push(if has_digit { cur } else { 0u64 })
+            cur = 0u64
+            has_digit = false
+        }
+    }
+    if has_digit || out.len() > 0u64 {
+        out.push(if has_digit { cur } else { 0u64 })
+    }
+    out
+}
+
+priv fn vt_csi_param_or(params: [u64], idx: u64, def: u64) -> u64 {
+    if idx < params.len() && params[idx] > 0u64 { params[idx] } else { def }
+}
+
+priv fn vt_csi_param_raw(params: [u64], idx: u64, def: u64) -> u64 {
+    if idx < params.len() { params[idx] } else { def }
+}
+
+priv fn vt_dispatch_csi(mut s: Vt100Screen, final_byte: u8) {
+    let buf = s.csi_buf.view_of()
+    let is_private = buf.len() > 0u64 && buf[0] == '?'
+    let start_off: u64 = if buf.len() > 0u64 && (buf[0] == '?' || buf[0] == '>' || buf[0] == '=' || buf[0] == '<') { 1u64 } else { 0u64 }
+    let params = vt_parse_csi_params(buf, start_off)
+
+    if is_private {
+        if final_byte == 'h' {
+            for i in 0u64..params.len() {
+                let p = params[i]
+                if p == 1049u64 || p == 47u64 || p == 1047u64 {
+                    vt_enter_alt_screen(mut s)
+                }
+            }
+        } else if final_byte == 'l' {
+            for i in 0u64..params.len() {
+                let p = params[i]
+                if p == 1049u64 || p == 47u64 || p == 1047u64 {
+                    vt_leave_alt_screen(mut s)
+                }
+            }
+        }
+        return
+    }
+
+    // Suppress mutating the main screen while alternate screen is active
+    if s.in_alt_screen { return }
+
+    // SGR (`m`): visual styling attributes ignored for clean text capture
+    if final_byte == 'm' { return }
+
+    // Cursor Up (A)
+    if final_byte == 'A' {
+        let n = vt_csi_param_or(params.view_of(), 0u64, 1u64)
+        s.cursor_row = if s.cursor_row > n { s.cursor_row - n } else { 0u64 }
+        s.pending_wrap = false
+        return
+    }
+    // Cursor Down (B)
+    if final_byte == 'B' {
+        let n = vt_csi_param_or(params.view_of(), 0u64, 1u64)
+        s.cursor_row = std.num.min(s.cursor_row + n, s.rows - 1u64)
+        s.pending_wrap = false
+        return
+    }
+    // Cursor Forward (C)
+    if final_byte == 'C' {
+        let n = vt_csi_param_or(params.view_of(), 0u64, 1u64)
+        s.cursor_col = std.num.min(s.cursor_col + n, s.cols - 1u64)
+        s.pending_wrap = false
+        return
+    }
+    // Cursor Back (D)
+    if final_byte == 'D' {
+        let n = vt_csi_param_or(params.view_of(), 0u64, 1u64)
+        s.cursor_col = if s.cursor_col > n { s.cursor_col - n } else { 0u64 }
+        s.pending_wrap = false
+        return
+    }
+    // Cursor Next Line (E)
+    if final_byte == 'E' {
+        let n = vt_csi_param_or(params.view_of(), 0u64, 1u64)
+        s.cursor_row = std.num.min(s.cursor_row + n, s.rows - 1u64)
+        s.cursor_col = 0u64
+        s.pending_wrap = false
+        return
+    }
+    // Cursor Previous Line (F)
+    if final_byte == 'F' {
+        let n = vt_csi_param_or(params.view_of(), 0u64, 1u64)
+        s.cursor_row = if s.cursor_row > n { s.cursor_row - n } else { 0u64 }
+        s.cursor_col = 0u64
+        s.pending_wrap = false
+        return
+    }
+    // Cursor Horizontal Absolute (G / `)
+    if final_byte == 'G' || final_byte == '`' {
+        let col1 = vt_csi_param_or(params.view_of(), 0u64, 1u64)
+        s.cursor_col = std.num.min(col1 - 1u64, s.cols - 1u64)
+        s.pending_wrap = false
+        return
+    }
+    // Vertical Position Absolute (d)
+    if final_byte == 'd' {
+        let row1 = vt_csi_param_or(params.view_of(), 0u64, 1u64)
+        s.cursor_row = std.num.min(row1 - 1u64, s.rows - 1u64)
+        s.pending_wrap = false
+        return
+    }
+    // Cursor Position (H / f)
+    if final_byte == 'H' || final_byte == 'f' {
+        let row1 = vt_csi_param_or(params.view_of(), 0u64, 1u64)
+        let col1 = vt_csi_param_or(params.view_of(), 1u64, 1u64)
+        s.cursor_row = std.num.min(row1 - 1u64, s.rows - 1u64)
+        s.cursor_col = std.num.min(col1 - 1u64, s.cols - 1u64)
+        s.pending_wrap = false
+        return
+    }
+    // Erase in Display (J)
+    if final_byte == 'J' {
+        let mode = vt_csi_param_raw(params.view_of(), 0u64, 0u64)
+        if mode == 0u64 {
+            let base = s.cursor_row * s.cols
+            for c in s.cursor_col..s.cols { s.cells[base + c] = 0x20u32 }
+            for r in (s.cursor_row + 1u64)..s.rows { vt_clear_row(mut s, r) }
+        } else if mode == 1u64 {
+            for r in 0u64..s.cursor_row { vt_clear_row(mut s, r) }
+            let base = s.cursor_row * s.cols
+            let end_c = std.num.min(s.cursor_col + 1u64, s.cols)
+            for c in 0u64..end_c { s.cells[base + c] = 0x20u32 }
+        } else if mode == 2u64 || mode == 3u64 {
+            for r in 0u64..s.rows { vt_clear_row(mut s, r) }
+            if mode == 3u64 {
+                s.scrollback = []
+                s.scrollback_head = 0u64
+                s.scrollback_count = 0u64
+            }
+        }
+        return
+    }
+    // Erase in Line (K)
+    if final_byte == 'K' {
+        let mode = vt_csi_param_raw(params.view_of(), 0u64, 0u64)
+        let base = s.cursor_row * s.cols
+        if mode == 0u64 {
+            for c in s.cursor_col..s.cols { s.cells[base + c] = 0x20u32 }
+        } else if mode == 1u64 {
+            let end_c = std.num.min(s.cursor_col + 1u64, s.cols)
+            for c in 0u64..end_c { s.cells[base + c] = 0x20u32 }
+        } else if mode == 2u64 {
+            for c in 0u64..s.cols { s.cells[base + c] = 0x20u32 }
+        }
+        return
+    }
+    // Insert Characters (@)
+    if final_byte == '@' {
+        let n = std.num.min(vt_csi_param_or(params.view_of(), 0u64, 1u64), s.cols - s.cursor_col)
+        let base = s.cursor_row * s.cols
+        let c_i = (s.cols - 1u64).to_i64()
+        let limit_i = (s.cursor_col + n).to_i64()
+        let n_i = n.to_i64()
+        while c_i >= limit_i {
+            s.cells[base + c_i.to_u64()] = s.cells[base + (c_i - n_i).to_u64()]
+            c_i -= 1i64
+        }
+        for c in s.cursor_col..(s.cursor_col + n) {
+            s.cells[base + c] = 0x20u32
+        }
+        return
+    }
+    // Delete Characters (P)
+    if final_byte == 'P' {
+        let n = std.num.min(vt_csi_param_or(params.view_of(), 0u64, 1u64), s.cols - s.cursor_col)
+        let base = s.cursor_row * s.cols
+        let dst_end = s.cols - n
+        for c in s.cursor_col..dst_end {
+            s.cells[base + c] = s.cells[base + c + n]
+        }
+        for c in dst_end..s.cols {
+            s.cells[base + c] = 0x20u32
+        }
+        return
+    }
+    // Erase Characters (X)
+    if final_byte == 'X' {
+        let n = std.num.min(vt_csi_param_or(params.view_of(), 0u64, 1u64), s.cols - s.cursor_col)
+        let base = s.cursor_row * s.cols
+        for c in s.cursor_col..(s.cursor_col + n) {
+            s.cells[base + c] = 0x20u32
+        }
+        return
+    }
+    // Insert Lines (L)
+    if final_byte == 'L' {
+        let n = std.num.min(vt_csi_param_or(params.view_of(), 0u64, 1u64), s.rows - s.cursor_row)
+        let r_i = (s.rows - 1u64).to_i64()
+        let lim_i = (s.cursor_row + n).to_i64()
+        let n_i = n.to_i64()
+        while r_i >= lim_i {
+            let dst_base = r_i.to_u64() * s.cols
+            let src_base = (r_i - n_i).to_u64() * s.cols
+            for c in 0u64..s.cols { s.cells[dst_base + c] = s.cells[src_base + c] }
+            r_i -= 1i64
+        }
+        for r in s.cursor_row..(s.cursor_row + n) { vt_clear_row(mut s, r) }
+        s.cursor_col = 0u64
+        s.pending_wrap = false
+        return
+    }
+    // Delete Lines (M)
+    if final_byte == 'M' {
+        let n = std.num.min(vt_csi_param_or(params.view_of(), 0u64, 1u64), s.rows - s.cursor_row)
+        let dst_end = s.rows - n
+        for r in s.cursor_row..dst_end {
+            let dst_base = r * s.cols
+            let src_base = (r + n) * s.cols
+            for c in 0u64..s.cols { s.cells[dst_base + c] = s.cells[src_base + c] }
+        }
+        for r in dst_end..s.rows { vt_clear_row(mut s, r) }
+        s.cursor_col = 0u64
+        s.pending_wrap = false
+        return
+    }
+    // Scroll Up (S)
+    if final_byte == 'S' {
+        let n = vt_csi_param_or(params.view_of(), 0u64, 1u64)
+        vt_scroll_up(mut s, n)
+        return
+    }
+    // Scroll Down (T)
+    if final_byte == 'T' {
+        let n = vt_csi_param_or(params.view_of(), 0u64, 1u64)
+        vt_scroll_down(mut s, n)
+        return
+    }
+    // Save / Restore cursor (s / u)
+    if final_byte == 's' {
+        s.saved_row = s.cursor_row
+        s.saved_col = s.cursor_col
+        return
+    }
+    if final_byte == 'u' {
+        s.cursor_row = std.num.min(s.saved_row, s.rows - 1u64)
+        s.cursor_col = std.num.min(s.saved_col, s.cols - 1u64)
+        s.pending_wrap = false
+        return
+    }
+}
+
+/// Processes a single raw terminal byte through the VT100 state machine.
+pub fn Vt100Screen.feed_byte(mut s: Vt100Screen, b: u8) {
+    s.observed_bytes += 1u64
+
+    if s.parse_state == VT_ST_OSC {
+        if b == 0x07u8 {
+            s.parse_state = VT_ST_GROUND
+        } else if b == 0x1bu8 {
+            s.parse_state = VT_ST_OSC_ESC
+        }
+        return
+    }
+    if s.parse_state == VT_ST_OSC_ESC {
+        if b == '\\' {
+            s.parse_state = VT_ST_GROUND
+        } else if b == 0x1bu8 {
+            s.parse_state = VT_ST_OSC_ESC
+        } else {
+            s.parse_state = VT_ST_OSC
+        }
+        return
+    }
+    if s.parse_state == VT_ST_DCS {
+        if b == 0x1bu8 {
+            s.parse_state = VT_ST_DCS_ESC
+        }
+        return
+    }
+    if s.parse_state == VT_ST_DCS_ESC {
+        if b == '\\' {
+            s.parse_state = VT_ST_GROUND
+        } else if b == 0x1bu8 {
+            s.parse_state = VT_ST_DCS_ESC
+        } else {
+            s.parse_state = VT_ST_DCS
+        }
+        return
+    }
+    if s.parse_state == VT_ST_ESC_CHARSET {
+        s.parse_state = VT_ST_GROUND
+        return
+    }
+    if s.parse_state == VT_ST_ESC {
+        if b == '[' {
+            s.parse_state = VT_ST_CSI
+            s.csi_buf.clear()
+            return
+        }
+        if b == ']' {
+            s.parse_state = VT_ST_OSC
+            return
+        }
+        if b == 'P' || b == '_' || b == '^' || b == 'X' {
+            s.parse_state = VT_ST_DCS
+            return
+        }
+        if b == '(' || b == ')' || b == '*' || b == '+' {
+            s.parse_state = VT_ST_ESC_CHARSET
+            return
+        }
+        s.parse_state = VT_ST_GROUND
+        if !s.in_alt_screen {
+            if b == '7' {
+                s.saved_row = s.cursor_row
+                s.saved_col = s.cursor_col
+            } else if b == '8' {
+                s.cursor_row = std.num.min(s.saved_row, s.rows - 1u64)
+                s.cursor_col = std.num.min(s.saved_col, s.cols - 1u64)
+                s.pending_wrap = false
+            } else if b == 'D' {
+                vt_line_feed(mut s, false)
+            } else if b == 'E' {
+                vt_line_feed(mut s, true)
+            } else if b == 'M' {
+                if s.cursor_row > 0u64 {
+                    s.cursor_row -= 1u64
+                } else {
+                    vt_scroll_down(mut s, 1u64)
+                }
+                s.pending_wrap = false
+            } else if b == 'c' {
+                s.reset()
+            }
+        }
+        return
+    }
+    if s.parse_state == VT_ST_CSI {
+        if b >= 0x40u8 && b <= 0x7eu8 {
+            s.parse_state = VT_ST_GROUND
+            vt_dispatch_csi(mut s, b)
+            s.csi_buf.clear()
+            return
+        }
+        if b == 0x1bu8 {
+            s.parse_state = VT_ST_ESC
+            s.csi_buf.clear()
+            return
+        }
+        if b == 0x18u8 || b == 0x1au8 {
+            s.parse_state = VT_ST_GROUND
+            s.csi_buf.clear()
+            return
+        }
+        if b >= 0x20u8 && b <= 0x3fu8 {
+            if s.csi_buf.len() < 64u64 {
+                s.csi_buf.push(b)
+            }
+        }
+        return
+    }
+
+    // VT_ST_GROUND
+    if b == 0x1bu8 {
+        s.utf8_rem = 0u8
+        s.parse_state = VT_ST_ESC
+        return
+    }
+    if b == '\r' {
+        s.utf8_rem = 0u8
+        if !s.in_alt_screen {
+            s.cursor_col = 0u64
+            s.pending_wrap = false
+        }
+        return
+    }
+    if b == '\n' || b == 0x0bu8 || b == 0x0cu8 {
+        s.utf8_rem = 0u8
+        vt_line_feed(mut s, true)
+        return
+    }
+    if b == '\t' {
+        s.utf8_rem = 0u8
+        if !s.in_alt_screen {
+            s.pending_wrap = false
+            let next_stop = ((s.cursor_col / 8u64) + 1u64) * 8u64
+            s.cursor_col = std.num.min(next_stop, s.cols - 1u64)
+        }
+        return
+    }
+    if b == 0x08u8 {
+        s.utf8_rem = 0u8
+        if !s.in_alt_screen {
+            s.pending_wrap = false
+            if s.cursor_col > 0u64 { s.cursor_col -= 1u64 }
+        }
+        return
+    }
+    if b < 0x20u8 || b == 0x7fu8 {
+        s.utf8_rem = 0u8
+        return
+    }
+    if b < 0x80u8 {
+        s.utf8_rem = 0u8
+        vt_put_codepoint(mut s, b.to_u32())
+        return
+    }
+
+    // Streaming UTF-8 multi-byte decoding
+    if (b & 0xc0u8) == 0x80u8 {
+        if s.utf8_rem > 0u8 {
+            s.utf8_cp = (s.utf8_cp << 6u32) | (b & 0x3fu8).to_u32()
+            s.utf8_rem -= 1u8
+            if s.utf8_rem == 0u8 {
+                vt_put_codepoint(mut s, s.utf8_cp)
+            }
+        }
+        return
+    }
+    if (b & 0xe0u8) == 0xc0u8 {
+        s.utf8_cp = (b & 0x1fu8).to_u32()
+        s.utf8_rem = 1u8
+    } else if (b & 0xf0u8) == 0xe0u8 {
+        s.utf8_cp = (b & 0x0fu8).to_u32()
+        s.utf8_rem = 2u8
+    } else if (b & 0xf8u8) == 0xf0u8 {
+        s.utf8_cp = (b & 0x07u8).to_u32()
+        s.utf8_rem = 3u8
+    } else {
+        s.utf8_rem = 0u8
+    }
+}
+
+/// Feeds a byte slice into the VT100 virtual terminal screen.
+pub fn Vt100Screen.feed(mut s: Vt100Screen, data: [u8]) {
+    for i in 0u64..data.len() {
+        s.feed_byte(data[i])
+    }
+}
+
+/// Feeds a UTF-8 string into the VT100 virtual terminal screen.
+pub fn Vt100Screen.feed_str(mut s: Vt100Screen, text: str) {
+    let b: [u8] = text
+    s.feed(b)
+}
+
+/// Returns the trimmed text of a single screen row (`0 <= row < rows`).
+pub fn Vt100Screen.line_text(s: Vt100Screen, row: u64) -> str {
+    if row >= s.rows { return "" }
+    if s.in_alt_screen && s.main_cells.len() == s.rows * s.cols {
+        return vt_render_row_from_cells(s.main_cells.view_of(), row, s.cols)
+    }
+    vt_render_row_from_cells(s.cells.view_of(), row, s.cols)
+}
+
+/// Dumps scrollback + non-empty screen lines with trailing spaces trimmed per line.
+pub fn Vt100Screen.to_clean_text(s: Vt100Screen) -> str {
+    let lines: Vec<str> = Vec.with_capacity(s.scrollback_count + s.rows)
+    // Emit scrollback in oldest-to-newest order
+    if s.scrollback_count > 0u64 && s.scrollback.len() > 0u64 {
+        let cap = s.scrollback.len()
+        let start = if s.scrollback_count == cap && s.max_scrollback > 0u64 && cap == s.max_scrollback {
+            s.scrollback_head
+        } else {
+            0u64
+        }
+        for i in 0u64..s.scrollback_count {
+            let idx = (start + i) % cap
+            lines.push(s.scrollback[idx].clone())
+        }
+    }
+    // Emit main screen rows (even if currently inside alternate screen)
+    let use_main = s.in_alt_screen && s.main_cells.len() == s.rows * s.cols
+    for r in 0u64..s.rows {
+        let row_s = if use_main {
+            vt_render_row_from_cells(s.main_cells.view_of(), r, s.cols)
+        } else {
+            vt_render_row_from_cells(s.cells.view_of(), r, s.cols)
+        }
+        lines.push(row_s)
+    }
+    // Trim trailing empty rows from bottom of virtual screen
+    let end = lines.len()
+    while end > 0u64 && lines[end - 1u64].len() == 0u64 {
+        end -= 1u64
+    }
+    if end == 0u64 { return "" }
+
+    let out = std.bytes.Bytes.with_capacity(end * 40u64)
+    for i in 0u64..end {
+        if i > 0u64 { out.push_byte('\n') }
+        out.push_str(lines[i])
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn opty_has_vt_control_bytes(raw: str) -> bool {
+    let b: [u8] = raw
+    for i in 0u64..b.len() {
+        let c = b[i]
+        if c == 0x1bu8 || c == '\r' || c == 0x08u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Renders raw terminal output through a bounded `Vt100Screen` (resolving `\r` overwrites,
+/// CSI cursor moves/erases, alt-screen suppression, and OSC stripping), then applies
+/// secret redaction (when `cfg.secrets_filter` is enabled) and 1 MiB head+tail bounding.
+pub fn clean_output_for_storage(cfg: Config, raw: str) -> str {
+    let pre_bounded = if raw.len() > OUTPUT_MAX_STORED_BYTES * 2u64 {
+        truncate_output_bounded(raw, OUTPUT_MAX_STORED_BYTES * 2u64)
+    } else {
+        raw.clone()
+    }
+    let rendered = if opty_has_vt_control_bytes(pre_bounded) {
+        let scr = Vt100Screen.with_size(64u64, 4096u64, 16384u64)
+        scr.feed_str(pre_bounded)
+        scr.to_clean_text()
+    } else {
+        pre_bounded
+    }
+    let sanitized = if cfg.secrets_filter { redact_output_secrets(rendered) } else { rendered }
     truncate_output_bounded(sanitized, OUTPUT_MAX_STORED_BYTES)
+}
+
+/// Applies VT100 screen cleaning, secret redaction (when `cfg.secrets_filter` is enabled),
+/// and head+tail size truncation before persisting captured command output into `output.db`.
+pub fn prepare_output_for_storage(cfg: Config, raw: str) -> str {
+    clean_output_for_storage(cfg, raw)
 }
 
 pub fn output_save(db: SqliteDb, entry: CapturedOutput) needs { SqliteNative } fails { SqliteError } {
@@ -902,7 +1752,10 @@ pub fn output_search_terms(
     results
 }
 
-/// Incremental streaming parser for Atuin OSC `18188735` command boundary markers.
+/// Incremental streaming parser for Atuin OSC `18188735` command boundary markers,
+/// backed by a live bounded `Vt100Screen` virtual terminal emulator so progress bars,
+/// CSI cursor edits, OSC titles, and alternate-screen TUIs (`vim`/`htop`/`less`) are
+/// resolved in real time during PTY proxy capture.
 /// Handles markers split across arbitrary PTY read chunks and supports BOTH:
 /// - `OSC 18188735;C;<history_id>[;<command>]` ... `OSC 18188735;D;<history_id>[;<exit>]`
 /// - `OSC 18188735;start;<history_id>[;<command>]` ... `OSC 18188735;end;<history_id>[;<exit>]`
@@ -912,23 +1765,27 @@ pub struct OscStreamParser {
     priv active: bool,
     priv cur_id: str,
     priv cur_cmd: str,
-    priv cur_buf: std.bytes.Bytes,
-    priv cur_tail: std.bytes.Bytes,
-    priv cur_overflow: bool,
-    priv cur_dropped: u64,
+    priv cur_screen: Vt100Screen,
+    priv rows: u64,
+    priv cols: u64,
 }
 
-pub fn OscStreamParser.new() -> OscStreamParser {
+pub fn OscStreamParser.with_size(rows: u64, cols: u64) -> OscStreamParser {
+    let eff_r = if rows > 0u64 { rows } else { VT100_DEFAULT_ROWS }
+    let eff_c = if cols > 0u64 { cols } else { 256u64 }
     OscStreamParser {
         pending: [],
         active: false,
         cur_id: "",
         cur_cmd: "",
-        cur_buf: std.bytes.Bytes.with_capacity(256u64),
-        cur_tail: std.bytes.Bytes.with_capacity(0u64),
-        cur_overflow: false,
-        cur_dropped: 0u64,
+        cur_screen: Vt100Screen.with_size(eff_r, eff_c, VT100_DEFAULT_SCROLLBACK),
+        rows: eff_r,
+        cols: eff_c,
     }
+}
+
+pub fn OscStreamParser.new() -> OscStreamParser {
+    OscStreamParser.with_size(VT100_DEFAULT_ROWS, 256u64)
 }
 
 priv fn opty_join_tail_parts(parts: [str], start: u64) -> str {
@@ -1013,10 +1870,7 @@ pub fn OscStreamParser.feed(mut p: OscStreamParser, chunk: [u8]) -> Vec<OscCaptu
                                 p.active = true
                                 p.cur_id = parts[1].clone()
                                 p.cur_cmd = if parts.len() >= 3u64 { opty_join_tail_parts(parts.view_of(), 2u64) } else { "" }
-                                p.cur_buf = std.bytes.Bytes.with_capacity(256u64)
-                                p.cur_tail = std.bytes.Bytes.with_capacity(0u64)
-                                p.cur_overflow = false
-                                p.cur_dropped = 0u64
+                                p.cur_screen = Vt100Screen.with_size(p.rows, p.cols, VT100_DEFAULT_SCROLLBACK)
                             } else if (kind == "end" || kind == "D") && parts.len() >= 2u64 {
                                 let hid = if parts[1].len() > 0u64 { parts[1].clone() } else { p.cur_id.clone() }
                                 let ex: i64 = 0i64
@@ -1032,24 +1886,7 @@ pub fn OscStreamParser.feed(mut p: OscStreamParser, chunk: [u8]) -> Vec<OscCaptu
                                         cmd_meta = opty_join_tail_parts(parts.view_of(), 2u64)
                                     }
                                 }
-                                let text = if p.cur_overflow {
-                                    let head_v = p.cur_buf.view_of()
-                                    let head_end = opty_utf8_floor(head_v, head_v.len())
-                                    let tail_v = p.cur_tail.view_of()
-                                    let tail_keep = std.num.min(tail_v.len(), 524_256u64)
-                                    let tail_start = tail_v.len() - tail_keep
-                                    while tail_start < tail_v.len() && (tail_v[tail_start] & 0xc0u8) == 0x80u8 {
-                                        tail_start += 1u64
-                                    }
-                                    let dropped = p.cur_dropped + (head_v.len() - head_end) + tail_start
-                                    let comb = std.bytes.Bytes.with_capacity(head_end + 64u64 + (tail_v.len() - tail_start))
-                                    comb.push_bytes(head_v[0..head_end])
-                                    comb.push_str("\n...[truncated ${dropped} bytes]...\n")
-                                    comb.push_bytes(tail_v[tail_start..tail_v.len()])
-                                    try { comb.to_str()? } catch { std.Malformed { .. } => "" }
-                                } else {
-                                    try { p.cur_buf.to_str()? } catch { std.Malformed { .. } => "" }
-                                }
+                                let text = p.cur_screen.to_clean_text()
                                 if hid.len() > 0u64 {
                                     out.push(OscCapturedCommand {
                                         history_id: hid,
@@ -1061,10 +1898,7 @@ pub fn OscStreamParser.feed(mut p: OscStreamParser, chunk: [u8]) -> Vec<OscCaptu
                                 p.active = false
                                 p.cur_id = ""
                                 p.cur_cmd = ""
-                                p.cur_buf = std.bytes.Bytes.with_capacity(64u64)
-                                p.cur_tail = std.bytes.Bytes.with_capacity(0u64)
-                                p.cur_overflow = false
-                                p.cur_dropped = 0u64
+                                p.cur_screen = Vt100Screen.with_size(p.rows, p.cols, VT100_DEFAULT_SCROLLBACK)
                             }
                             // Other OSC 18188735 markers (e.g. A, B) are consumed cleanly
                         }
@@ -1075,35 +1909,7 @@ pub fn OscStreamParser.feed(mut p: OscStreamParser, chunk: [u8]) -> Vec<OscCaptu
             }
         }
         if p.active {
-            let head_limit: u64 = 524_256u64
-            if !p.cur_overflow {
-                if p.cur_buf.len() < OUTPUT_MAX_STORED_BYTES {
-                    p.cur_buf.push_byte(data[i])
-                } else {
-                    // Transition to bounded head (512 KiB) + rolling tail (512 KiB)
-                    let full_v = p.cur_buf.view_of()
-                    let new_head = std.bytes.Bytes.with_capacity(head_limit)
-                    new_head.push_bytes(full_v[0..head_limit])
-                    let tail_start = full_v.len() - head_limit
-                    let new_tail = std.bytes.Bytes.with_capacity(head_limit + 4096u64)
-                    new_tail.push_bytes(full_v[tail_start..full_v.len()])
-                    new_tail.push_byte(data[i])
-                    p.cur_dropped = tail_start - head_limit
-                    p.cur_buf = new_head
-                    p.cur_tail = new_tail
-                    p.cur_overflow = true
-                }
-            } else {
-                p.cur_tail.push_byte(data[i])
-                if p.cur_tail.len() >= OUTPUT_MAX_STORED_BYTES {
-                    let tv = p.cur_tail.view_of()
-                    let keep_from_t = tv.len() - head_limit
-                    p.cur_dropped += keep_from_t
-                    let compacted = std.bytes.Bytes.with_capacity(head_limit + 4096u64)
-                    compacted.push_bytes(tv[keep_from_t..tv.len()])
-                    p.cur_tail = compacted
-                }
-            }
+            p.cur_screen.feed_byte(data[i])
         }
         i += 1u64
     }
