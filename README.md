@@ -82,7 +82,7 @@ blood test --show-output
 ## Supported Commands
 
 - **Core**:
-  - `batuin search [-i|--interactive] [--cmd-only] [--limit N] [--offset N] [--search-mode fuzzy|prefix|fulltext|skim|daemon-fuzzy] [--filter-mode global|host|session|directory|workspace] [--cwd ...] [--exclude-cwd ...] [-e|--exit N] [--exclude-exit N] [--author ...] [--shell ...] [--before ...] [--after ...] [--human] [--tz ...] [--keymap-mode emacs|vim-normal|vim-insert] [--inline-height N] [--include-duplicates] [--delete|--delete-it-all]` (TUI supports matched-character highlighting, Vim/Emacs keymaps, `Alt+1..9` quick-run, `Ctrl+O` inspector, `Ctrl+Y` OSC-52 clipboard copy)
+  - `batuin search [-i|--interactive] [--cmd-only] [-r|--reverse] [--limit N] [--offset N] [--search-mode fuzzy|prefix|fulltext|skim|daemon-fuzzy] [--filter-mode global|host|session|directory|workspace] [--cwd ...] [--exclude-cwd ...] [-e|--exit N] [--exclude-exit N] [--author ...] [--shell ...] [--before ...] [--after ...] [--human] [--tz ...] [--keymap-mode emacs|vim-normal|vim-insert] [--inline-height N] [--include-duplicates] [--delete|--delete-it-all]` (TUI supports matched-character highlighting, Vim/Emacs keymaps, `Alt+1..9` quick-select, `Ctrl+O` inspector, `Ctrl+Y` OSC-52 clipboard copy)
   - `batuin history start|end|last|list|prune|dedup|init-store|tail` (with POSIX ERE `history_filter`/`cwd_filter` & non-blocking `auto_sync`)
   - `batuin output search|show|list|capture|clean` (local `output.db` with SQLite FTS5 search, ANSI stripping, secret redaction & line-range slicing)
   - `batuin stats [-c N] [-n N] [--filter-mode ...] [PERIOD...]` (supports `command_chaining`, `common_subcommands`, `common_prefix`, `ignored_commands`) & `batuin wrapped [YEAR]`
@@ -132,7 +132,7 @@ batuin init fish | source
 ### Option 2: Optional shell alias
 
 ```bash
-install -m 0755 build/batuin ~/.local/bin/batuin
+blood build batuin.main -o ~/.local/bin/batuin
 # Optional: invoke batuin when running `atuin`
 alias atuin=batuin
 ```
