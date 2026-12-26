@@ -1547,3 +1547,764 @@ test "sync_data: Track A packfile plaintext codec, store verify/purge/rekey/comp
         assert hlog.contains("|track-a-ok")
     }
 }
+
+// ---------- Wave 1 Track B: Hub OAuth/Bearer, Sync v2 Packfiles, and ai-session Sync Tests ----------
+
+test "hub_sync: is_hub_token, auth_header_value, hub_endpoint_for_config, and meta.db hub_session lifecycle" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        assert is_hub_token("atapi_abc123xyz")
+        assert !is_hub_token("cli_session_token")
+        assert !is_hub_token("")
+
+        assert auth_header_value("atapi_abc123xyz") == "Bearer atapi_abc123xyz"
+        assert auth_header_value("cli_session_token") == "Token cli_session_token"
+
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-hub-meta")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let cfg = make_test_config(root)
+
+        cfg.sync_address = "https://api.atuin.sh"
+        cfg.sync_protocol = "auto"
+        assert hub_endpoint_for_config(cfg) == "https://hub.atuin.sh"
+
+        cfg.sync_address = "https://hub.atuin.sh/"
+        assert hub_endpoint_for_config(cfg) == "https://hub.atuin.sh"
+
+        cfg.sync_address = "http://127.0.0.1:9999/"
+        cfg.sync_protocol = "hub"
+        assert hub_endpoint_for_config(cfg) == "http://127.0.0.1:9999"
+
+        cfg.sync_address = "https://sync.selfhosted.example"
+        cfg.sync_protocol = "auto"
+        assert hub_endpoint_for_config(cfg) == "https://hub.atuin.sh"
+
+        // Save both CLI session and Hub session in meta.db
+        let _ = try { write_session_token(cfg, "legacy_cli_tok")? } catch { _ => assert false }
+        let _ = try { write_hub_session_token(cfg, "atapi_hub_tok_1", .Some("usr_101"))? } catch { _ => assert false }
+
+        assert read_cli_session_token(cfg) == .Some("legacy_cli_tok")
+        assert read_hub_session_token(cfg) == .Some("atapi_hub_tok_1")
+        assert read_hub_user_id(cfg) == .Some("usr_101")
+
+        // Self-hosted auto config prefers CLI session; Hub config prefers Hub session
+        assert read_session_token(cfg) == .Some("legacy_cli_tok")
+        cfg.sync_protocol = "hub"
+        assert read_session_token(cfg) == .Some("atapi_hub_tok_1")
+        cfg.sync_protocol = "auto"
+        cfg.sync_address = "https://api.atuin.sh"
+        assert read_session_token(cfg) == .Some("atapi_hub_tok_1")
+
+        // run_logout clears session, hub_session, and hub_user_id
+        assert run_logout(cfg) == 0u8
+        assert read_cli_session_token(cfg).is_none()
+        assert read_hub_session_token(cfg).is_none()
+        assert read_hub_user_id(cfg).is_none()
+        assert read_session_token(cfg).is_none()
+    }
+}
+
+test "hub_sync: Hub OAuth device-code flow (401 pending -> 200 complete), Bearer header, and account link (200 & 409)" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, OpenSslNative, SysNative, DaemonNative } {
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-hub-oauth")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+
+        let port_file = "${root}/port.txt"
+        let req_log = "${root}/req.log"
+        let srv_py = "${root}/mock_hub.py"
+        let py = std.bytes.Bytes.with_capacity(3072u64)
+        py.push_str("import http.server, json, os, sys, urllib.parse\n")
+        py.push_str("root = sys.argv[1]\n")
+        py.push_str("req_log = os.path.join(root, 'req.log')\n")
+        py.push_str("state = {'verify_calls': 0, 'link_calls': 0}\n")
+        py.push_str("class H(http.server.BaseHTTPRequestHandler):\n")
+        py.push_str("    def log_message(self, *a): pass\n")
+        py.push_str("    def send_json(self, code, obj):\n")
+        py.push_str("        b = json.dumps(obj).encode()\n")
+        py.push_str("        self.send_response(code)\n")
+        py.push_str("        self.send_header('Content-Type', 'application/json')\n")
+        py.push_str("        self.send_header('Content-Length', str(len(b)))\n")
+        py.push_str("        self.end_headers()\n")
+        py.push_str("        self.wfile.write(b)\n")
+        py.push_str("    def do_GET(self):\n")
+        py.push_str("        auth = self.headers.get('Authorization', '')\n")
+        py.push_str("        with open(req_log, 'a') as f: f.write(f'GET {self.path}|{auth}\\n')\n")
+        py.push_str("        u = urllib.parse.urlparse(self.path)\n")
+        py.push_str("        if u.path == '/auth/cli/verify':\n")
+        py.push_str("            qs = urllib.parse.parse_qs(u.query)\n")
+        py.push_str("            code = qs.get('code', [''])[0]\n")
+        py.push_str("            if code != 'abcd1234efgh5678':\n")
+        py.push_str("                self.send_json(400, {'error': 'bad code'})\n")
+        py.push_str("                return\n")
+        py.push_str("            state['verify_calls'] += 1\n")
+        py.push_str("            if state['verify_calls'] == 1:\n")
+        py.push_str("                self.send_json(401, {'error': 'pending'})\n")
+        py.push_str("                return\n")
+        py.push_str("            self.send_json(200, {'token': 'atapi_hub_tok_999', 'user_id': 'usr_42'})\n")
+        py.push_str("            return\n")
+        py.push_str("        if u.path == '/api/v0/record':\n")
+        py.push_str("            self.send_json(200, {'hosts': {}})\n")
+        py.push_str("            return\n")
+        py.push_str("        self.send_json(404, {})\n")
+        py.push_str("    def do_POST(self):\n")
+        py.push_str("        n = int(self.headers.get('Content-Length', '0'))\n")
+        py.push_str("        body = self.rfile.read(n).decode('utf-8', 'replace') if n > 0 else ''\n")
+        py.push_str("        auth = self.headers.get('Authorization', '')\n")
+        py.push_str("        with open(req_log, 'a') as f: f.write(f'POST {self.path}|{auth}|{body}\\n')\n")
+        py.push_str("        if self.path == '/auth/cli/code':\n")
+        py.push_str("            self.send_json(200, {'code': 'abcd1234efgh5678'})\n")
+        py.push_str("            return\n")
+        py.push_str("        if self.path == '/api/v0/account/link':\n")
+        py.push_str("            data = json.loads(body) if body else {}\n")
+        py.push_str("            if auth != 'Bearer atapi_hub_tok_999' or data.get('token') != 'legacy_cli_tok_1':\n")
+        py.push_str("                self.send_json(403, {'error': 'bad auth or token'})\n")
+        py.push_str("                return\n")
+        py.push_str("            state['link_calls'] += 1\n")
+        py.push_str("            if state['link_calls'] == 1:\n")
+        py.push_str("                self.send_json(200, {'linked': True})\n")
+        py.push_str("            else:\n")
+        py.push_str("                self.send_json(409, {'error': 'already linked'})\n")
+        py.push_str("            return\n")
+        py.push_str("        self.send_json(404, {})\n")
+        py.push_str("srv = http.server.HTTPServer(('127.0.0.1', 0), H)\n")
+        py.push_str("open(os.path.join(root, 'port.txt'), 'w').write(str(srv.server_address[1]))\n")
+        py.push_str("srv.serve_forever()\n")
+        let py_s = try { py.to_str()? } catch { _ => "" }
+        let _ = try { std.sys.write_text(srv_py, py_s)? } catch { _ => assert false }
+
+        let cmd = std.sys.command("python3")
+        std.sys.arg(mut cmd, srv_py)
+        std.sys.arg(mut cmd, root)
+        let opts = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            own_group: false,
+            reset_sigpipe: true,
+            detached: false,
+        }
+        let srv_opt: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(cmd, opts)?) } catch { _ => .None }
+        let .Some(srv) = srv_opt else { assert false; return }
+        defer std.sys.IoChild.abort(move srv)
+
+        let port_str = ""
+        for _w in 0i32..60i32 {
+            let p_opt: Option<str> = try { .Some(std.sys.Fs.read_text(port_file)?) } catch { _ => .None }
+            if p_opt is .Some(ps) {
+                let tr = ps.trim()
+                if tr.len() > 0u64 { port_str = tr; break }
+            }
+            DaemonNative.sleep_ms(50i64)
+        }
+        assert port_str.len() > 0u64
+
+        let base_url = "http://127.0.0.1:${port_str}"
+        let cfg = make_test_config("${root}/client")
+        cfg.sync_address = base_url.clone()
+        cfg.sync_protocol = "hub"
+
+        // 1. OAuth start -> poll (401 Pending -> 200 Complete)
+        let sess_opt: Option<HubAuthSession> = try { .Some(hub_auth_start(cfg, base_url)?) } catch { _ => .None }
+        let .Some(sess) = sess_opt else { assert false; return }
+        assert sess.code == "abcd1234efgh5678"
+        assert sess.short_code == "abcd1234"
+        assert sess.auth_url == "${base_url}/auth/cli?code=abcd1234efgh5678"
+
+        let (hub_tok, uid_opt) = try { hub_auth_wait_for_completion(cfg, sess, 20i64, 5u64)? } catch { _ => ("", Option<str>.None) }
+        assert hub_tok == "atapi_hub_tok_999"
+        assert uid_opt == .Some("usr_42")
+
+        // Persist Hub + CLI tokens and test account link (200 first call, 409 second call)
+        let _ = try { write_hub_session_token(cfg, hub_tok, uid_opt)? } catch { _ => assert false }
+        let _ = try { write_session_token(cfg, "legacy_cli_tok_1")? } catch { _ => assert false }
+        assert run_account_link(cfg) == 0u8
+        assert run_account_link(cfg) == 0u8
+
+        // 2. Verify sync_http_request_cfg sends Bearer for atapi_* and Token for legacy tokens
+        let r_hub = try { sync_http_request_cfg(cfg, http.Method.Get, "${base_url}/api/v0/record", .Some("atapi_hub_tok_999"), .None)? } catch { _ => HttpReply { status: 0u16, body: "" } }
+        assert r_hub.status == 200u16
+        let r_cli = try { sync_http_request_cfg(cfg, http.Method.Get, "${base_url}/api/v0/record", .Some("legacy_cli_tok_1"), .None)? } catch { _ => HttpReply { status: 0u16, body: "" } }
+        assert r_cli.status == 200u16
+
+        let log_text = try { std.sys.Fs.read_text(req_log)? } catch { _ => "" }
+        assert log_text.contains("GET /api/v0/record|Bearer atapi_hub_tok_999")
+        assert log_text.contains("GET /api/v0/record|Token legacy_cli_tok_1")
+        assert log_text.contains("POST /api/v0/account/link|Bearer atapi_hub_tok_999|{\"token\":\"legacy_cli_tok_1\"}")
+    }
+}
+
+test "hub_sync: PackIA frozen Atuin test vector & PackManifestV1 codec" {
+    provide { std.sys.Host } {
+        // Frozen Atuin vector from crates/atuin-client/src/packfile/record.rs
+        let ia = build_pack_ia(
+            "01020304-0506-0708-090a-0b0c0d0e0f10",
+            12345678910111213141u64,
+            "  this is the \0\0\0 manifest version\n",
+            "0a141e28-323c-4650-5a64-6e78828c96a0",
+            "@@ \0 TAG\0",
+        )
+        let expected = "{\"manifest_id\":\"01020304-0506-0708-090a-0b0c0d0e0f10\",\"manifest_idx\":12345678910111213141,\"manifest_version\":\"  this is the \\u0000\\u0000\\u0000 manifest version\\n\",\"host\":\"0a141e28-323c-4650-5a64-6e78828c96a0\",\"tag\":\"@@ \\u0000 TAG\\u0000\"}"
+        assert ia == expected
+
+        // UUID 16-byte round-trip
+        let ub = try { uuid_str_to_bytes("01020304-0506-0708-090a-0b0c0d0e0f10")? } catch { _ => [0u8; 16] }
+        assert ub[0] == 0x01u8 && ub[15] == 0x10u8
+        let us = try { uuid_bytes_to_str(ub[0..16])? } catch { _ => "" }
+        assert us == "01020304-0506-0708-090a-0b0c0d0e0f10"
+
+        // PackManifestV1 encode/parse round-trip
+        let m = PackManifestV1 {
+            host: "0a141e28-323c-4650-5a64-6e78828c96a0",
+            tag: "history",
+            start_idx: 0i64,
+            end_idx: 99i64,
+        }
+        let mbytes = try { encode_pack_manifest_v1(m)? } catch { _ => [] }
+        assert mbytes.len() > 10u64
+        assert std.bytes.eq(mbytes[0..3], b"001")
+        let rec = StoreRecord {
+            id: "01020304-0506-0708-090a-0b0c0d0e0f10",
+            idx: 0i64,
+            host: "0a141e28-323c-4650-5a64-6e78828c96a0",
+            tag: "packfile",
+            timestamp: 1_750_000_000_000_000_000i64,
+            version: "v1",
+            data: mbytes,
+            cek: [],
+        }
+        let parsed = try { parse_pack_manifest_v1(rec)? } catch { _ => { assert false; return } }
+        assert parsed.host == "0a141e28-323c-4650-5a64-6e78828c96a0"
+        assert parsed.tag == "history"
+        assert parsed.start_idx == 0i64
+        assert parsed.end_idx == 99i64
+
+        // Invalid range rejected
+        let bad_ok = try {
+            let _ = encode_pack_manifest_v1(PackManifestV1 {
+                host: "0a141e28-323c-4650-5a64-6e78828c96a0",
+                tag: "history",
+                start_idx: 50i64,
+                end_idx: 10i64,
+            })?
+            true
+        } catch { _ => false }
+        assert !bad_ok
+    }
+}
+
+test "hub_sync: pack_records_blob <-> unpack_records_blob round-trip, ZstdNative interop, and tamper/wrong-key rejection" {
+    provide { std.sys.Host, SodiumNative, ZstdNative } {
+        let key: [u8; 32] = [0x42u8; 32]
+        let wrong_key: [u8; 32] = [0x99u8; 32]
+        let host = "0a141e28-323c-4650-5a64-6e78828c96a0"
+
+        // Cross-check std.compress.zstd <-> ZstdNative (libzstd) RFC 8878 wire compatibility
+        let sample_payload: [u8] = b"atuin sync v2 packfile zstd cross-interop payload repeated repeated repeated 1234567890"
+        let lib_comp = try { zstd_compress(sample_payload, 12i32)? } catch { _ => [] }
+        let std_decomp = try { std.compress.zstd.decompress(lib_comp.view_of(), std.compress.zstd.DEFAULT_MAX_OUT)? } catch { _ => [] }
+        assert std.bytes.eq(std_decomp.view_of(), sample_payload)
+
+        let std_comp = std.compress.zstd.compress(sample_payload)
+        let lib_decomp = try { zstd_decompress(std_comp.view_of())? } catch { _ => [] }
+        assert std.bytes.eq(lib_decomp.view_of(), sample_payload)
+
+        // Build 3 encrypted history StoreRecords (idx 0, 1, 2)
+        let recs: Vec<StoreRecord> = []
+        let cmds: [str; 3] = ["git status", "blood test", "cargo clippy --all-targets"]
+        let ids: [str; 3] = [
+            "01950000-0000-7000-8000-000000000001",
+            "01950000-0000-7000-8000-000000000002",
+            "01950000-0000-7000-8000-000000000003",
+        ]
+        for i in 0u64..3u64 {
+            let entry = HistoryEntry {
+                id: "h_${i}",
+                timestamp: 1_750_000_000_000_000_000i64 + i.to_i64() * 1_000_000_000i64,
+                duration: 12_000_000i64,
+                exit: 0i64,
+                command: cmds[i].clone(),
+                cwd: "/work/batuin",
+                session: "sess_pack",
+                hostname: "workstation:alice",
+                deleted_at: .None,
+                author: .None,
+                intent: .None,
+                shell: .Some("zsh"),
+                author_kind: .None,
+            }
+            let mp = try { encode_history_create_msgpack(entry)? } catch { _ => [] }
+            let sr = try {
+                encrypt_store_record(ids[i], i.to_i64(), host, "history", entry.timestamp, "v2", mp.view_of(), key[0..32])?
+            } catch { _ => { assert false; return } }
+            recs.push(sr)
+        }
+
+        let manifest_data = try {
+            encode_pack_manifest_v1(PackManifestV1 {
+                host: host.clone(),
+                tag: "history",
+                start_idx: 0i64,
+                end_idx: 2i64,
+            })?
+        } catch { _ => [] }
+        let manifest = StoreRecord {
+            id: "0195ffff-0000-7000-8000-000000000001",
+            idx: 0i64,
+            host: host.clone(),
+            tag: "packfile",
+            timestamp: 1_750_000_010_000_000_000i64,
+            version: "v1",
+            data: manifest_data,
+            cek: [],
+        }
+
+        let blob = try { pack_records_blob(manifest.clone(), recs.view_of(), key[0..32])? } catch { _ => { assert false; return } }
+        assert blob.len() > 64u64
+
+        // Round-trip unpack and verify decrypted command contents
+        let unpacked = try { unpack_records_blob(manifest.clone(), blob.view_of(), key[0..32])? } catch { _ => { assert false; return } }
+        assert unpacked.len() == 3u64
+        for i in 0u64..3u64 {
+            assert unpacked[i].id == ids[i]
+            assert unpacked[i].idx == i.to_i64()
+            assert unpacked[i].host == host
+            assert unpacked[i].tag == "history"
+            let pt = try { decrypt_store_record(unpacked[i], key[0..32])? } catch { _ => [] }
+            let ev = try { decode_history_event_msgpack(pt.view_of())? } catch { _ => { assert false; return } }
+            match ev {
+                HistoryRecordEvent.Create { entry } => { assert entry.command == cmds[i] },
+                HistoryRecordEvent.Delete { .. } => assert false,
+            }
+        }
+
+        // Wrong key MUST fail
+        let wrong_ok = try {
+            let _ = unpack_records_blob(manifest.clone(), blob.view_of(), wrong_key[0..32])?
+            true
+        } catch { _ => false }
+        assert !wrong_ok
+
+        // Tampered blob MUST fail
+        let tampered = blob.clone()
+        let mid = tampered.len() / 2u64
+        tampered[mid] = tampered[mid] ^ 0xffu8
+        let tamper_ok = try {
+            let _ = unpack_records_blob(manifest.clone(), tampered.view_of(), key[0..32])?
+            true
+        } catch { _ => false }
+        assert !tamper_ok
+
+        // Mutated manifest idx (PackIA AAD mismatch) MUST fail
+        let bad_manifest = manifest.clone()
+        bad_manifest.idx = 7i64
+        let aad_ok = try {
+            let _ = unpack_records_blob(bad_manifest, blob.view_of(), key[0..32])?
+            true
+        } catch { _ => false }
+        assert !aad_ok
+    }
+}
+
+test "hub_sync: Sync v2 packfile download + expansion + rebuild AND capability + local pack + upload" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, OpenSslNative, SysNative, DaemonNative } {
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-hub-pack")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+
+        let host1 = "0195aaaa-0000-7000-8000-000000000010"
+        let cfg_seed = make_test_config("${root}/seed")
+        let key = try { load_or_create_key(cfg_seed.key_path)? } catch { _ => [0u8; 32] }
+
+        // Build 3 encrypted history records and 1 packfile blob
+        let recs: Vec<StoreRecord> = []
+        let cmds: [str; 3] = ["echo pack-zero", "echo pack-one", "echo pack-two"]
+        let rids: [str; 3] = [
+            "01951000-0000-7000-8000-000000000001",
+            "01951000-0000-7000-8000-000000000002",
+            "01951000-0000-7000-8000-000000000003",
+        ]
+        for i in 0u64..3u64 {
+            let e = HistoryEntry {
+                id: "pk_hist_${i}",
+                timestamp: 1_751_000_000_000_000_000i64 + i.to_i64() * 1_000_000_000i64,
+                duration: 5_000_000i64,
+                exit: 0i64,
+                command: cmds[i].clone(),
+                cwd: "/tmp/pack",
+                session: "s_pk",
+                hostname: "h_pk:user",
+                deleted_at: .None,
+                author: .None,
+                intent: .None,
+                shell: .Some("zsh"),
+                author_kind: .None,
+            }
+            let mp = try { encode_history_create_msgpack(e)? } catch { _ => [] }
+            let sr = try {
+                encrypt_store_record(rids[i], i.to_i64(), host1, "history", e.timestamp, "v2", mp.view_of(), key[0..32])?
+            } catch { _ => { assert false; return } }
+            recs.push(sr)
+        }
+
+        let mdata = try {
+            encode_pack_manifest_v1(PackManifestV1 {
+                host: host1.clone(),
+                tag: "history",
+                start_idx: 0i64,
+                end_idx: 2i64,
+            })?
+        } catch { _ => [] }
+        let manifest_id = "01952000-0000-7000-8000-000000000009"
+        let manifest_rec = StoreRecord {
+            id: manifest_id.clone(),
+            idx: 0i64,
+            host: host1.clone(),
+            tag: "packfile",
+            timestamp: 1_751_000_010_000_000_000i64,
+            version: "v1",
+            data: mdata,
+            cek: [],
+        }
+        let packed_blob = try { pack_records_blob(manifest_rec.clone(), recs.view_of(), key[0..32])? } catch { _ => { assert false; return } }
+        let manifest_wire = try { store_record_to_wire(manifest_rec.clone())? } catch { _ => { assert false; return } }
+        let manifest_json = encode_wire_records_json([manifest_wire][0..1])
+
+        let _ = try { std.sys.write_text("${root}/manifest.json", manifest_json)? } catch { _ => assert false }
+        let _ = try { std.sys.Fs.write_atomic("${root}/pack.bin", packed_blob.view_of())? } catch { _ => assert false }
+
+        let port_file = "${root}/port.txt"
+        let log_file = "${root}/srv.log"
+        let uploaded_bin = "${root}/uploaded.bin"
+        let srv_py = "${root}/mock_pack_srv.py"
+        let py = std.bytes.Bytes.with_capacity(4096u64)
+        py.push_str("import http.server, json, os, sys, urllib.parse\n")
+        py.push_str("root = sys.argv[1]\n")
+        py.push_str("manifest_recs = json.load(open(os.path.join(root, 'manifest.json')))\n")
+        py.push_str("pack_bytes = open(os.path.join(root, 'pack.bin'), 'rb').read()\n")
+        py.push_str("log_file = os.path.join(root, 'srv.log')\n")
+        py.push_str("uploaded_bin = os.path.join(root, 'uploaded.bin')\n")
+        py.push_str("class H(http.server.BaseHTTPRequestHandler):\n")
+        py.push_str("    def log_message(self, *a): pass\n")
+        py.push_str("    def send_json(self, code, obj):\n")
+        py.push_str("        b = json.dumps(obj).encode()\n")
+        py.push_str("        self.send_response(code)\n")
+        py.push_str("        self.send_header('Content-Type', 'application/json')\n")
+        py.push_str("        self.send_header('Content-Length', str(len(b)))\n")
+        py.push_str("        self.end_headers()\n")
+        py.push_str("        self.wfile.write(b)\n")
+        py.push_str("    def do_GET(self):\n")
+        py.push_str("        auth = self.headers.get('Authorization', '')\n")
+        py.push_str("        with open(log_file, 'a') as f: f.write(f'GET {self.path}|{auth}\\n')\n")
+        py.push_str("        u = urllib.parse.urlparse(self.path)\n")
+        py.push_str("        if u.path == '/api/v0/capabilities':\n")
+        py.push_str("            self.send_json(200, {'capabilities': {'sh.atuin.server/records.packfile': {'record_count': 2}}})\n")
+        py.push_str("            return\n")
+        py.push_str("        if u.path == '/api/v0/record':\n")
+        py.push_str("            if auth == 'Bearer atapi_upload_tok':\n")
+        py.push_str("                self.send_json(200, {'hosts': {}})\n")
+        py.push_str("                return\n")
+        py.push_str("            self.send_json(200, {'hosts': {'0195aaaa-0000-7000-8000-000000000010': {'packfile': 0, 'history': 2}}})\n")
+        py.push_str("            return\n")
+        py.push_str("        if u.path == '/api/v0/record/next':\n")
+        py.push_str("            qs = urllib.parse.parse_qs(u.query)\n")
+        py.push_str("            if qs.get('tag', [''])[0] == 'packfile':\n")
+        py.push_str("                self.send_json(200, manifest_recs)\n")
+        py.push_str("            else:\n")
+        py.push_str("                self.send_json(200, [])\n")
+        py.push_str("            return\n")
+        py.push_str("        if u.path == '/api/v0/packfiles/01952000-0000-7000-8000-000000000009':\n")
+        py.push_str("            port = self.server.server_address[1]\n")
+        py.push_str("            self.send_json(200, {'download_url': f'http://127.0.0.1:{port}/presigned/dl'})\n")
+        py.push_str("            return\n")
+        py.push_str("        if u.path == '/presigned/dl':\n")
+        py.push_str("            if auth != '':\n")
+        py.push_str("                self.send_json(400, {'error': 'presigned url must not receive Authorization'})\n")
+        py.push_str("                return\n")
+        py.push_str("            self.send_response(200)\n")
+        py.push_str("            self.send_header('Content-Type', 'application/octet-stream')\n")
+        py.push_str("            self.send_header('Content-Length', str(len(pack_bytes)))\n")
+        py.push_str("            self.end_headers()\n")
+        py.push_str("            self.wfile.write(pack_bytes)\n")
+        py.push_str("            return\n")
+        py.push_str("        self.send_json(404, {})\n")
+        py.push_str("    def do_POST(self):\n")
+        py.push_str("        n = int(self.headers.get('Content-Length', '0'))\n")
+        py.push_str("        body = self.rfile.read(n).decode('utf-8', 'replace') if n > 0 else ''\n")
+        py.push_str("        auth = self.headers.get('Authorization', '')\n")
+        py.push_str("        with open(log_file, 'a') as f: f.write(f'POST {self.path}|{auth}\\n')\n")
+        py.push_str("        if self.path == '/api/v0/packfiles':\n")
+        py.push_str("            port = self.server.server_address[1]\n")
+        py.push_str("            self.send_json(200, {'upload_url': f'http://127.0.0.1:{port}/presigned/ul'})\n")
+        py.push_str("            return\n")
+        py.push_str("        if self.path.startswith('/api/v0/packfiles/') and self.path.endswith('/confirm'):\n")
+        py.push_str("            self.send_json(200, {'ok': True})\n")
+        py.push_str("            return\n")
+        py.push_str("        if self.path == '/api/v0/record':\n")
+        py.push_str("            self.send_json(200, {'ok': True})\n")
+        py.push_str("            return\n")
+        py.push_str("        self.send_json(404, {})\n")
+        py.push_str("    def do_PUT(self):\n")
+        py.push_str("        n = int(self.headers.get('Content-Length', '0'))\n")
+        py.push_str("        data = self.rfile.read(n) if n > 0 else b''\n")
+        py.push_str("        auth = self.headers.get('Authorization', '')\n")
+        py.push_str("        with open(log_file, 'a') as f: f.write(f'PUT {self.path}|{auth}|{len(data)}\\n')\n")
+        py.push_str("        if self.path == '/presigned/ul':\n")
+        py.push_str("            if auth != '':\n")
+        py.push_str("                self.send_json(400, {'error': 'presigned PUT must not receive Authorization'})\n")
+        py.push_str("                return\n")
+        py.push_str("            open(uploaded_bin, 'wb').write(data)\n")
+        py.push_str("            self.send_json(200, {'ok': True})\n")
+        py.push_str("            return\n")
+        py.push_str("        self.send_json(404, {})\n")
+        py.push_str("srv = http.server.HTTPServer(('127.0.0.1', 0), H)\n")
+        py.push_str("open(os.path.join(root, 'port.txt'), 'w').write(str(srv.server_address[1]))\n")
+        py.push_str("srv.serve_forever()\n")
+        let py_s = try { py.to_str()? } catch { _ => "" }
+        let _ = try { std.sys.write_text(srv_py, py_s)? } catch { _ => assert false }
+
+        let cmd = std.sys.command("python3")
+        std.sys.arg(mut cmd, srv_py)
+        std.sys.arg(mut cmd, root)
+        let opts = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Null,
+            stdout: std.sys.Stream.Null,
+            stderr: std.sys.Stream.Null,
+            own_group: false,
+            reset_sigpipe: true,
+            detached: false,
+        }
+        let srv_opt: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(cmd, opts)?) } catch { _ => .None }
+        let .Some(srv) = srv_opt else { assert false; return }
+        defer std.sys.IoChild.abort(move srv)
+
+        let port_str = ""
+        for _w in 0i32..60i32 {
+            let p_opt: Option<str> = try { .Some(std.sys.Fs.read_text(port_file)?) } catch { _ => .None }
+            if p_opt is .Some(ps) {
+                let tr = ps.trim()
+                if tr.len() > 0u64 { port_str = tr; break }
+            }
+            DaemonNative.sleep_ms(50i64)
+        }
+        assert port_str.len() > 0u64
+
+        // Part A: Client 2 pulls packfile -> expands 3 history records -> rebuilds history.db
+        let cfg2 = make_test_config("${root}/client2")
+        cfg2.sync_address = "http://127.0.0.1:${port_str}"
+        let key_text = try { std.sys.Fs.read_text(cfg_seed.key_path)? } catch { _ => "" }
+        ensure_parent_dir(cfg2.key_path)
+        let _ = try { std.sys.write_text(cfg2.key_path, key_text)? } catch { _ => assert false }
+
+        let pulled = try { sync_pull_records(cfg2, "atapi_pack_tok", false)? } catch { _ => 0u64 }
+        // 3 expanded history records + 1 packfile manifest record = 4
+        assert pulled == 4u64
+        assert run_store_rebuild(cfg2, "history") == 0u8
+
+        let hdb2 = try { open_history_db(cfg2.db_path, true)? } catch { _ => { assert false; return } }
+        let h_rows = try { history_list(hdb2, .None, .None, false, 20u64)? } catch { _ => [] }
+        hdb2.close()
+        assert h_rows.len() == 3u64
+        let saw_p0 = false
+        let saw_p1 = false
+        let saw_p2 = false
+        for hr in h_rows {
+            if hr.command == "echo pack-zero" { saw_p0 = true }
+            if hr.command == "echo pack-one" { saw_p1 = true }
+            if hr.command == "echo pack-two" { saw_p2 = true }
+        }
+        assert saw_p0 && saw_p1 && saw_p2
+
+        // Part B: Capability query + local packing + packfile upload
+        let cfg3 = make_test_config("${root}/client3")
+        cfg3.sync_address = "http://127.0.0.1:${port_str}"
+        ensure_parent_dir(cfg3.key_path)
+        let _ = try { std.sys.write_text(cfg3.key_path, key_text)? } catch { _ => assert false }
+
+        assert fetch_packfile_cap(cfg3, "atapi_upload_tok") == .Some(2i64)
+        let rdb3 = try { open_records_db(cfg3.record_store_path, false)? } catch { _ => { assert false; return } }
+        let _ = try { store_insert_record(rdb3, recs[0].clone())? } catch { _ => assert false }
+        let _ = try { store_insert_record(rdb3, recs[1].clone())? } catch { _ => assert false }
+        rdb3.close()
+
+        let packed_manifests = try { try_pack_local_history(cfg3, host1, 2i64)? } catch { _ => [] }
+        assert packed_manifests.len() == 1u64
+        let pm_val = try { parse_pack_manifest_v1(packed_manifests[0].clone())? } catch { _ => { assert false; return } }
+        assert pm_val.start_idx == 0i64 && pm_val.end_idx == 1i64
+
+        let pushed = try { sync_push_records(cfg3, "atapi_upload_tok")? } catch { _ => 0u64 }
+        assert pushed == 3u64 // 2 history + 1 packfile manifest
+
+        // Verify uploaded packfile binary blob unpacks cleanly back into the 2 history records
+        let ul_bytes = try { std.sys.Fs.read(uploaded_bin)? } catch { _ => [] }
+        assert ul_bytes.len() > 64u64
+        let ul_unpacked = try { unpack_records_blob(packed_manifests[0].clone(), ul_bytes.view_of(), key[0..32])? } catch { _ => [] }
+        assert ul_unpacked.len() == 2u64
+
+        // Verify presigned GET and PUT sent ZERO Authorization, while API calls sent Bearer
+        let slog = try { std.sys.Fs.read_text(log_file)? } catch { _ => "" }
+        assert slog.contains("GET /api/v0/packfiles/${manifest_id}|Bearer atapi_pack_tok")
+        assert slog.contains("GET /presigned/dl|\n")
+        assert slog.contains("POST /api/v0/packfiles|Bearer atapi_upload_tok")
+        assert slog.contains("PUT /presigned/ul||")
+        assert slog.contains("/confirm|Bearer atapi_upload_tok")
+        // Expanding packfile first avoided fetching history individually over /record/next
+        assert !slog.contains("tag=history")
+    }
+}
+
+test "hub_sync: ai-session v1 & v2 zstd codec, unknown future version Held, and store rebuild into threads.db" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-hub-aisess")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let cfg = make_test_config(root)
+        let key = try { load_or_create_key(cfg.key_path)? } catch { _ => [0u8; 32] }
+        let host = "0195cccc-0000-7000-8000-000000000020"
+
+        // 1. v1 (uncompressed) message encode/decode round-trip
+        let m1 = AiSessionMessage {
+            id: "01953000-0000-7000-8000-000000000001",
+            harness: "claude-code",
+            session_id: "native-sess-alpha",
+            source_id: "src-msg-1",
+            parent_harness: .None,
+            parent_session_id: .None,
+            parent_kind: .None,
+            parent_source_id: .None,
+            timestamp_ns: 1_752_000_000_123_456_789i64,
+            role: "user",
+            text_content: "Implement Atuin Sync v2 packfiles",
+            content_json: "",
+            cwd: .Some("/repo/batuin"),
+            git_branch: .Some("feat/w1-track-b"),
+            model: .Some("claude-sonnet-4"),
+            session_title: .Some("Wave 1 Track B"),
+            turn_id: .Some("turn-1"),
+            atuin_id: .Some("01953000-0000-7000-8000-0000000000aa"),
+            provider: .None,
+        }
+        let enc_v1 = try { encode_ai_session_record(m1.clone(), "v1")? } catch { _ => [] }
+        assert enc_v1.len() > 10u64 && enc_v1[0] == 0u8
+        let dec_v1 = try { decode_ai_session_record(enc_v1.view_of(), "v1")? } catch { _ => { assert false; return } }
+        match dec_v1 {
+            AiSessionDecodeResult.Message { msg } => {
+                assert msg.id == m1.id
+                assert msg.harness == "claude-code"
+                assert msg.session_id == "native-sess-alpha"
+                assert msg.role == "user"
+                assert msg.text_content == "Implement Atuin Sync v2 packfiles"
+                assert msg.timestamp_ns == m1.timestamp_ns
+                assert msg.session_title == .Some("Wave 1 Track B")
+            },
+            _ => assert false,
+        }
+
+        // 2. v2/v3 (zstd-compressed) message encode/decode round-trip
+        let m2 = AiSessionMessage {
+            id: "01953000-0000-7000-8000-000000000002",
+            harness: "claude-code",
+            session_id: "native-sess-alpha",
+            source_id: "src-msg-2",
+            parent_harness: .None,
+            parent_session_id: .None,
+            parent_kind: .None,
+            parent_source_id: .Some("src-msg-1"),
+            timestamp_ns: 1_752_000_005_000_000_000i64,
+            role: "assistant",
+            text_content: "Done! Packfiles and Hub OAuth are implemented.",
+            content_json: "",
+            cwd: .Some("/repo/batuin"),
+            git_branch: .Some("feat/w1-track-b"),
+            model: .Some("claude-sonnet-4"),
+            session_title: .Some("Wave 1 Track B"),
+            turn_id: .Some("turn-1"),
+            atuin_id: .Some("01953000-0000-7000-8000-0000000000aa"),
+            provider: .Some("anthropic"),
+        }
+        let enc_v2 = try { encode_ai_session_record(m2.clone(), "v2")? } catch { _ => [] }
+        assert enc_v2.len() > 8u64 && enc_v2[0] == 0u8
+        // Check zstd frame magic (28 b5 2f fd LE) immediately after kind byte 0
+        assert enc_v2[1] == 0x28u8 && enc_v2[2] == 0xb5u8 && enc_v2[3] == 0x2fu8 && enc_v2[4] == 0xfdu8
+        let dec_v2 = try { decode_ai_session_record(enc_v2.view_of(), "v3")? } catch { _ => { assert false; return } }
+        match dec_v2 {
+            AiSessionDecodeResult.Message { msg } => {
+                assert msg.id == m2.id
+                assert msg.role == "assistant"
+                assert msg.text_content == "Done! Packfiles and Hub OAuth are implemented."
+                assert msg.provider == .Some("anthropic")
+            },
+            _ => assert false,
+        }
+
+        // 3. Unknown future version ("v99") => Held; retired ("v0") => Skipped
+        let future_bytes: Vec<u8> = [0u8, 0x01u8, 0x02u8, 0x03u8]
+        let dec_v99 = try { decode_ai_session_record(future_bytes.view_of(), "v99")? } catch { _ => { assert false; return } }
+        let is_held = match dec_v99 { AiSessionDecodeResult.Held { .. } => true, _ => false }
+        assert is_held
+
+        let dec_v0 = try { decode_ai_session_record(future_bytes.view_of(), "v0")? } catch { _ => { assert false; return } }
+        let is_skipped = match dec_v0 { AiSessionDecodeResult.Skipped { .. } => true, _ => false }
+        assert is_skipped
+
+        // 4. Second session + deletion tombstone to verify ai-thread replay in rebuild
+        let m3 = AiSessionMessage {
+            id: "01953000-0000-7000-8000-000000000003",
+            harness: "codex",
+            session_id: "native-sess-deleted",
+            source_id: "src-del-1",
+            parent_harness: .None,
+            parent_session_id: .None,
+            parent_kind: .None,
+            parent_source_id: .None,
+            timestamp_ns: 1_752_000_010_000_000_000i64,
+            role: "user",
+            text_content: "This thread will be deleted",
+            content_json: "",
+            cwd: .Some("/tmp"),
+            git_branch: .None,
+            model: .None,
+            session_title: .Some("To Delete"),
+            turn_id: .None,
+            atuin_id: .None,
+            provider: .None,
+        }
+        let enc_m3 = try { encode_ai_session_record(m3.clone(), "v2")? } catch { _ => [] }
+        let tomb_mp = try {
+            encode_ai_thread_delete_tombstone("", "codex", "native-sess-deleted", 1_752_000_020_000_000_000i64)?
+        } catch { _ => [] }
+
+        // Insert encrypted records into records.db
+        let rdb = try { open_records_db(cfg.record_store_path, false)? } catch { _ => { assert false; return } }
+        let r0 = try { encrypt_store_record(m1.id, 0i64, host, "ai-session", m1.timestamp_ns, "v1", enc_v1.view_of(), key[0..32])? } catch { _ => { assert false; return } }
+        let r1 = try { encrypt_store_record(m2.id, 1i64, host, "ai-session", m2.timestamp_ns, "v3", enc_v2.view_of(), key[0..32])? } catch { _ => { assert false; return } }
+        let r2 = try { encrypt_store_record("01953000-0000-7000-8000-000000000099", 2i64, host, "ai-session", 1_752_000_006_000_000_000i64, "v99", future_bytes.view_of(), key[0..32])? } catch { _ => { assert false; return } }
+        let r3 = try { encrypt_store_record(m3.id, 3i64, host, "ai-session", m3.timestamp_ns, "v2", enc_m3.view_of(), key[0..32])? } catch { _ => { assert false; return } }
+        let rt = try { encrypt_store_record("01954000-0000-7000-8000-000000000001", 0i64, host, "ai-thread", 1_752_000_020_000_000_000i64, "v1", tomb_mp.view_of(), key[0..32])? } catch { _ => { assert false; return } }
+        let _ = try { store_insert_record(rdb, r0)? } catch { _ => assert false }
+        let _ = try { store_insert_record(rdb, r1)? } catch { _ => assert false }
+        let _ = try { store_insert_record(rdb, r2)? } catch { _ => assert false }
+        let _ = try { store_insert_record(rdb, r3)? } catch { _ => assert false }
+        let _ = try { store_insert_record(rdb, rt)? } catch { _ => assert false }
+        rdb.close()
+
+        // Verify + rebuild ("ai-session" and "all") succeed with v99 Held cleanly
+        assert run_store_verify(cfg) == 0u8
+        assert run_store_rebuild(cfg, "ai-session") == 0u8
+        assert run_store_rebuild(cfg, "all") == 0u8
+
+        // Check materialized threads.db: alpha has 2 messages, deleted thread is soft-deleted
+        let tdb = try { open_threads_db("${cfg.data_dir}/threads.db", true)? } catch { _ => { assert false; return } }
+        let active_threads = try { threads_list_query(tdb, .None, .None, .None, true, 50u64)? } catch { _ => [] }
+        tdb.close()
+        assert active_threads.len() == 1u64
+        assert active_threads[0].harness == "claude-code"
+        assert active_threads[0].session_id == "native-sess-alpha"
+        assert active_threads[0].title == "Wave 1 Track B"
+        assert active_threads[0].message_count == 2i64
+    }
+}
