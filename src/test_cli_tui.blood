@@ -396,7 +396,7 @@ test "cli_tui: resolve_cli_bin_name, bin_name=atuin across 6 shells, zsh &! diso
     assert resolve_cli_bin_name("") == "batuin"
     assert resolve_cli_bin_name("   ") == "batuin"
     assert resolve_cli_bin_name("atuin") == "atuin"
-    assert resolve_cli_bin_name("/home/minpeter/.atuin/bin/atuin") == "atuin"
+    assert resolve_cli_bin_name("/home/user/.atuin/bin/atuin") == "atuin"
     assert resolve_cli_bin_name("/usr/local/bin/atuin/") == "atuin"
     assert resolve_cli_bin_name("./target/batuin") == "batuin"
 
@@ -722,7 +722,7 @@ test "cli_tui: search -i filter propagation and format_history_line placeholders
             command: "git status",
             cwd: "/home/dev/repo",
             session: "sess1",
-            hostname: "workstation:minpeter",
+            hostname: "workstation:alice",
             deleted_at: .None,
             author: .Some("claude"),
             intent: .Some("check repo state"),
@@ -737,7 +737,7 @@ test "cli_tui: search -i filter propagation and format_history_line placeholders
         )
         assert formatted.contains("1m ago")
         assert formatted.contains("250ms")
-        assert formatted.contains("|git status|/home/dev/repo|/home/dev/repo|workstation|minpeter|0|claude|check repo state|zsh")
+        assert formatted.contains("|git status|/home/dev/repo|/home/dev/repo|workstation|alice|0|claude|check repo state|zsh")
     }
 }
 
@@ -1157,5 +1157,92 @@ test "cli_tui: Track 1 (3,4,9) Inspect r/s/t + multi-run + output.db + history_c
             TuiOutcome.Edit { cmd } => assert cmd == "git status",
             _ => assert false,
         }
+    }
+}
+
+test "cli_tui: show_help=false hides header and keeps selected row visible across styles and narrow widths" {
+    provide { std.sys.Host, SqliteNative, SysNative } {
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-showhelp")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let db_path = "${root}/history.db"
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db(db_path, false)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { assert false; return }
+        defer db.close()
+
+        let now_ns = 1_750_000_000_000_000_000i64
+        let entries: [HistoryEntry; 3] = [
+            HistoryEntry { id: "h1", timestamp: now_ns - 30_000_000_000i64, duration: 12_000_000i64, exit: 0i64, command: "echo alpha", cwd: "/work", session: "s1", hostname: "box:alice", deleted_at: .None, author: .Some("alice"), intent: .None, shell: .Some("zsh"), author_kind: .None },
+            HistoryEntry { id: "h2", timestamp: now_ns - 20_000_000_000i64, duration: 15_000_000i64, exit: 0i64, command: "echo beta", cwd: "/work", session: "s1", hostname: "box:alice", deleted_at: .None, author: .Some("alice"), intent: .None, shell: .Some("zsh"), author_kind: .None },
+            HistoryEntry { id: "h3", timestamp: now_ns - 10_000_000_000i64, duration: 18_000_000i64, exit: 0i64, command: "echo gamma selected_command_marker_for_narrow_wrap_verification_1234567890", cwd: "/work", session: "s1", hostname: "box:alice", deleted_at: .None, author: .Some("alice"), intent: .None, shell: .Some("zsh"), author_kind: .None },
+        ]
+        for e in entries {
+            let _ = try { history_save(db, e)? } catch { _ => assert false }
+        }
+        let table = try { history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, true, 0u64)? } catch { _ => HistoryTable.empty() }
+        assert table.rows == 3u64
+
+        let st = BatuinTuiState.new(
+            move table, "", FilterMode.Global, SearchMode.Fuzzy,
+            "box:alice", "s1", "/work", "", false,
+            now_ns, 0i64, true, "return-original",
+        )
+        st.configure(KeymapMode.Emacs, false, "compact", db_path)
+        st.show_help = false
+        st.show_tabs = true
+        st.show_preview = true
+
+        // 1. Compact mode, normal (invert=false), 80x15
+        let app = tui.TestApp.new<TuiMsg>(80u16, 15u16)
+        app.rt.set_theme(tui.Theme {})
+        st.set_viewport_size(15u64, 80u64)
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert !app.contains("Batuin v0.1.0")
+        assert app.contains(" > ")
+        assert app.contains("echo gamma")
+        assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
+
+        // 2. Full mode, normal (invert=false), 80x15
+        st.style = "full"
+        st.set_viewport_size(15u64, 80u64)
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert !app.contains("Batuin v0.1.0")
+        assert app.contains(" > ")
+        assert app.contains("echo gamma")
+        assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
+
+        // 3. Compact mode, inverted (invert=true) with show_tabs=false, 80x15
+        st.style = "compact"
+        st.invert = true
+        st.show_tabs = false
+        st.set_viewport_size(15u64, 80u64)
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert !app.contains("Batuin v0.1.0")
+        assert app.contains(" > ")
+        assert app.contains("echo gamma")
+        assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
+
+        // 4. Narrow 60x12 viewport with long wrapping command preview (tests cols-aware list_rows)
+        let narrow = tui.TestApp.new<TuiMsg>(60u16, 12u16)
+        narrow.rt.set_theme(tui.Theme {})
+        st.style = "compact"
+        st.invert = false
+        st.show_tabs = true
+        st.set_viewport_size(12u64, 60u64)
+        let _ = narrow.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert !narrow.contains("Batuin v0.1.0")
+        assert narrow.contains(" > ")
+        assert tui.lint_layout(narrow.rt.view.decl, narrow.rt.laid).len() == 0u64
+
+        // 5. Inspect view (Ctrl+O) with show_help=false keeps footer visible with zero layout lint issues
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 111u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert st.show_inspector
+        tui_load_inspector_data(mut st)
+        let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert !app.contains("Batuin v0.1.0")
+        assert app.contains("Selected run")
+        assert app.contains("<esc>: search")
+        assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
     }
 }

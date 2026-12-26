@@ -40,9 +40,9 @@ test "r2c sync_v1: libsodium secretbox encrypt/decrypt round-trip, tamper & wron
             command: "git log --graph --oneline -n 10",
             cwd: "/workspace/batuin",
             session: "0194abc1000070008000000000000022",
-            hostname: "devbox:minpeter",
+            hostname: "devbox:alice",
             deleted_at: .None,
-            author: .Some("minpeter"),
+            author: .Some("alice"),
             intent: .Some("inspect commits"),
             shell: .Some("zsh"),
             author_kind: .Some(0i64),
@@ -66,7 +66,7 @@ test "r2c sync_v1: libsodium secretbox encrypt/decrypt round-trip, tamper & wron
         assert dec.cwd == entry.cwd
         assert dec.session == entry.session
         assert dec.hostname == entry.hostname
-        assert dec.author == .Some("minpeter")
+        assert dec.author == .Some("alice")
         assert dec.intent == .Some("inspect commits")
         assert dec.shell == .Some("zsh")
         assert dec.author_kind == .Some(0i64)
@@ -305,9 +305,9 @@ test "r2c sync_v1: GET /sync/count, paginated GET /sync/history, POST /sync/hist
             command: "blood check --all-errors",
             cwd: "/local/work",
             session: "s_loc",
-            hostname: "workstation:minpeter",
+            hostname: "workstation:alice",
             deleted_at: .None,
-            author: .Some("minpeter"),
+            author: .Some("alice"),
             intent: .None,
             shell: .Some("zsh"),
             author_kind: .None,
@@ -320,9 +320,9 @@ test "r2c sync_v1: GET /sync/count, paginated GET /sync/history, POST /sync/hist
             command: "blood test",
             cwd: "/local/work",
             session: "s_loc",
-            hostname: "workstation:minpeter",
+            hostname: "workstation:alice",
             deleted_at: .None,
-            author: .Some("minpeter"),
+            author: .Some("alice"),
             intent: .None,
             shell: .Some("zsh"),
             author_kind: .None,
@@ -377,7 +377,7 @@ test "r2c sync_v1: GET /sync/count, paginated GET /sync/history, POST /sync/hist
                 let u0_ts = match u0.get_view("timestamp") { .Some(v) => v.as_str() ?? "", .None => "" }
                 let u0_data = match u0.get_view("data") { .Some(v) => v.as_str() ?? "", .None => "" }
                 assert u0_id == "loc_v1_001"
-                assert u0_host == "workstation:minpeter"
+                assert u0_host == "workstation:alice"
                 assert u0_ts.contains("T") && u0_ts.ends_with("Z")
                 let dec_u0_opt: Option<HistoryEntry> = try { .Some(sync_v1_decrypt_entry(u0_data, key[0..32])?) } catch { _ => .None }
                 let .Some(dec_u0) = dec_u0_opt else { assert false; return }
@@ -397,9 +397,9 @@ test "r2c sync_v1: GET /sync/count, paginated GET /sync/history, POST /sync/hist
             command: "echo incremental_only",
             cwd: "/local/work",
             session: "s_loc",
-            hostname: "workstation:minpeter",
+            hostname: "workstation:alice",
             deleted_at: .None,
-            author: .Some("minpeter"),
+            author: .Some("alice"),
             intent: .None,
             shell: .Some("zsh"),
             author_kind: .None,

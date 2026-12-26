@@ -253,12 +253,12 @@ priv fn compute_tui_preview_rows(s: BatuinTuiState, total_rows: u64, cols: u64) 
     }
 }
 
-/// Computes the exact number of visible history list rows for a terminal height `total_rows`.
-pub fn compute_tui_list_rows(s: BatuinTuiState, total_rows: u64) -> u64 {
+/// Computes the exact number of visible history list rows for terminal dimensions `(total_rows, cols)`.
+pub fn compute_tui_list_rows_for(s: BatuinTuiState, total_rows: u64, cols: u64) -> u64 {
     let full_style = is_full_tui_style(s, total_rows)
     let help_h: u64 = if s.show_help { 1u64 } else { 0u64 }
     let tabs_h: u64 = if s.show_tabs { 1u64 } else { 0u64 }
-    let pv_lines = compute_tui_preview_rows(s, total_rows, 100u64)
+    let pv_lines = compute_tui_preview_rows(s, total_rows, cols)
     let chrome: u64 = if full_style {
         // header(help_h) + tabs(tabs_h) + top/bot border(2) + divider(1) + prompt(1) + (pv_lines > 0 ? 1+pv_lines : 0)
         help_h + tabs_h + 4u64 + (if pv_lines > 0u64 { 1u64 + pv_lines } else { 0u64 })
@@ -267,6 +267,11 @@ pub fn compute_tui_list_rows(s: BatuinTuiState, total_rows: u64) -> u64 {
         help_h + tabs_h + 1u64 + pv_lines
     }
     if total_rows > chrome { total_rows - chrome } else { 1u64 }
+}
+
+/// Computes the exact number of visible history list rows for a terminal height `total_rows`.
+pub fn compute_tui_list_rows(s: BatuinTuiState, total_rows: u64) -> u64 {
+    compute_tui_list_rows_for(s, total_rows, 100u64)
 }
 
 /// Keeps `s.scroll_top` synchronized so `s.selected` is always within `[s.scroll_top, s.scroll_top + s.visible_rows)`
@@ -296,6 +301,12 @@ pub fn BatuinTuiState.sync_scroll(mut s: BatuinTuiState) {
     if s.scroll_top + vis > n {
         s.scroll_top = n - vis
     }
+}
+
+/// Updates the tracked visible list rows from terminal dimensions `(total_rows, total_cols)` and reconciles `scroll_top`.
+pub fn BatuinTuiState.set_viewport_size(mut s: BatuinTuiState, total_rows: u64, total_cols: u64) {
+    s.visible_rows = compute_tui_list_rows_for(s, total_rows, total_cols)
+    s.sync_scroll()
 }
 
 /// Updates the tracked visible list rows from total terminal height and reconciles `scroll_top`.
@@ -1093,7 +1104,7 @@ priv fn draw_atuin_inspector_view(s: BatuinTuiState, mut v: tui.View<TuiMsg>, co
     let .Some(sel_ent) = sel_opt else { return }
 
     let inner_w = if cols > 6u64 { cols - 6u64 } else { 20u64 }
-    let header_h: u64 = 1u64 + (if s.show_tabs { 1u64 } else { 0u64 })
+    let header_h: u64 = (if s.show_help { 1u64 } else { 0u64 }) + (if s.show_tabs { 1u64 } else { 0u64 })
 
     // Sub-tabs line (`  [r] Runs │ [s] Session │ [t] Stats`)
     let st_active = tui.Style { foreground: c_white, background: bg, bold: true, reverse: true }
@@ -1374,7 +1385,7 @@ pub fn draw_batuin_tui(s: BatuinTuiState, mut v: tui.View<TuiMsg>) {
     let total_cols = v.cols.to_u64()
     let full_style = is_full_tui_style(s, total_rows)
     let pv_rows = compute_tui_preview_rows(s, total_rows, total_cols)
-    let list_rows = compute_tui_list_rows(s, total_rows)
+    let list_rows = compute_tui_list_rows_for(s, total_rows, total_cols)
     let inner_cols = if full_style && total_cols > 4u64 { total_cols - 4u64 } else if total_cols > 2u64 { total_cols - 2u64 } else { 40u64 }
     let cmd_max_cols = if inner_cols > 19u64 { inner_cols - 19u64 } else { 20u64 }
 
@@ -1387,7 +1398,7 @@ pub fn draw_batuin_tui(s: BatuinTuiState, mut v: tui.View<TuiMsg>) {
 
     // Inspector tab view (Ctrl+O)
     if s.show_inspector && (s.hits.len() > 0u64 && s.selected < s.hits.len() || s.inspect_runs.len() > 0u64 || s.inspect_session.len() > 0u64) {
-        draw_atuin_header(s, mut v, total_cols)
+        if s.show_help { draw_atuin_header(s, mut v, total_cols) }
         if s.show_tabs { draw_atuin_tabs(s, mut v) }
         draw_atuin_inspector_view(s, mut v, total_cols, total_rows)
         return
@@ -1395,7 +1406,7 @@ pub fn draw_batuin_tui(s: BatuinTuiState, mut v: tui.View<TuiMsg>) {
 
     // Normal (`invert=false`) puts header + tabs at top; Inverted (`invert=true`) puts them at bottom!
     if !s.invert {
-        draw_atuin_header(s, mut v, total_cols)
+        if s.show_help { draw_atuin_header(s, mut v, total_cols) }
         if s.show_tabs { draw_atuin_tabs(s, mut v) }
     }
 
@@ -1498,7 +1509,7 @@ pub fn draw_batuin_tui(s: BatuinTuiState, mut v: tui.View<TuiMsg>) {
     // Inverted (`invert=true`) places tabs + header at the bottom below the box
     if s.invert {
         if s.show_tabs { draw_atuin_tabs(s, mut v) }
-        draw_atuin_header(s, mut v, total_cols)
+        if s.show_help { draw_atuin_header(s, mut v, total_cols) }
     }
 }
 
@@ -1846,8 +1857,8 @@ priv fn handle_inspector_key(mut s: BatuinTuiState, code: u32, ctrl: bool, alt: 
 /// Processes one decoded terminal input event and mutates `s`.
 /// Pure state-machine handler (callable from headless tests without TTY/RegexNative).
 pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action needs { SysNative } {
-    if ev is terminal.Event.Resize { rows, .. } {
-        s.set_viewport_rows(rows.to_u64())
+    if ev is terminal.Event.Resize { cols, rows, .. } {
+        s.set_viewport_size(rows.to_u64(), cols.to_u64())
         return tui.Action.Redraw
     }
     let terminal.Event.Key { code, mods, kind, .. } = ev else {
@@ -2442,7 +2453,7 @@ pub fn run_interactive_search_filtered(
         wake,
         inbox,
         { mut s, mut v =>
-            s.set_viewport_rows(v.rows.to_u64())
+            s.set_viewport_size(v.rows.to_u64(), v.cols.to_u64())
             draw_batuin_tui(s, mut v)
         },
         { mut _s, move _msg => tui.Action.None },
