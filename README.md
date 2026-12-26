@@ -17,8 +17,8 @@ A compact, **MIT clean-room** Atuin-compatible shell history & Sync v1/v2 client
   - All HTTPS transport runs through OpenSSL 3.x (`csrc/batuin_openssl.c` + `OpenSslTls` layer on `pkg/http`), with full TLS 1.3 and system/custom CA (`BATUIN_CA_CERT`) verification.
   - Zero usage of Blood pre-alpha `std.crypto`, `pkg/tls`, or `pkg/jwt`.
 - **Compact & fast**:
-  - **4.92 MiB (`10.2×` smaller)** portable release binary (`libsodium` static, system `libsqlite3`/`libssl`/`libcrypto` dynamic) vs. `atuin 18.24.5`'s **50.23 MiB**.
-  - **11.33 MiB (`4.4×` smaller)** apples-to-apples static build linking the same static OpenSSL & SQLite archives as `atuin 18.24.5`.
+  - **~5.8 MiB (`~8.7×` smaller)** portable release binary (`libsodium` static; system `libsqlite3`/`libssl`/`libcrypto`/`libzstd` dynamic; `v0.1.1` baseline was `4.92 MiB` / `10.2×`) vs. `atuin 18.24.5`'s **50.23 MiB**.
+  - **11.33 MiB (`4.4×` smaller)** apples-to-apples static build measured on `v0.1.1` linking the same static OpenSSL & SQLite archives as `atuin 18.24.5`.
   - `~8.5 MiB` shell-hook RSS (**2.7× lower**) and **<1 ms p50** per-keystroke TUI fuzzy search + frame render on a `67.4 MiB` / 126K-row real history database.
 
 ## Benchmarks & Binary Size Breakdown vs. Atuin 18.24.5
@@ -44,8 +44,8 @@ Measured on Linux `x86_64` against a real `67.4 MiB` / `126,418`-row `history.db
 
 | Status | Subsystems & Details |
 | --- | --- |
-| **Solid / Interoperable** | `history.db` schema; `records.db` PASETO v4.local + PASERK PIE + Sync v1/v2 (self-hosted + Atuin Hub OAuth/Bearer + zstd Packfiles + `ai-session` record sync); interactive `Ctrl+R` search & query operators (`r/regex/`, `\|`, `^`, `$`, `'`, `!`), Frecency (`smart_sort`), custom TOML themes, mouse support, native OS clipboard (`wl-copy`/`xclip`/`xsel`/`pbcopy` + OSC-52), `ui.columns`, `preview.strategy`, `[tmux]` popups, custom `[keymap.*]`; 12 shell importers; 6 shell `init` scripts; `kv`; `stats` (with `command_chaining`); `wrapped`; `update`; basic `mcp` tools; `output` capture with secret redaction & bounds. |
-| **Simplified / Partial** | `daemon` (core `history.proto` + HPACK Huffman wired, 7 RPCs vs. Atuin's full 4-service daemon & systemd/launchd); `scripts` (`{{ var }}` + `default()`, not full `minijinja`); `threads`/`resume` (manual import/push/picker + `ai-session` record sync/rebuild, no live file watcher yet); `hook` (Claude Code only); `ai` (single-shot OpenAI-compatible command generator, not Atuin's full multi-turn tool-calling agent); `output`/`pty-proxy` (SQLite+FTS5 with ANSI stripping & secret redaction, not `vt100`+`fjall`); `config.toml` (core/TUI/theme/tmux/keymap keys wired; remaining daemon/threads/pty-proxy keys parsed for compatibility with clear warnings in `config get`/`set`/`print` and `doctor`). |
+| **Solid / Interoperable** | `history.db` schema; `records.db` PASETO v4.local + PASERK PIE + Sync v1/v2 (self-hosted + Atuin Hub OAuth/Bearer + zstd Packfiles + `ai-session` record sync); interactive `Ctrl+R` search & query operators (`r/regex/`, `\|`, `^`, `$`, `'`, `!`), Frecency (`smart_sort`), custom TOML themes, mouse support, native OS clipboard (`wl-copy`/`xclip`/`xsel`/`pbcopy` + OSC-52), `ui.columns`, `preview.strategy`, `[tmux]` popups, custom `[keymap.*]`; full `daemon` (`history.History` + `search.Search` gRPC over Unix/loopback TCP/systemd socket, `autostart`, live `threads.capture` watcher); `pty-proxy` VT100 virtual terminal screen renderer with alt-screen filtering, secret redaction & FTS5 `output.db`; `scripts` Mini-Jinja2 (`if`/`elif`/`else`/`for`/chained filters + TTY var prompting); `stats` natural-language dates + `dialect` (`us`/`uk`) + `command_chaining`; 12 shell importers; 6 shell `init` scripts (with `pty_proxy.enabled`) & full 6-shell `gen-completions`; 9-agent `hook install` & auto-detect `mcp install`; `threads`/`resume` (including OpenCode v2 SQLite importer); `ai` (OpenAI + Anthropic Messages SSE streaming & multi-turn chat); `kv`; `wrapped`; `update`. |
+| **Simplified / Partial** | `ai` (SSE streaming + multi-turn chat + OpenAI/Anthropic protocols, without Atuin's full tool-calling agent FSM); `output` storage (SQLite+FTS5 instead of `fjall` LSM); `config.toml` (only 4 deferred keys — `update_check`, `update_channel`, `local_timeout`, `prefers_reduced_motion` — remain parsed-only with warnings in `config` and `doctor`). |
 | **Not Implemented** | Tree-sitter syntax highlighting (uses lightweight lexer-based syntax highlighting); Windows builds. |
 
 ## Quick Install (Prebuilt Binary)
@@ -87,10 +87,10 @@ blood test --show-output
   - `batuin output search|show|list|capture|clean` (local `output.db` with SQLite FTS5 search, ANSI stripping, secret redaction & line-range slicing)
   - `batuin stats [-c N] [-n N] [--filter-mode ...] [PERIOD...]` (supports `command_chaining`, `common_subcommands`, `common_prefix`, `ignored_commands`) & `batuin wrapped [YEAR]`
 - **AI, Threads & MCP**:
-  - `batuin ai [inline] [-v] [--api-endpoint URL] [--api-token TOK] [--model M] <PROMPT...>` (single-shot OpenAI-compatible generator over OpenSSL HTTPS)
-  - `batuin threads list|show|search|push|tail|import|resume|enable` & `batuin resume [--print] [--in HARNESS] [--fork] [--filter-mode ...]` (manual import/push/picker)
-  - `batuin mcp [install [AGENT]]` (JSON-RPC 2.0 stdio server exposing `atuin_history`, `atuin_output`, `atuin_output_search`, `atuin_threads_list`, `atuin_threads_search`, `atuin_threads_read`, `atuin_stats`)
-  - `batuin hook [install claude-code | claude-code]` (Claude Code JSON settings merge + PreToolUse/PostToolUse capture)
+  - `batuin ai [inline] [--chat|--multi-turn] [--protocol openai|anthropic] [--no-stream] [-v] [--api-endpoint URL] [--api-token TOK] [--model M] [PROMPT...]` (OpenAI & Anthropic Messages SSE streaming + interactive multi-turn chat over OpenSSL HTTPS)
+  - `batuin threads list|show|search|push|tail|import|resume|enable` & `batuin resume [--print] [--in HARNESS] [--fork] [--filter-mode ...]` (OpenCode v2 SQLite + JSON/JSONL importers, daemon live watcher, `ai-session` Sync v2)
+  - `batuin mcp [install [AGENT|auto]]` (JSON-RPC 2.0 stdio server + auto-detect install across Claude Code, Cursor, Codex, OpenCode, Gemini, Windsurf, Pi, OMP, Grok, Amp, Copilot, Kiro)
+  - `batuin hook [install [HARNESS|all] | <HARNESS>]` (all 9 coding-agent harnesses: `claude-code`, `codex`, `copilot`, `opencode`, `pi`, `omp`, `grok`, `amp`, `kiro`)
 - **Sync v1/v2 & Account (self-hosted & Atuin Hub)**:
   - `batuin register`, `batuin login [--hub]`, `batuin logout`, `batuin status`, `batuin sync [--force]` (supports Atuin Hub browser/device-code OAuth + `Bearer` tokens, Sync v2 zstd Packfiles, and `ai-session` records)
   - `batuin account login [--hub]|register|logout|delete|change-password|link` (flag, env, stdin, and POSIX termios no-echo TTY prompt paths)
@@ -98,14 +98,14 @@ blood test --show-output
   - `batuin kv set|get|delete|list|rebuild` (`kv.db` + encrypted `records.db`)
   - `batuin store status|rebuild|rekey|compact|purge|verify|push|pull` (`history|kv|dotfiles|scripts|all`, 129B compact binary CEK & PASETO v4)
   - `batuin dotfiles alias|var|rebuild` (`dotfiles.db` + `config-shell-alias`/`dotfiles-var`)
-  - `batuin scripts new|run|list|get|edit|delete|rebuild` (`scripts.db`, `{{ var | default(...) }}` templating, `$EDITOR`, shebang exec)
+  - `batuin scripts new|run|list|get|edit|delete|rebuild` (`scripts.db`, Mini-Jinja2 `if`/`elif`/`else`/`for`/chained filters, interactive missing-var prompt, `$EDITOR`, shebang exec)
 - **Setup & Diagnostics**:
   - `batuin init zsh|bash|fish|nu|xonsh|powershell [--disable-ctrl-r] [--disable-up-arrow] [--disable-ai] [--bind-ai-resume]` (honors `bind_ctrl_r` / `bind_up_arrow` from `config.toml`)
   - `batuin import auto|zsh|zsh-hist-db|bash|fish|nu|nu-hist-db|xonsh|xonsh-sqlite|powershell|replxx|resh`
   - `batuin config get|set|enable|disable|print`, `batuin default-config`, `batuin info`, `batuin gen-completions`, `batuin setup`, `batuin update`, `batuin doctor`, `batuin contributors`
 - **Advanced**:
-  - `batuin daemon start|status|stop|restart` (Unix domain socket IPC with core `history.proto` / HPACK Huffman + background sync + live `history tail`)
-  - `batuin pty-proxy [--debug-markers] [--shell ...] [init [SHELL]]` (transparent PTY proxy + OSC `18188735` capture)
+  - `batuin daemon start|status|stop|restart` (Unix socket, loopback TCP `tcp_port`, `systemd_socket`, `autostart`, full `history.History` + `search.Search` gRPC/HPACK Huffman, background sync, live `threads.capture` watcher, and `history tail`)
+  - `batuin pty-proxy [--debug-markers] [--shell ...] [init [SHELL]]` (transparent PTY proxy + VT100 virtual terminal screen renderer + alt-screen suppression + OSC `18188735` capture)
   - `batuin key [--base64|--paserk]`, `batuin uuid`
 
 ## Using `batuin` with an Existing Atuin Setup

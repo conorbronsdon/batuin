@@ -39,7 +39,7 @@ priv fn print_usage() needs { std.sys.Stdio } {
     io_println("  gen-completions  Generate shell completions (zsh|bash|fish|nu|powershell|elvish)\n")
     io_println("Advanced:")
     io_println("  key              Print encryption key (BIP-39 / Atuin Base64 / PASERK k4.local)")
-    io_println("  hook             Manage AI-agent shell hooks (install claude-code | claude-code)")
+    io_println("  hook             Manage AI-agent shell hooks (install [HARNESS] | <HARNESS>)")
     io_println("  default-config   Print default config.toml")
     io_println("  info             Show data locations, env vars, and host info")
     io_println("  daemon           Manage background daemon (start|status|stop|restart)")

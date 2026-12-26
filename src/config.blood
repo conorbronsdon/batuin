@@ -667,29 +667,10 @@ pub fn parse_config_toml_into(mut cfg: Config, text: str, home: str) {
 /// Returns `true` when `key` is parsed for Atuin `config.toml` compatibility
 /// but not yet implemented at runtime in `batuin`.
 pub fn is_unimplemented_config_key(key: str) -> bool {
-    key == "dialect"
-        || key == "update_check"
+    key == "update_check"
         || key == "update_channel"
         || key == "local_timeout"
         || key == "prefers_reduced_motion"
-        || key == "daemon.systemd_socket"
-        || key == "daemon.tcp_port"
-        || key == "pty_proxy"
-        || key == "pty_proxy.enabled"
-        || key == "threads"
-        || key == "threads.capture"
-        || key == "threads.enabled"
-        || key == "threads.capture_tools"
-        || key == "threads.filter_mode"
-        || key == "threads.inline_height"
-        || key == "threads.resume_chooser"
-        || key == "threads.mouse"
-        || key == "threads.resume"
-        || key == "threads.resume.claude"
-        || key == "threads.resume.codex"
-        || key == "threads.resume.grok"
-        || key == "threads.resume.opencode"
-        || key == "threads.resume.pi"
 }
 
 priv fn str_vec_eq(a: [str], b: [str]) -> bool {
@@ -704,25 +685,10 @@ priv fn str_vec_eq(a: [str], b: [str]) -> bool {
 /// settings whose value in `cfg` differs from the default.
 pub fn collect_unimplemented_active_settings(cfg: Config) -> Vec<str> {
     let out: Vec<str> = []
-    if cfg.dialect != "us" { out.push("dialect = \"${cfg.dialect}\"") }
     if cfg.update_check { out.push("update_check = true") }
     if cfg.update_channel != "stable" { out.push("update_channel = \"${cfg.update_channel}\"") }
     if cfg.local_timeout != 2.0 { out.push("local_timeout = ${cfg.local_timeout}") }
     if cfg.prefers_reduced_motion { out.push("prefers_reduced_motion = true") }
-    if cfg.daemon_systemd_socket { out.push("daemon.systemd_socket = true") }
-    if cfg.daemon_tcp_port != 8889u64 { out.push("daemon.tcp_port = ${cfg.daemon_tcp_port}") }
-    if cfg.pty_proxy_enabled { out.push("pty_proxy.enabled = true") }
-    if !cfg.threads_capture { out.push("threads.capture = false") }
-    if !cfg.threads_capture_tools { out.push("threads.capture_tools = false") }
-    if cfg.threads_filter_mode is .Some(v) { out.push("threads.filter_mode = \"${v}\"") }
-    if cfg.threads_inline_height is .Some(h) { out.push("threads.inline_height = ${h}") }
-    if cfg.threads_resume_chooser.len() > 0u64 { out.push("threads.resume_chooser = \"${cfg.threads_resume_chooser}\"") }
-    if cfg.threads_mouse { out.push("threads.mouse = true") }
-    if cfg.threads_resume_claude != "claude --resume {id}" { out.push("threads.resume.claude = \"${cfg.threads_resume_claude}\"") }
-    if cfg.threads_resume_codex != "codex resume {id}" { out.push("threads.resume.codex = \"${cfg.threads_resume_codex}\"") }
-    if cfg.threads_resume_grok != "grok --resume {id}" { out.push("threads.resume.grok = \"${cfg.threads_resume_grok}\"") }
-    if cfg.threads_resume_opencode != "opencode --session {id}" { out.push("threads.resume.opencode = \"${cfg.threads_resume_opencode}\"") }
-    if cfg.threads_resume_pi != "pi --session {id}" { out.push("threads.resume.pi = \"${cfg.threads_resume_pi}\"") }
     out
 }
 
