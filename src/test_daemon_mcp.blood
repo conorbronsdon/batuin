@@ -910,3 +910,113 @@ test "track_c_mcp: atuin_history ngram_size scoring & multi-filter_modes dedup +
         assert st_ng2.contains("Total commands: 4")
     }
 }
+
+// ---------- 9. Track B: Output Secret Redaction, Size Bounds & ANSI/CR Stripping ----------
+
+test "track_b_output: secret redaction, 1 MiB head+tail truncation, ANSI/CR stripping, and capture-path enforcement" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative, DaemonNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-out-sec")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let base = std.r#test.TempDir.path(td)
+        let cfg = td_make_isolated_config(base)
+
+        // 1. Secret redaction across all major secret classes while preserving normal output
+        let sample = "deploy started ok\naws: AKIAIOSFODNN7EXAMPLE\ngithub: ghp_1234567890abcdef1234567890abcd\nslack: xoxb-1234567890-abcdefghijkl\nstripe: sk_live_1234567890abcdef\nopenai: sk-1234567890abcdef1234567890\njwt: eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6y\nAuthorization: Bearer super_secret_bearer_token\nexport API_KEY=my_literal_secret_999\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA1234567890\n-----END RSA PRIVATE KEY-----\ndeploy finished ok\n"
+        let redacted = redact_output_secrets(sample)
+        assert redacted.contains("deploy started ok\n")
+        assert redacted.contains("deploy finished ok\n")
+        assert !redacted.contains("AKIAIOSFODNN7EXAMPLE")
+        assert !redacted.contains("ghp_1234567890abcdef")
+        assert !redacted.contains("xoxb-1234567890")
+        assert !redacted.contains("sk_live_1234567890abcdef")
+        assert !redacted.contains("sk-1234567890abcdef1234567890")
+        assert !redacted.contains("eyJhbGciOiJIUzI1NiJ9")
+        assert !redacted.contains("super_secret_bearer_token")
+        assert !redacted.contains("my_literal_secret_999")
+        assert !redacted.contains("MIIEpAIBAAKCAQEA1234567890")
+        assert redacted.contains("Authorization: Bearer [REDACTED]")
+        assert redacted.contains("export API_KEY=[REDACTED]")
+        assert redacted.contains("[REDACTED]")
+        // Idempotent: second pass produces identical text
+        assert redact_output_secrets(redacted) == redacted
+
+        // Ordinary output without secrets must remain byte-for-byte identical
+        let benign = "building target/release/batuin\n12 passed, 0 failed in 0.42s\n"
+        assert redact_output_secrets(benign) == benign
+
+        // 2. Oversized output (> 1 MiB) head+tail truncation strictly <= OUTPUT_MAX_STORED_BYTES
+        let big = std.bytes.Bytes.with_capacity(1_250_000u64)
+        big.push_str("HEAD_SENTINEL_LINE\n")
+        for _i in 0u64..12_000u64 {
+            big.push_str("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdefghijklmnopqrstuvwxyz01\n")
+        }
+        big.push_str("TAIL_SENTINEL_LINE\n")
+        let big_str = try { big.to_str()? } catch { _ => "" }
+        assert big_str.len() > OUTPUT_MAX_STORED_BYTES
+        let truncated = truncate_output_bounded(big_str, OUTPUT_MAX_STORED_BYTES)
+        assert truncated.len() <= OUTPUT_MAX_STORED_BYTES
+        assert truncated.starts_with("HEAD_SENTINEL_LINE\n")
+        assert truncated.ends_with("TAIL_SENTINEL_LINE\n")
+        assert truncated.contains("\n...[truncated ")
+        assert truncated.contains(" bytes]...\n")
+
+        // 3. ANSI CSI/OSC & CR overwrite stripping for clean FTS5 search indexing
+        let ansi_raw = "\x1b]0;build-window\x07Loading 10%\rLoading 50%\r\x1b[31;1mERROR\x1b[0m: disk full on /var\r\nnext\x08t line\n"
+        let clean = strip_ansi_for_index(ansi_raw)
+        assert !clean.contains("\x1b")
+        assert !clean.contains("Loading 10%")
+        assert !clean.contains("Loading 50%")
+        assert !clean.contains("31;1m")
+        assert clean.contains("ERROR: disk full on /var\n")
+        assert clean.contains("next line\n")
+
+        // 4. End-to-end persistence checks:
+        //    (a) PTY OSC capture callback redacts secrets & indexes ANSI-stripped text into output.db
+        let odb_path = "${cfg.data_dir}/output.db"
+        let odb_opt: Option<SqliteDb> = try { .Some(open_output_db(odb_path, false)?) } catch { _ => .None }
+        let .Some(odb) = odb_opt else { assert false; return }
+
+        let osc_seg = OscCapturedCommand {
+            history_id: "hid_sec_osc",
+            command: "deploy --prod",
+            exit_code: 0i64,
+            output: "\x1b[32mOK\x1b[0m token=ghp_99887766554433221100aabbccdd done\n\x1b[31mFATAL\x1b[0m: quota exceeded\n",
+        }
+        assert output_index_osc_segment(cfg, odb, osc_seg)
+        let saved_osc_opt = try { output_get_by_history_id(odb, "hid_sec_osc")? } catch { _ => .None }
+        let .Some(saved_osc) = saved_osc_opt else { assert false; return }
+        assert !saved_osc.output.contains("ghp_99887766554433221100aabbccdd")
+        assert saved_osc.output.contains("[REDACTED]")
+        assert saved_osc.output.contains("quota exceeded")
+
+        // FTS5 search finds ANSI-colored "FATAL: quota exceeded" and does NOT match raw escape code "31m"
+        let q_ansi: [str; 1] = ["FATAL: quota exceeded"]
+        let hits_ansi = try { output_search_terms(odb, q_ansi[0..1], 5u64, 1u64)? } catch { _ => [] }
+        assert hits_ansi.len() == 1u64
+        assert hits_ansi[0].entry.history_id == "hid_sec_osc"
+        let q_esc: [str; 1] = ["31m"]
+        let hits_esc = try { output_search_terms(odb, q_esc[0..1], 5u64, 1u64)? } catch { _ => [] }
+        assert hits_esc.len() == 0u64
+        odb.close()
+
+        //    (b) CLI `batuin output capture -- <cmd>` redacts secrets before persisting into output.db
+        let cap_args: [str; 9] = [
+            "batuin", "output", "capture",
+            "--history-id", "hid_sec_cli",
+            "--command", "print-creds",
+            "--",
+            "printf 'key=AKIAIOSFODNN7EXAMPLE ok\\n'",
+        ]
+        assert cmd_output(cfg, cap_args[0..9]) == 0u8
+        let odb2_opt: Option<SqliteDb> = try { .Some(open_output_db(odb_path, true)?) } catch { _ => .None }
+        let .Some(odb2) = odb2_opt else { assert false; return }
+        let saved_cli_opt = try { output_get_by_history_id(odb2, "hid_sec_cli")? } catch { _ => .None }
+        odb2.close()
+        let .Some(saved_cli) = saved_cli_opt else { assert false; return }
+        assert !saved_cli.output.contains("AKIAIOSFODNN7EXAMPLE")
+        assert saved_cli.output.contains("[REDACTED]")
+        assert saved_cli.output.contains("ok")
+    }
+}

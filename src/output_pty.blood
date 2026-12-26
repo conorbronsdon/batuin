@@ -88,7 +88,528 @@ priv fn opty_read_row(s: SqliteStmt) -> CapturedOutput needs { SqliteNative } {
     }
 }
 
+pub const OUTPUT_MAX_STORED_BYTES: u64 = 1_048_576u64 // 1 MiB hard cap per captured command
+pub const OUTPUT_HEAD_TAIL_BYTES: u64 = 524_288u64 // 512 KiB head / tail budget
+
+// ---------- Output Secret Redaction, Size Bounding & ANSI/CR Sanitization ----------
+
+@inline
+priv fn opty_is_upper_alnum(c: u8) -> bool {
+    (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+@inline
+priv fn opty_is_alnum(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+}
+
+@inline
+priv fn opty_is_ident(c: u8) -> bool {
+    opty_is_alnum(c) || c == '_'
+}
+
+@inline
+priv fn opty_is_tok_char(c: u8) -> bool {
+    opty_is_alnum(c) || c == '_' || c == '-'
+}
+
+@inline
+priv fn opty_is_auth_tok_char(c: u8) -> bool {
+    opty_is_alnum(c) || c == '.' || c == '_' || c == '~' || c == '+' || c == '/' || c == '=' || c == '-'
+}
+
+@inline
+priv fn opty_to_upper(c: u8) -> u8 {
+    if c >= 'a' && c <= 'z' { c - 32u8 } else { c }
+}
+
+priv fn opty_match_lit(b: [u8], pos: u64, lit: [u8]) -> bool {
+    if pos + lit.len() > b.len() { return false }
+    for j in 0u64..lit.len() {
+        if b[pos + j] != lit[j] { return false }
+    }
+    true
+}
+
+priv fn opty_match_lit_icase(b: [u8], pos: u64, upper_lit: [u8]) -> bool {
+    if pos + upper_lit.len() > b.len() { return false }
+    for j in 0u64..upper_lit.len() {
+        if opty_to_upper(b[pos + j]) != upper_lit[j] { return false }
+    }
+    true
+}
+
+priv fn opty_is_boundary_before(b: [u8], pos: u64) -> bool {
+    if pos == 0u64 { return true }
+    let prev = b[pos - 1u64]
+    !opty_is_ident(prev) && prev != '-'
+}
+
+priv fn opty_count_tok(b: [u8], start: u64) -> u64 {
+    let i = start
+    while i < b.len() && opty_is_tok_char(b[i]) { i += 1u64 }
+    i - start
+}
+
+priv fn opty_suffix_eq_icase(b: [u8], start: u64, end: u64, upper_suffix: [u8]) -> bool {
+    let slen = upper_suffix.len()
+    if end < start || (end - start) < slen { return false }
+    let off = end - slen
+    for j in 0u64..slen {
+        if opty_to_upper(b[off + j]) != upper_suffix[j] { return false }
+    }
+    true
+}
+
+priv fn opty_is_unquoted_val_end(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\r' || c == '\n'
+        || c == ';' || c == '&' || c == '|' || c == ')'
+        || c == ',' || c == '"' || c == '\''
+}
+
+/// Checks if `b[pos..]` starts a PEM private key block (`-----BEGIN ... PRIVATE KEY-----`)
+/// and returns the end byte offset past the matching `-----END ... PRIVATE KEY-----` line (or `b.len()` if unclosed).
+priv fn opty_match_pem_private_key(b: [u8], pos: u64) -> Option<u64> {
+    let n = b.len()
+    if !opty_match_lit(b, pos, b"-----BEGIN ") { return .None }
+    // Scan header line up to 80 bytes for `PRIVATE KEY-----`
+    let hlim = std.num.min(n, pos + 80u64)
+    let hend = pos + 11u64
+    let is_priv = false
+    while hend < hlim && b[hend] != '\n' && b[hend] != '\r' {
+        if opty_match_lit(b, hend, b"PRIVATE KEY-----") {
+            is_priv = true
+            hend += 16u64
+            break
+        }
+        if opty_match_lit(b, hend, b"PRIVATE KEY BLOCK-----") {
+            is_priv = true
+            hend += 22u64
+            break
+        }
+        hend += 1u64
+    }
+    if !is_priv { return .None }
+    // Scan forward for matching `-----END ... PRIVATE KEY-----`
+    let cur = hend
+    while cur < n {
+        if b[cur] == '-' && opty_match_lit(b, cur, b"-----END ") {
+            let elim = std.num.min(n, cur + 80u64)
+            let ep = cur + 9u64
+            while ep < elim && b[ep] != '\n' && b[ep] != '\r' {
+                if opty_match_lit(b, ep, b"PRIVATE KEY-----") {
+                    return .Some(ep + 16u64)
+                }
+                if opty_match_lit(b, ep, b"PRIVATE KEY BLOCK-----") {
+                    return .Some(ep + 22u64)
+                }
+                ep += 1u64
+            }
+        }
+        cur += 1u64
+    }
+    // Unclosed PEM private key block: redact through end of input
+    .Some(n)
+}
+
+/// Checks if `b[pos..]` is a 3-segment JWT (`eyJ<hdr>.<payload>.<sig>`), returning end offset.
+priv fn opty_match_jwt(b: [u8], pos: u64) -> Option<u64> {
+    let n = b.len()
+    if !opty_is_boundary_before(b, pos) { return .None }
+    if !opty_match_lit(b, pos, b"eyJ") { return .None }
+    let s1 = opty_count_tok(b, pos)
+    if s1 < 10u64 { return .None }
+    let d1 = pos + s1
+    if d1 >= n || b[d1] != '.' { return .None }
+    let s2 = opty_count_tok(b, d1 + 1u64)
+    if s2 < 10u64 { return .None }
+    let d2 = d1 + 1u64 + s2
+    if d2 >= n || b[d2] != '.' { return .None }
+    let s3 = opty_count_tok(b, d2 + 1u64)
+    if s3 < 8u64 { return .None }
+    .Some(d2 + 1u64 + s3)
+}
+
+/// Redacts secrets from captured command output, replacing matched secret values with `[REDACTED]`
+/// while preserving surrounding non-secret output.
+/// Covers: PEM private keys, AWS `AKIA`/`ASIA` keys, GitHub `gh[pousr]_`/`github_pat_` tokens,
+/// Stripe `sk_live_`/`pk_live_`/`rk_live_` keys, Slack `xox[baprs]-` tokens,
+/// OpenAI `sk-`/Anthropic `sk-ant-` keys, PASETO/PASERK `v4.local.`/`k4.local.`,
+/// JWTs (`eyJ...`), HTTP `Bearer `/`Basic ` tokens, and inline `PASSWORD=`/`SECRET=`/`TOKEN=`/`API_KEY=` assignments.
+pub fn redact_output_secrets(raw: str) -> str {
+    let b: [u8] = raw
+    let n = b.len()
+    if n < 6u64 { return raw.clone() }
+
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let c = b[i]
+
+        // 1. PEM private key blocks: -----BEGIN ... PRIVATE KEY----- ... -----END ... PRIVATE KEY-----
+        if c == '-' {
+            if opty_match_pem_private_key(b, i) is .Some(end_pos) {
+                out.push_str("[REDACTED]")
+                i = end_pos
+                continue
+            }
+        }
+
+        // 2. AWS Access Key ID: AKIA / ASIA + 16 [A-Z0-9]
+        if c == 'A' && opty_is_boundary_before(b, i) && i + 20u64 <= n {
+            if opty_match_lit(b, i, b"AKIA") || opty_match_lit(b, i, b"ASIA") {
+                let ok = true
+                for k in 4u64..20u64 {
+                    if !opty_is_upper_alnum(b[i + k]) { ok = false; break }
+                }
+                if ok && (i + 20u64 == n || !opty_is_alnum(b[i + 20u64])) {
+                    out.push_str("[REDACTED]")
+                    i += 20u64
+                    continue
+                }
+            }
+        }
+
+        // 3. GitHub tokens: ghp_, gho_, ghu_, ghs_, ghr_, github_pat_
+        if c == 'g' && opty_is_boundary_before(b, i) {
+            if opty_match_lit(b, i, b"github_pat_") {
+                let tlen = opty_count_tok(b, i + 11u64)
+                if tlen >= 8u64 {
+                    out.push_str("[REDACTED]")
+                    i += 11u64 + tlen
+                    continue
+                }
+            } else if i + 4u64 < n && b[i + 1u64] == 'h' && b[i + 3u64] == '_' {
+                let kch = b[i + 2u64]
+                if kch == 'p' || kch == 'o' || kch == 'u' || kch == 's' || kch == 'r' {
+                    let tlen = opty_count_tok(b, i + 4u64)
+                    if tlen >= 8u64 {
+                        out.push_str("[REDACTED]")
+                        i += 4u64 + tlen
+                        continue
+                    }
+                }
+            }
+        }
+
+        // 4. Stripe sk_live_ / pk_live_ / rk_live_ & OpenAI sk- / Anthropic sk-ant-
+        if (c == 's' || c == 'p' || c == 'r') && opty_is_boundary_before(b, i) {
+            if opty_match_lit(b, i, b"sk_live_") || opty_match_lit(b, i, b"pk_live_") || opty_match_lit(b, i, b"rk_live_") {
+                let tlen = opty_count_tok(b, i + 8u64)
+                if tlen >= 8u64 {
+                    out.push_str("[REDACTED]")
+                    i += 8u64 + tlen
+                    continue
+                }
+            } else if c == 's' && opty_match_lit(b, i, b"sk-ant-") {
+                let tlen = opty_count_tok(b, i + 7u64)
+                if tlen >= 8u64 {
+                    out.push_str("[REDACTED]")
+                    i += 7u64 + tlen
+                    continue
+                }
+            } else if c == 's' && opty_match_lit(b, i, b"sk-") {
+                let tlen = opty_count_tok(b, i + 3u64)
+                if tlen >= 16u64 {
+                    out.push_str("[REDACTED]")
+                    i += 3u64 + tlen
+                    continue
+                }
+            }
+        }
+
+        // 5. Slack tokens: xox[baprs]-
+        if c == 'x' && opty_is_boundary_before(b, i) && i + 5u64 < n {
+            if b[i + 1u64] == 'o' && b[i + 2u64] == 'x' && b[i + 4u64] == '-' {
+                let st = b[i + 3u64]
+                if st == 'b' || st == 'a' || st == 'p' || st == 'r' || st == 's' {
+                    let tlen = opty_count_tok(b, i + 5u64)
+                    if tlen >= 8u64 {
+                        out.push_str("[REDACTED]")
+                        i += 5u64 + tlen
+                        continue
+                    }
+                }
+            }
+        }
+
+        // 6. PASETO / PASERK: v4.local. / k4.local.
+        if (c == 'v' || c == 'k') && opty_is_boundary_before(b, i) {
+            if opty_match_lit(b, i, b"v4.local.") || opty_match_lit(b, i, b"k4.local.") {
+                let p = i + 9u64
+                let tlen: u64 = 0u64
+                while p + tlen < n && opty_is_auth_tok_char(b[p + tlen]) { tlen += 1u64 }
+                if tlen >= 8u64 {
+                    out.push_str("[REDACTED]")
+                    i = p + tlen
+                    continue
+                }
+            }
+        }
+
+        // 7. JWTs: eyJ<hdr>.<payload>.<sig>
+        if c == 'e' {
+            if opty_match_jwt(b, i) is .Some(jend) {
+                out.push_str("[REDACTED]")
+                i = jend
+                continue
+            }
+        }
+
+        // 8. HTTP Authorization Bearer / Basic tokens
+        if (c == 'B' || c == 'b') && opty_is_boundary_before(b, i) {
+            let off_opt: Option<u64> = if opty_match_lit_icase(b, i, b"BEARER ") {
+                .Some(i + 7u64)
+            } else if opty_match_lit_icase(b, i, b"BASIC ") {
+                .Some(i + 6u64)
+            } else {
+                .None
+            }
+            if off_opt is .Some(vstart) {
+                let p = vstart
+                while p < n && b[p] == ' ' { p += 1u64 }
+                if p < n && b[p] != '$' {
+                    let tlen: u64 = 0u64
+                    while p + tlen < n && opty_is_auth_tok_char(b[p + tlen]) { tlen += 1u64 }
+                    if tlen >= 6u64 {
+                        out.push_bytes(b[i..p])
+                        out.push_str("[REDACTED]")
+                        i = p + tlen
+                        continue
+                    }
+                }
+            }
+        }
+
+        // 9. Inline KEY=VALUE assignments: *PASSWORD=, *SECRET=, *TOKEN=, *API_KEY=, *PRIVATE_KEY=, *ACCESS_KEY=
+        if c == '=' && i > 0u64 {
+            let kstart = i
+            while kstart > 0u64 && opty_is_ident(b[kstart - 1u64]) { kstart -= 1u64 }
+            if kstart < i {
+                let is_secret_key = opty_suffix_eq_icase(b, kstart, i, b"PASSWORD")
+                    || opty_suffix_eq_icase(b, kstart, i, b"PASSWD")
+                    || opty_suffix_eq_icase(b, kstart, i, b"SECRET")
+                    || opty_suffix_eq_icase(b, kstart, i, b"TOKEN")
+                    || opty_suffix_eq_icase(b, kstart, i, b"API_KEY")
+                    || opty_suffix_eq_icase(b, kstart, i, b"APIKEY")
+                    || opty_suffix_eq_icase(b, kstart, i, b"PRIVATE_KEY")
+                    || opty_suffix_eq_icase(b, kstart, i, b"ACCESS_KEY")
+                if is_secret_key {
+                    let vp = i + 1u64
+                    let quote: u8 = 0u8
+                    if vp < n && (b[vp] == '"' || b[vp] == '\'') {
+                        quote = b[vp]
+                        vp += 1u64
+                    }
+                    if vp < n && b[vp] != '$' && b[vp] != ' ' && b[vp] != '\t' && b[vp] != '\r' && b[vp] != '\n' && b[vp] != quote && !opty_match_lit(b, vp, b"[REDACTED]") {
+                        out.push_byte('=')
+                        if quote != 0u8 {
+                            out.push_byte(quote)
+                            let vend = vp
+                            while vend < n && b[vend] != quote && b[vend] != '\n' && b[vend] != '\r' {
+                                vend += 1u64
+                            }
+                            out.push_str("[REDACTED]")
+                            if vend < n && b[vend] == quote {
+                                out.push_byte(quote)
+                                i = vend + 1u64
+                            } else {
+                                i = vend
+                            }
+                        } else {
+                            let vend = vp
+                            while vend < n && !opty_is_unquoted_val_end(b[vend]) {
+                                vend += 1u64
+                            }
+                            out.push_str("[REDACTED]")
+                            i = vend
+                        }
+                        continue
+                    }
+                }
+            }
+        }
+
+        out.push_byte(c)
+        i += 1u64
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => raw.clone() }
+}
+
+priv fn opty_utf8_floor(b: [u8], limit: u64) -> u64 {
+    let end = std.num.min(limit, b.len())
+    if end == 0u64 { return 0u64 }
+    if end < b.len() {
+        while end > 0u64 && (b[end] & 0xc0u8) == 0x80u8 { end -= 1u64 }
+        return end
+    }
+    // Check if the final character in `b[0..end]` is truncated at the buffer end
+    let pos = end
+    let cont: u64 = 0u64
+    while pos > 0u64 && (b[pos - 1u64] & 0xc0u8) == 0x80u8 {
+        pos -= 1u64
+        cont += 1u64
+    }
+    if pos == 0u64 { return 0u64 }
+    let lead = b[pos - 1u64]
+    if (lead & 0x80u8) == 0u8 { return end }
+    let need: u64 = if (lead & 0xe0u8) == 0xc0u8 { 2u64 }
+        else if (lead & 0xf0u8) == 0xe0u8 { 3u64 }
+        else if (lead & 0xf8u8) == 0xf0u8 { 4u64 }
+        else { 0u64 }
+    if need == 0u64 || (cont + 1u64) < need {
+        return pos - 1u64
+    }
+    end
+}
+
+/// Bounds captured output to at most `max_bytes`, preserving head + `\n...[truncated N bytes]...\n` + tail
+/// on UTF-8 character boundaries.
+pub fn truncate_output_bounded(raw: str, max_bytes: u64) -> str {
+    let b: [u8] = raw
+    let n = b.len()
+    if n <= max_bytes { return raw.clone() }
+    if max_bytes <= 64u64 {
+        let end = opty_utf8_floor(b, max_bytes)
+        return try { std.text.from_utf8_slice(b[0..end])? } catch { std.Malformed { .. } => "" }
+    }
+
+    let marker_reserve: u64 = 48u64
+    let body_budget = max_bytes - marker_reserve
+    let head_cap = body_budget / 2u64
+    let tail_cap = body_budget - head_cap
+
+    let head_end = opty_utf8_floor(b, head_cap)
+    let tail_start = n - tail_cap
+    while tail_start < n && (b[tail_start] & 0xc0u8) == 0x80u8 {
+        tail_start += 1u64
+    }
+    if tail_start <= head_end { return raw.clone() }
+
+    let dropped = tail_start - head_end
+    let marker = "\n...[truncated ${dropped} bytes]...\n"
+    let out = std.bytes.Bytes.with_capacity(head_end + marker.len() + (n - tail_start))
+    out.push_bytes(b[0..head_end])
+    out.push_str(marker)
+    out.push_bytes(b[tail_start..n])
+    try { out.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+/// Strips ANSI CSI/OSC/ESC escape sequences and resolves `\r` progress-bar overwrites
+/// and backspaces for clean FTS5 search indexing and plain-text matching.
+pub fn strip_ansi_for_index(raw: str) -> str {
+    let b: [u8] = raw
+    let n = b.len()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let line_start: u64 = 0u64
+    let pending_cr = false
+    let i: u64 = 0u64
+
+    while i < n {
+        let c = b[i]
+
+        // ESC sequences: CSI (`ESC [`), OSC (`ESC ]`), or 2/3-byte ESC
+        if c == 0x1bu8 {
+            if i + 1u64 < n {
+                let nxt = b[i + 1u64]
+                if nxt == '[' {
+                    // CSI: ESC [ <params 0x30..0x3f>* <interm 0x20..0x2f>* <final 0x40..0x7e>
+                    let j = i + 2u64
+                    while j < n && b[j] >= 0x20u8 && b[j] <= 0x3fu8 { j += 1u64 }
+                    if j < n && b[j] >= 0x40u8 && b[j] <= 0x7eu8 { j += 1u64 }
+                    i = j
+                    continue
+                }
+                if nxt == ']' {
+                    // OSC: ESC ] ... (BEL 0x07 | ST ESC \)
+                    let j = i + 2u64
+                    while j < n {
+                        if b[j] == 0x07u8 { j += 1u64; break }
+                        if b[j] == 0x1bu8 && j + 1u64 < n && b[j + 1u64] == '\\' {
+                            j += 2u64
+                            break
+                        }
+                        j += 1u64
+                    }
+                    i = j
+                    continue
+                }
+                if nxt == '(' || nxt == ')' || nxt == '*' || nxt == '+' {
+                    i = std.num.min(n, i + 3u64)
+                    continue
+                }
+                i += 2u64
+                continue
+            }
+            i += 1u64
+            continue
+        }
+
+        // Carriage return: `\r\n` is a line break; standalone `\r` followed by text overwrites current line
+        if c == '\r' {
+            if i + 1u64 < n && b[i + 1u64] == '\n' {
+                pending_cr = false
+                out.push('\n')
+                line_start = out.len()
+                i += 2u64
+                continue
+            }
+            pending_cr = true
+            i += 1u64
+            continue
+        }
+
+        if c == '\n' {
+            pending_cr = false
+            out.push('\n')
+            line_start = out.len()
+            i += 1u64
+            continue
+        }
+
+        // Backspace (0x08): erase last UTF-8 char on current line
+        if c == 0x08u8 {
+            if out.len() > line_start {
+                let new_len = out.len() - 1u64
+                while new_len > line_start && (out[new_len] & 0xc0u8) == 0x80u8 {
+                    new_len -= 1u64
+                }
+                out.truncate(new_len)
+            }
+            i += 1u64
+            continue
+        }
+
+        // Drop remaining C0 control chars except TAB
+        if c < 0x20u8 && c != '\t' {
+            i += 1u64
+            continue
+        }
+
+        if pending_cr {
+            out.truncate(line_start)
+            pending_cr = false
+        }
+        out.push(c)
+        i += 1u64
+    }
+
+    try { std.text.from_utf8(out)? } catch { std.Malformed { .. } => "" }
+}
+
+/// Applies secret redaction (when `cfg.secrets_filter` is enabled) and head+tail size truncation
+/// before persisting captured command output into `output.db`.
+pub fn prepare_output_for_storage(cfg: Config, raw: str) -> str {
+    let sanitized = if cfg.secrets_filter { redact_output_secrets(raw) } else { raw.clone() }
+    truncate_output_bounded(sanitized, OUTPUT_MAX_STORED_BYTES)
+}
+
 pub fn output_save(db: SqliteDb, entry: CapturedOutput) needs { SqliteNative } fails { SqliteError } {
+    let bounded_out = truncate_output_bounded(entry.output, OUTPUT_MAX_STORED_BYTES)
+    let ob: [u8] = bounded_out
+    let stored_len = ob.len().to_i64()
+    let fts_out = strip_ansi_for_index(bounded_out)
+
     let stmt = db.prepare(
         "INSERT OR REPLACE INTO command_output(id, history_id, command, cwd, exit_code, timestamp, output, byte_len)
          VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
@@ -100,11 +621,11 @@ pub fn output_save(db: SqliteDb, entry: CapturedOutput) needs { SqliteNative } f
     stmt.bind_text(4i32, entry.cwd)?
     stmt.bind_i64(5i32, entry.exit_code)?
     stmt.bind_i64(6i32, entry.timestamp)?
-    stmt.bind_text(7i32, entry.output)?
-    stmt.bind_i64(8i32, entry.byte_len)?
+    stmt.bind_text(7i32, bounded_out)?
+    stmt.bind_i64(8i32, stored_len)?
     let _ = stmt.step()?
 
-    // Keep FTS5 index synced with command + output
+    // Keep FTS5 index synced with command + ANSI/CR-stripped output
     let del_fts = db.prepare("DELETE FROM command_output_fts WHERE output_id = ?1")?
     defer del_fts.finalize()
     del_fts.bind_text(1i32, entry.id)?
@@ -117,7 +638,7 @@ pub fn output_save(db: SqliteDb, entry: CapturedOutput) needs { SqliteNative } f
     ins_fts.bind_text(1i32, entry.id)?
     ins_fts.bind_text(2i32, entry.history_id)?
     ins_fts.bind_text(3i32, entry.command)?
-    ins_fts.bind_text(4i32, entry.output)?
+    ins_fts.bind_text(4i32, fts_out)?
     let _ = ins_fts.step()?
 }
 
@@ -255,12 +776,13 @@ priv fn opty_build_fts_query(terms: [str]) -> str {
 }
 
 priv fn opty_build_search_match(entry: CapturedOutput, norm_terms: [str], context_lines: u64) -> Option<OutputSearchMatch> {
-    let hay = opty_ascii_lower_str("${entry.command}\n${entry.output}")
+    let clean_output = strip_ansi_for_index(entry.output)
+    let hay = opty_ascii_lower_str("${entry.command}\n${clean_output}")
     for nt in norm_terms {
         if !hay.contains(nt) { return .None }
     }
 
-    let lines = opty_split_lines(entry.output)
+    let lines = opty_split_lines(clean_output)
     let matched_flags: Vec<bool> = Vec.with_capacity(lines.len())
     let match_count: u64 = 0u64
     for li in 0u64..lines.len() {
@@ -391,6 +913,9 @@ pub struct OscStreamParser {
     priv cur_id: str,
     priv cur_cmd: str,
     priv cur_buf: std.bytes.Bytes,
+    priv cur_tail: std.bytes.Bytes,
+    priv cur_overflow: bool,
+    priv cur_dropped: u64,
 }
 
 pub fn OscStreamParser.new() -> OscStreamParser {
@@ -400,6 +925,9 @@ pub fn OscStreamParser.new() -> OscStreamParser {
         cur_id: "",
         cur_cmd: "",
         cur_buf: std.bytes.Bytes.with_capacity(256u64),
+        cur_tail: std.bytes.Bytes.with_capacity(0u64),
+        cur_overflow: false,
+        cur_dropped: 0u64,
     }
 }
 
@@ -486,6 +1014,9 @@ pub fn OscStreamParser.feed(mut p: OscStreamParser, chunk: [u8]) -> Vec<OscCaptu
                                 p.cur_id = parts[1].clone()
                                 p.cur_cmd = if parts.len() >= 3u64 { opty_join_tail_parts(parts.view_of(), 2u64) } else { "" }
                                 p.cur_buf = std.bytes.Bytes.with_capacity(256u64)
+                                p.cur_tail = std.bytes.Bytes.with_capacity(0u64)
+                                p.cur_overflow = false
+                                p.cur_dropped = 0u64
                             } else if (kind == "end" || kind == "D") && parts.len() >= 2u64 {
                                 let hid = if parts[1].len() > 0u64 { parts[1].clone() } else { p.cur_id.clone() }
                                 let ex: i64 = 0i64
@@ -501,7 +1032,24 @@ pub fn OscStreamParser.feed(mut p: OscStreamParser, chunk: [u8]) -> Vec<OscCaptu
                                         cmd_meta = opty_join_tail_parts(parts.view_of(), 2u64)
                                     }
                                 }
-                                let text = try { p.cur_buf.to_str()? } catch { std.Malformed { .. } => "" }
+                                let text = if p.cur_overflow {
+                                    let head_v = p.cur_buf.view_of()
+                                    let head_end = opty_utf8_floor(head_v, head_v.len())
+                                    let tail_v = p.cur_tail.view_of()
+                                    let tail_keep = std.num.min(tail_v.len(), 524_256u64)
+                                    let tail_start = tail_v.len() - tail_keep
+                                    while tail_start < tail_v.len() && (tail_v[tail_start] & 0xc0u8) == 0x80u8 {
+                                        tail_start += 1u64
+                                    }
+                                    let dropped = p.cur_dropped + (head_v.len() - head_end) + tail_start
+                                    let comb = std.bytes.Bytes.with_capacity(head_end + 64u64 + (tail_v.len() - tail_start))
+                                    comb.push_bytes(head_v[0..head_end])
+                                    comb.push_str("\n...[truncated ${dropped} bytes]...\n")
+                                    comb.push_bytes(tail_v[tail_start..tail_v.len()])
+                                    try { comb.to_str()? } catch { std.Malformed { .. } => "" }
+                                } else {
+                                    try { p.cur_buf.to_str()? } catch { std.Malformed { .. } => "" }
+                                }
                                 if hid.len() > 0u64 {
                                     out.push(OscCapturedCommand {
                                         history_id: hid,
@@ -514,6 +1062,9 @@ pub fn OscStreamParser.feed(mut p: OscStreamParser, chunk: [u8]) -> Vec<OscCaptu
                                 p.cur_id = ""
                                 p.cur_cmd = ""
                                 p.cur_buf = std.bytes.Bytes.with_capacity(64u64)
+                                p.cur_tail = std.bytes.Bytes.with_capacity(0u64)
+                                p.cur_overflow = false
+                                p.cur_dropped = 0u64
                             }
                             // Other OSC 18188735 markers (e.g. A, B) are consumed cleanly
                         }
@@ -524,7 +1075,35 @@ pub fn OscStreamParser.feed(mut p: OscStreamParser, chunk: [u8]) -> Vec<OscCaptu
             }
         }
         if p.active {
-            p.cur_buf.push_byte(data[i])
+            let head_limit: u64 = 524_256u64
+            if !p.cur_overflow {
+                if p.cur_buf.len() < OUTPUT_MAX_STORED_BYTES {
+                    p.cur_buf.push_byte(data[i])
+                } else {
+                    // Transition to bounded head (512 KiB) + rolling tail (512 KiB)
+                    let full_v = p.cur_buf.view_of()
+                    let new_head = std.bytes.Bytes.with_capacity(head_limit)
+                    new_head.push_bytes(full_v[0..head_limit])
+                    let tail_start = full_v.len() - head_limit
+                    let new_tail = std.bytes.Bytes.with_capacity(head_limit + 4096u64)
+                    new_tail.push_bytes(full_v[tail_start..full_v.len()])
+                    new_tail.push_byte(data[i])
+                    p.cur_dropped = tail_start - head_limit
+                    p.cur_buf = new_head
+                    p.cur_tail = new_tail
+                    p.cur_overflow = true
+                }
+            } else {
+                p.cur_tail.push_byte(data[i])
+                if p.cur_tail.len() >= OUTPUT_MAX_STORED_BYTES {
+                    let tv = p.cur_tail.view_of()
+                    let keep_from_t = tv.len() - head_limit
+                    p.cur_dropped += keep_from_t
+                    let compacted = std.bytes.Bytes.with_capacity(head_limit + 4096u64)
+                    compacted.push_bytes(tv[keep_from_t..tv.len()])
+                    p.cur_tail = compacted
+                }
+            }
         }
         i += 1u64
     }
@@ -575,7 +1154,8 @@ pub fn output_index_osc_segment(cfg: Config, odb: SqliteDb, seg: OscCapturedComm
         resolved_cwd = sys_cwd()
     }
 
-    let ob: [u8] = seg.output
+    let stored_output = prepare_output_for_storage(cfg, seg.output)
+    let ob: [u8] = stored_output
     let rec = CapturedOutput {
         id: uuid_v7_compact(),
         history_id: seg.history_id.clone(),
@@ -583,7 +1163,7 @@ pub fn output_index_osc_segment(cfg: Config, odb: SqliteDb, seg: OscCapturedComm
         cwd: resolved_cwd,
         exit_code: resolved_exit,
         timestamp: ts_ns,
-        output: seg.output.clone(),
+        output: stored_output,
         byte_len: ob.len().to_i64(),
     }
     try { output_save(odb, rec)?; true } catch { _ => false }
@@ -1016,7 +1596,8 @@ pub fn cmd_output(cfg: Config, args: [str]) -> u8 needs {
             },
         }
         defer db.close()
-        let cb: [u8] = captured
+        let stored_output = prepare_output_for_storage(cfg, captured)
+        let cb: [u8] = stored_output
         let rec = CapturedOutput {
             id: uuid_v7_compact(),
             history_id: hid,
@@ -1024,7 +1605,7 @@ pub fn cmd_output(cfg: Config, args: [str]) -> u8 needs {
             cwd: sys_cwd(),
             exit_code: ex_code,
             timestamp: sys_wall_time_ns(),
-            output: captured,
+            output: stored_output,
             byte_len: cb.len().to_i64(),
         }
         let _ = try { output_save(db, rec)? } catch {
