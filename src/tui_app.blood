@@ -93,6 +93,15 @@ pub struct BatuinTuiState {
     pub ctrl_n_shortcuts: bool = false,
     pub scroll_context_lines: u64 = 1u64,
     pub syntax_highlight: bool = true,
+    pub keys_scroll_exits: bool = true,
+    pub keys_exit_past_line_start: bool = true,
+    pub keys_accept_past_line_end: bool = true,
+    pub keys_accept_past_line_start: bool = false,
+    pub keys_accept_with_backspace: bool = false,
+    pub word_jump_mode: str = "emacs",
+    pub word_chars: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+    pub auto_hide_height: u64 = 8u64,
+    pub search_filters: Vec<FilterMode> = [],
     pub inspect_tab: InspectTab = InspectTab.Runs,
     pub inspect_runs: Vec<HistoryEntry> = [],
     pub inspect_session: Vec<HistoryEntry> = [],
@@ -166,6 +175,15 @@ pub fn BatuinTuiState.new(
         ctrl_n_shortcuts: false,
         scroll_context_lines: 1u64,
         syntax_highlight: true,
+        keys_scroll_exits: true,
+        keys_exit_past_line_start: true,
+        keys_accept_past_line_end: true,
+        keys_accept_past_line_start: false,
+        keys_accept_with_backspace: false,
+        word_jump_mode: "emacs",
+        word_chars: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+        auto_hide_height: 8u64,
+        search_filters: [],
         inspect_tab: InspectTab.Runs,
         inspect_runs: [],
         inspect_session: [],
@@ -203,6 +221,11 @@ priv fn is_full_tui_style(s: BatuinTuiState, total_rows: u64) -> bool {
     total_rows >= 14u64
 }
 
+/// Resolves whether `auto_hide_height` ultracompact mode is active (hides header, tabs, and preview).
+priv fn is_ultracompact_tui(s: BatuinTuiState, total_rows: u64) -> bool {
+    !is_full_tui_style(s, total_rows) && s.auto_hide_height > 0u64 && total_rows <= s.auto_hide_height
+}
+
 /// Splits a command into display preview lines (respecting explicit `\n` and wrapping at `width`).
 priv fn build_preview_lines(raw_cmd: str, width: u64, max_lines: u64) -> Vec<str> {
     let out: Vec<str> = []
@@ -233,6 +256,7 @@ priv fn build_preview_lines(raw_cmd: str, width: u64, max_lines: u64) -> Vec<str
 /// Computes preview height (0 when hidden or unnecessary, up to `max_preview_height`) matching Atuin 18.24.5.
 priv fn compute_tui_preview_rows(s: BatuinTuiState, total_rows: u64, cols: u64) -> u64 {
     if !s.show_preview || s.max_preview_height == 0u64 { return 0u64 }
+    if is_ultracompact_tui(s, total_rows) { return 0u64 }
     if s.hits.len() == 0u64 || s.selected >= s.hits.len() { return 0u64 }
     let full_style = is_full_tui_style(s, total_rows)
     let raw_cmd = s.table.cmd_str(s.hits[s.selected].row)
@@ -256,8 +280,9 @@ priv fn compute_tui_preview_rows(s: BatuinTuiState, total_rows: u64, cols: u64) 
 /// Computes the exact number of visible history list rows for terminal dimensions `(total_rows, cols)`.
 pub fn compute_tui_list_rows_for(s: BatuinTuiState, total_rows: u64, cols: u64) -> u64 {
     let full_style = is_full_tui_style(s, total_rows)
-    let help_h: u64 = if s.show_help { 1u64 } else { 0u64 }
-    let tabs_h: u64 = if s.show_tabs { 1u64 } else { 0u64 }
+    let ultracompact = is_ultracompact_tui(s, total_rows)
+    let help_h: u64 = if !ultracompact && s.show_help { 1u64 } else { 0u64 }
+    let tabs_h: u64 = if !ultracompact && s.show_tabs { 1u64 } else { 0u64 }
     let pv_lines = compute_tui_preview_rows(s, total_rows, cols)
     let chrome: u64 = if full_style {
         // header(help_h) + tabs(tabs_h) + top/bot border(2) + divider(1) + prompt(1) + (pv_lines > 0 ? 1+pv_lines : 0)
@@ -1384,6 +1409,7 @@ pub fn draw_batuin_tui(s: BatuinTuiState, mut v: tui.View<TuiMsg>) {
     let total_rows = v.rows.to_u64()
     let total_cols = v.cols.to_u64()
     let full_style = is_full_tui_style(s, total_rows)
+    let ultracompact = is_ultracompact_tui(s, total_rows)
     let pv_rows = compute_tui_preview_rows(s, total_rows, total_cols)
     let list_rows = compute_tui_list_rows_for(s, total_rows, total_cols)
     let inner_cols = if full_style && total_cols > 4u64 { total_cols - 4u64 } else if total_cols > 2u64 { total_cols - 2u64 } else { 40u64 }
@@ -1398,14 +1424,14 @@ pub fn draw_batuin_tui(s: BatuinTuiState, mut v: tui.View<TuiMsg>) {
 
     // Inspector tab view (Ctrl+O)
     if s.show_inspector && (s.hits.len() > 0u64 && s.selected < s.hits.len() || s.inspect_runs.len() > 0u64 || s.inspect_session.len() > 0u64) {
-        if s.show_help { draw_atuin_header(s, mut v, total_cols) }
-        if s.show_tabs { draw_atuin_tabs(s, mut v) }
+        if !ultracompact && s.show_help { draw_atuin_header(s, mut v, total_cols) }
+        if !ultracompact && s.show_tabs { draw_atuin_tabs(s, mut v) }
         draw_atuin_inspector_view(s, mut v, total_cols, total_rows)
         return
     }
 
     // Normal (`invert=false`) puts header + tabs at top; Inverted (`invert=true`) puts them at bottom!
-    if !s.invert {
+    if !s.invert && !ultracompact {
         if s.show_help { draw_atuin_header(s, mut v, total_cols) }
         if s.show_tabs { draw_atuin_tabs(s, mut v) }
     }
@@ -1507,7 +1533,7 @@ pub fn draw_batuin_tui(s: BatuinTuiState, mut v: tui.View<TuiMsg>) {
     v.end(move frame_outer)
 
     // Inverted (`invert=true`) places tabs + header at the bottom below the box
-    if s.invert {
+    if s.invert && !ultracompact {
         if s.show_tabs { draw_atuin_tabs(s, mut v) }
         if s.show_help { draw_atuin_header(s, mut v, total_cols) }
     }
@@ -1854,6 +1880,122 @@ priv fn handle_inspector_key(mut s: BatuinTuiState, code: u32, ctrl: bool, alt: 
     tui.Action.None
 }
 
+priv fn tui_exit_outcome(s: BatuinTuiState) -> TuiOutcome {
+    if s.exit_mode == "return-query" && s.query.len() > 0u64 {
+        TuiOutcome.Edit { cmd: s.query.clone() }
+    } else {
+        TuiOutcome.Cancel
+    }
+}
+
+priv fn tui_accept_edit_outcome(s: BatuinTuiState) -> TuiOutcome {
+    if s.hits.len() > 0u64 && s.selected < s.hits.len() {
+        TuiOutcome.Edit { cmd: s.table.cmd_str(s.hits[s.selected].row) }
+    } else {
+        TuiOutcome.Cancel
+    }
+}
+
+priv fn next_configured_filter_mode(s: BatuinTuiState) -> FilterMode {
+    if s.search_filters.len() == 0u64 {
+        return next_filter_mode(s.filter_mode, s.has_workspace)
+    }
+    let avail: Vec<FilterMode> = Vec.with_capacity(s.search_filters.len())
+    for fm in s.search_filters {
+        if fm == FilterMode.Workspace && !s.has_workspace { continue }
+        avail.push(fm)
+    }
+    if avail.len() == 0u64 {
+        return next_filter_mode(s.filter_mode, s.has_workspace)
+    }
+    for i in 0u64..avail.len() {
+        if avail[i] == s.filter_mode {
+            return avail[(i + 1u64) % avail.len()]
+        }
+    }
+    avail[0]
+}
+
+@inline
+priv fn tui_is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn tui_is_word_byte(b: u8, word_chars: str) -> bool {
+    if b >= 0x80u8 { return true }
+    let wb: [u8] = word_chars
+    for i in 0u64..wb.len() {
+        if wb[i] == b { return true }
+    }
+    false
+}
+
+/// Computes the previous word boundary in `query` matching Atuin's `word_jump_mode` (`"emacs"` or `"subl"`).
+priv fn tui_word_prev_pos(query: str, cursor: u64, mode: str, word_chars: str) -> u64 {
+    let qb: [u8] = query
+    let n = qb.len()
+    let p = if cursor > n { n } else { cursor }
+    if p == 0u64 { return 0u64 }
+    if mode == "subl" {
+        while p > 0u64 {
+            let prev = prev_utf8_boundary(query, p)
+            if !tui_is_ws_byte(qb[prev]) { break }
+            p = prev
+        }
+        if p == 0u64 { return 0u64 }
+        let prev0 = prev_utf8_boundary(query, p)
+        let want_word = tui_is_word_byte(qb[prev0], word_chars)
+        while p > 0u64 {
+            let prev = prev_utf8_boundary(query, p)
+            let b = qb[prev]
+            if tui_is_ws_byte(b) || tui_is_word_byte(b, word_chars) != want_word { break }
+            p = prev
+        }
+        return p
+    }
+    // Default `"emacs"`: skip non-word chars, then skip word chars
+    while p > 0u64 {
+        let prev = prev_utf8_boundary(query, p)
+        if tui_is_word_byte(qb[prev], word_chars) { break }
+        p = prev
+    }
+    while p > 0u64 {
+        let prev = prev_utf8_boundary(query, p)
+        if !tui_is_word_byte(qb[prev], word_chars) { break }
+        p = prev
+    }
+    p
+}
+
+/// Computes the next word boundary in `query` matching Atuin's `word_jump_mode` (`"emacs"` or `"subl"`).
+priv fn tui_word_next_pos(query: str, cursor: u64, mode: str, word_chars: str) -> u64 {
+    let qb: [u8] = query
+    let n = qb.len()
+    let p = if cursor > n { n } else { cursor }
+    if p >= n { return n }
+    if mode == "subl" {
+        while p < n && tui_is_ws_byte(qb[p]) {
+            p = next_utf8_boundary(query, p)
+        }
+        if p >= n { return n }
+        let want_word = tui_is_word_byte(qb[p], word_chars)
+        while p < n {
+            let b = qb[p]
+            if tui_is_ws_byte(b) || tui_is_word_byte(b, word_chars) != want_word { break }
+            p = next_utf8_boundary(query, p)
+        }
+        return p
+    }
+    // Default `"emacs"`: skip non-word chars, then skip word chars
+    while p < n && !tui_is_word_byte(qb[p], word_chars) {
+        p = next_utf8_boundary(query, p)
+    }
+    while p < n && tui_is_word_byte(qb[p], word_chars) {
+        p = next_utf8_boundary(query, p)
+    }
+    p
+}
+
 /// Processes one decoded terminal input event and mutates `s`.
 /// Pure state-machine handler (callable from headless tests without TTY/RegexNative).
 pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action needs { SysNative } {
@@ -1889,13 +2031,14 @@ pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action
         return tui_copy_selected(mut s)
     }
 
-    // Alt+1..9 (and Ctrl+1..9 when `ctrl_n_shortcuts` is enabled) -> quick-run hit at distance 1..9 in past direction
+    // Alt+1..9 (and Ctrl+1..9 when `ctrl_n_shortcuts` is enabled) -> return hit at distance 1..9
+    // to the prompt WITHOUT executing immediately (matches Atuin 18.24.5 `Action::ReturnSelectionNth`).
     if ((alt && !ctrl) || (s.ctrl_n_shortcuts && ctrl && !alt)) && code >= 49u32 && code <= 57u32 {
         let offset = (code - 48u32).to_u64()
         let target = s.selected + offset
         if target < s.hits.len() {
             let cmd = s.table.cmd_str(s.hits[target].row)
-            s.outcome = TuiOutcome.Execute { cmd }
+            s.outcome = TuiOutcome.Edit { cmd }
             return tui.Action.Quit
         }
         return tui.Action.None
@@ -1907,21 +2050,13 @@ pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action
             s.keymap_mode = KeymapMode.VimNormal
             return tui.Action.Redraw
         }
-        if s.exit_mode == "return-query" && s.query.len() > 0u64 {
-            s.outcome = TuiOutcome.Edit { cmd: s.query.clone() }
-        } else {
-            s.outcome = TuiOutcome.Cancel
-        }
+        s.outcome = tui_exit_outcome(s)
         return tui.Action.Quit
     }
 
     // Ctrl+C / Ctrl+G always cancel immediately
     if ctrl && (code == 99u32 || code == 67u32 || code == 103u32) {
-        if s.exit_mode == "return-query" && s.query.len() > 0u64 {
-            s.outcome = TuiOutcome.Edit { cmd: s.query.clone() }
-        } else {
-            s.outcome = TuiOutcome.Cancel
-        }
+        s.outcome = tui_exit_outcome(s)
         return tui.Action.Quit
     }
 
@@ -1940,18 +2075,13 @@ pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action
 
     // Tab -> insert selected command into shell buffer without running
     if code == terminal.KEY_TAB {
-        if s.hits.len() > 0u64 && s.selected < s.hits.len() {
-            let cmd = s.table.cmd_str(s.hits[s.selected].row)
-            s.outcome = TuiOutcome.Edit { cmd }
-        } else {
-            s.outcome = TuiOutcome.Cancel
-        }
+        s.outcome = tui_accept_edit_outcome(s)
         return tui.Action.Quit
     }
 
-    // Ctrl+R -> cycle filter mode (switches prompt badge back to filter mode)
+    // Ctrl+R -> cycle filter mode (honoring `[search].filters` when configured)
     if ctrl && (code == 114u32 || code == 82u32) {
-        s.filter_mode = next_filter_mode(s.filter_mode, s.has_workspace)
+        s.filter_mode = next_configured_filter_mode(s)
         s.show_search_mode_badge = false
         s.status_msg = ""
         s.requery()
@@ -1967,9 +2097,57 @@ pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action
         return tui.Action.Redraw
     }
 
-    // Ctrl+D -> delete selected entry
-    if ctrl && (code == 100u32 || code == 68u32) {
-        return tui_delete_selected(mut s)
+    // Ctrl+D in Search tab (matches Atuin 18.24.5 defaults.rs):
+    // - VimNormal: half-page scroll down
+    // - Emacs / VimInsert: exit/cancel when query is empty, forward-delete char under cursor when non-empty
+    //   (NEVER deletes history in Search tab — history deletion stays in Inspect tab).
+    if ctrl && !alt && (code == 100u32 || code == 68u32) {
+        if s.keymap_mode == KeymapMode.VimNormal {
+            let half = if s.visible_rows >= 2u64 { s.visible_rows / 2u64 } else { 1u64 }
+            if !s.invert {
+                if s.selected >= half { s.selected -= half } else { s.selected = 0u64 }
+                s.sync_scroll()
+                return tui.Action.Redraw
+            } else {
+                if s.hits.len() > 0u64 {
+                    let next = s.selected + half
+                    s.selected = if next < s.hits.len() { next } else { s.hits.len() - 1u64 }
+                    s.sync_scroll()
+                    return tui.Action.Redraw
+                }
+                return tui.Action.None
+            }
+        }
+        if s.query.len() == 0u64 {
+            s.outcome = tui_exit_outcome(s)
+            return tui.Action.Quit
+        }
+        if s.cursor < s.query.len() {
+            let next = next_utf8_boundary(s.query, s.cursor)
+            s.query = delete_range(s.query, s.cursor, next)
+            s.status_msg = ""
+            s.requery()
+            return tui.Action.Redraw
+        }
+        return tui.Action.None
+    }
+
+    // Ctrl+U in VimNormal -> half-page scroll up (matches Atuin 18.24.5)
+    if s.keymap_mode == KeymapMode.VimNormal && ctrl && !alt && (code == 117u32 || code == 85u32) {
+        let half = if s.visible_rows >= 2u64 { s.visible_rows / 2u64 } else { 1u64 }
+        if !s.invert {
+            if s.hits.len() > 0u64 {
+                let next = s.selected + half
+                s.selected = if next < s.hits.len() { next } else { s.hits.len() - 1u64 }
+                s.sync_scroll()
+                return tui.Action.Redraw
+            }
+            return tui.Action.None
+        } else {
+            if s.selected >= half { s.selected -= half } else { s.selected = 0u64 }
+            s.sync_scroll()
+            return tui.Action.Redraw
+        }
     }
 
     // Navigation: Up / Ctrl+P / Ctrl+K
@@ -1990,6 +2168,10 @@ pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action
                 s.sync_scroll()
                 return tui.Action.Redraw
             }
+            if code == terminal.KEY_UP && !ctrl && !alt && s.keys_scroll_exits {
+                s.outcome = tui_exit_outcome(s)
+                return tui.Action.Quit
+            }
             return tui.Action.None
         }
     }
@@ -2001,6 +2183,10 @@ pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action
                 s.selected -= 1u64
                 s.sync_scroll()
                 return tui.Action.Redraw
+            }
+            if code == terminal.KEY_DOWN && !ctrl && !alt && s.keys_scroll_exits {
+                s.outcome = tui_exit_outcome(s)
+                return tui.Action.Quit
             }
             return tui.Action.None
         } else {
@@ -2057,6 +2243,10 @@ pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action
                     s.sync_scroll()
                     return tui.Action.Redraw
                 }
+                if s.keys_scroll_exits {
+                    s.outcome = tui_exit_outcome(s)
+                    return tui.Action.Quit
+                }
                 return tui.Action.None
             } else {
                 if s.hits.len() > 0u64 && s.selected + 1u64 < s.hits.len() {
@@ -2081,6 +2271,10 @@ pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action
                     s.selected -= 1u64
                     s.sync_scroll()
                     return tui.Action.Redraw
+                }
+                if s.keys_scroll_exits {
+                    s.outcome = tui_exit_outcome(s)
+                    return tui.Action.Quit
                 }
                 return tui.Action.None
             }
@@ -2123,11 +2317,19 @@ pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action
             s.keymap_mode = KeymapMode.VimInsert
             return tui.Action.Redraw
         }
-        // h / l / 0 / $
+        // h / l / 0 / $ / b / w / e
         if code == 104u32 { s.cursor = prev_utf8_boundary(s.query, s.cursor); return tui.Action.Redraw }
         if code == 108u32 { s.cursor = next_utf8_boundary(s.query, s.cursor); return tui.Action.Redraw }
         if code == 48u32 { s.cursor = 0u64; return tui.Action.Redraw }
         if code == 36u32 { s.cursor = s.query.len(); return tui.Action.Redraw }
+        if code == 98u32 {
+            s.cursor = tui_word_prev_pos(s.query, s.cursor, s.word_jump_mode, s.word_chars)
+            return tui.Action.Redraw
+        }
+        if code == 119u32 || code == 101u32 {
+            s.cursor = tui_word_next_pos(s.query, s.cursor, s.word_jump_mode, s.word_chars)
+            return tui.Action.Redraw
+        }
         // x -> delete char at cursor
         if code == 120u32 {
             if s.cursor < s.query.len() {
@@ -2149,24 +2351,79 @@ pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action
             }
             return tui.Action.None
         }
-        // d -> delete selected
-        if code == 100u32 { return tui_delete_selected(mut s) }
         // q -> quit
         if code == 113u32 {
-            s.outcome = TuiOutcome.Cancel
+            s.outcome = tui_exit_outcome(s)
             return tui.Action.Quit
         }
         return tui.Action.None
     }
 
-    // Query line editing (Emacs & VimInsert)
+    // Word-jump & word-delete (honoring `word_jump_mode` and `word_chars`)
+    if (ctrl && !alt && code == terminal.KEY_LEFT) || (alt && !ctrl && (code == 98u32 || code == 66u32)) {
+        let prev = tui_word_prev_pos(s.query, s.cursor, s.word_jump_mode, s.word_chars)
+        if prev != s.cursor {
+            s.cursor = prev
+            return tui.Action.Redraw
+        }
+        return tui.Action.None
+    }
+    if (ctrl && !alt && code == terminal.KEY_RIGHT) || (alt && !ctrl && (code == 102u32 || code == 70u32)) {
+        let next = tui_word_next_pos(s.query, s.cursor, s.word_jump_mode, s.word_chars)
+        if next != s.cursor {
+            s.cursor = next
+            return tui.Action.Redraw
+        }
+        return tui.Action.None
+    }
+    if (ctrl || alt) && code == terminal.KEY_BACKSPACE {
+        if s.cursor > 0u64 {
+            let prev = tui_word_prev_pos(s.query, s.cursor, s.word_jump_mode, s.word_chars)
+            s.query = delete_range(s.query, prev, s.cursor)
+            s.cursor = prev
+            s.status_msg = ""
+            s.requery()
+            return tui.Action.Redraw
+        }
+        return tui.Action.None
+    }
+    if ((ctrl || alt) && code == terminal.KEY_DELETE) || (alt && !ctrl && (code == 100u32 || code == 68u32)) {
+        if s.cursor < s.query.len() {
+            let next = tui_word_next_pos(s.query, s.cursor, s.word_jump_mode, s.word_chars)
+            s.query = delete_range(s.query, s.cursor, next)
+            s.status_msg = ""
+            s.requery()
+            return tui.Action.Redraw
+        }
+        return tui.Action.None
+    }
+
+    // Query line editing (Emacs & VimInsert) with `[keys]` boundary parity
     if code == terminal.KEY_LEFT {
-        s.cursor = prev_utf8_boundary(s.query, s.cursor)
-        return tui.Action.Redraw
+        if s.cursor > 0u64 {
+            s.cursor = prev_utf8_boundary(s.query, s.cursor)
+            return tui.Action.Redraw
+        }
+        if s.keys_accept_past_line_start {
+            s.outcome = tui_accept_edit_outcome(s)
+            return tui.Action.Quit
+        }
+        if s.keys_exit_past_line_start {
+            s.outcome = tui_exit_outcome(s)
+            return tui.Action.Quit
+        }
+        return tui.Action.None
     }
     if code == terminal.KEY_RIGHT {
-        s.cursor = next_utf8_boundary(s.query, s.cursor)
-        return tui.Action.Redraw
+        if s.cursor < s.query.len() {
+            s.cursor = next_utf8_boundary(s.query, s.cursor)
+            return tui.Action.Redraw
+        }
+        if s.keys_accept_past_line_end {
+            s.outcome = tui_accept_edit_outcome(s)
+            return tui.Action.Quit
+        }
+        return tui.Action.None
     }
     if code == terminal.KEY_HOME || (ctrl && code == 97u32) {
         s.cursor = 0u64
@@ -2208,6 +2465,10 @@ pub fn handle_tui_event(mut s: BatuinTuiState, ev: terminal.Event) -> tui.Action
             s.status_msg = ""
             s.requery()
             return tui.Action.Redraw
+        }
+        if s.keys_accept_with_backspace {
+            s.outcome = tui_accept_edit_outcome(s)
+            return tui.Action.Quit
         }
         return tui.Action.None
     }
@@ -2372,6 +2633,19 @@ pub fn run_interactive_search_filtered(
     state.ctrl_n_shortcuts = cfg.ctrl_n_shortcuts
     state.scroll_context_lines = cfg.scroll_context_lines
     state.syntax_highlight = cfg.ui_syntax_highlight
+    state.keys_scroll_exits = cfg.keys_scroll_exits
+    state.keys_exit_past_line_start = cfg.keys_exit_past_line_start
+    state.keys_accept_past_line_end = cfg.keys_accept_past_line_end
+    state.keys_accept_past_line_start = cfg.keys_accept_past_line_start
+    state.keys_accept_with_backspace = cfg.keys_accept_with_backspace
+    state.word_jump_mode = cfg.word_jump_mode.clone()
+    state.word_chars = cfg.word_chars.clone()
+    state.auto_hide_height = cfg.auto_hide_height
+    let parsed_filters: Vec<FilterMode> = Vec.with_capacity(cfg.search_filters.len())
+    for sf in cfg.search_filters {
+        parsed_filters.push(parse_filter_mode(sf))
+    }
+    state.search_filters = parsed_filters
 
     // Headless per-keystroke latency benchmark hook (prints ONLY numeric timings, never history text)
     if bench_mode.is_some() {

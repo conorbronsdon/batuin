@@ -196,11 +196,11 @@ test "cli_tui: TUI vim modes, Alt+1..9, Ctrl+O inspector, Ctrl+Y copy, invert & 
         let _ = handle_tui_event(mut st, terminal.Event.Key { code: 121u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
         assert st.last_copied == "docker compose up"
 
-        // Alt+1 while selected=1 quick-runs hit index 1+1 = 2 ("git status") matching Atuin's `1..9` labels
+        // Alt+1 while selected=1 returns hit index 1+1 = 2 ("git status") to prompt without executing (Atuin ReturnSelectionNth)
         let a_quick = handle_tui_event(mut st, terminal.Event.Key { code: 49u32, mods: terminal.MOD_ALT, kind: terminal.KEY_PRESS })
         assert a_quick == tui.Action.Quit
         match st.outcome {
-            TuiOutcome.Execute { cmd } => assert cmd == "git status",
+            TuiOutcome.Edit { cmd } => assert cmd == "git status",
             _ => assert false,
         }
     }
@@ -612,12 +612,12 @@ test "cli_tui: TUI scroll_top tracking (normal & inverted), Alt+1..9 on scrolled
             assert st.selected == 12u64
             assert st.scroll_top == 8u64
 
-            // Alt+2 while selected=12 selects hit index 12+2 = 14 (matching Atuin's relative `1..9` labels!)
+            // Alt+2 while selected=12 returns hit index 12+2 = 14 for editing (Atuin ReturnSelectionNth)
             let expected_cmd = st.table.cmd_str(st.hits[14u64].row)
             let act_alt = handle_tui_event(mut st, terminal.Event.Key { code: 50u32, mods: terminal.MOD_ALT, kind: terminal.KEY_PRESS })
             assert act_alt == tui.Action.Quit
             match st.outcome {
-                TuiOutcome.Execute { cmd } => assert cmd == expected_cmd,
+                TuiOutcome.Edit { cmd } => assert cmd == expected_cmd,
                 _ => assert false,
             }
 
@@ -999,13 +999,13 @@ test "cli_tui: Track 1 (2,5,8) past-only 1..9 shortcuts, palette(3) match highli
         assert (unsel_m.attr.bits & ui.tokens.ATTR_BOLD) == 0u16
         assert (unsel_m.attr.bits & ui.tokens.ATTR_UNDERLINE) == 0u16
 
-        // ctrl_n_shortcuts = true allows Ctrl+1 quick-select
+        // ctrl_n_shortcuts = true allows Ctrl+1 select-for-edit without executing
         st.ctrl_n_shortcuts = true
         let expected_c1 = st.table.cmd_str(st.hits[1u64].row)
         let act_c1 = handle_tui_event(mut st, terminal.Event.Key { code: 49u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
         assert act_c1 == tui.Action.Quit
         match st.outcome {
-            TuiOutcome.Execute { cmd } => assert cmd == expected_c1,
+            TuiOutcome.Edit { cmd } => assert cmd == expected_c1,
             _ => assert false,
         }
     }
@@ -1244,5 +1244,374 @@ test "cli_tui: show_help=false hides header and keeps selected row visible acros
         assert app.contains("Selected run")
         assert app.contains("<esc>: search")
         assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
+    }
+}
+
+test "cli_tui: Track A Ctrl+D & Alt+1..9 parity (no history delete in Search, Inspect still deletes)" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-ta-keys")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = "${std.r#test.TempDir.path(td)}/history.db"
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db(db_path, false)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { assert false; return }
+        defer db.close()
+
+        let base_ts: i64 = 1_750_000_000_000_000_000i64
+        for i in 0i64..12i64 {
+            let e = HistoryEntry {
+                id: "ta_k_${i}",
+                timestamp: base_ts + i * 1_000_000_000i64,
+                duration: 1_000_000i64,
+                exit: 0i64,
+                command: "echo item_${i}",
+                cwd: "/proj",
+                session: "s1",
+                hostname: "box:u",
+                deleted_at: .None,
+                author: .None,
+                intent: .None,
+                shell: .None,
+                author_kind: .None,
+            }
+            let _ = try { history_save(db, e)? } catch { _ => assert false }
+        }
+
+        let tbl_opt: Option<HistoryTable> = try {
+            .Some(history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, true, 0u64)?)
+        } catch { _ => .None }
+        let .Some(tbl) = tbl_opt else { assert false; return }
+
+        let st = BatuinTuiState.new(
+            move tbl, "echo", FilterMode.Global, SearchMode.Fuzzy,
+            "box:u", "s1", "/proj", "", false, base_ts + 20_000_000_000i64, 0i64, true, "return-original",
+        )
+        st.configure(KeymapMode.Emacs, false, "compact", db_path)
+        st.enter_accept = true
+        st.set_viewport_rows(16u64)
+        assert st.hits.len() == 12u64
+
+        // 1. Ctrl+D with non-empty query forward-deletes char under cursor (NEVER deletes history!)
+        st.cursor = 1u64 // between 'e' and 'c' in "echo"
+        let act_fwd = handle_tui_event(mut st, terminal.Event.Key { code: 100u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert act_fwd == tui.Action.Redraw
+        assert st.query == "eho"
+        assert st.cursor == 1u64
+        assert st.deleted_ids.len() == 0u64
+        assert st.deleted_rows.len() == 0u64
+
+        // 2. Ctrl+D at end of non-empty query is a no-op (does NOT exit and does NOT delete history)
+        st.cursor = st.query.len()
+        let act_end = handle_tui_event(mut st, terminal.Event.Key { code: 100u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert act_end == tui.Action.None
+        assert st.deleted_ids.len() == 0u64
+
+        // 3. Ctrl+D with empty query exits/cancels TUI (does NOT delete history)
+        st.query = ""
+        st.cursor = 0u64
+        st.requery()
+        let act_empty = handle_tui_event(mut st, terminal.Event.Key { code: 100u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert act_empty == tui.Action.Quit
+        assert st.outcome == TuiOutcome.Cancel
+        assert st.deleted_ids.len() == 0u64
+        assert st.hits.len() == 12u64
+
+        // 4. Ctrl+D in VimNormal scrolls half-page down (and Ctrl+U scrolls half-page up) without deleting
+        st.keymap_mode = KeymapMode.VimNormal
+        st.visible_rows = 8u64 // half-page = 4
+        st.selected = 6u64
+        let act_vd = handle_tui_event(mut st, terminal.Event.Key { code: 100u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert act_vd == tui.Action.Redraw
+        assert st.selected == 2u64
+        assert st.deleted_ids.len() == 0u64
+        let act_vu = handle_tui_event(mut st, terminal.Event.Key { code: 117u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert act_vu == tui.Action.Redraw
+        assert st.selected == 6u64
+
+        // 5. Alt+1..9 returns TuiOutcome.Edit even when enter_accept == true
+        st.keymap_mode = KeymapMode.Emacs
+        st.selected = 0u64
+        st.enter_accept = true
+        let expected_alt3 = st.table.cmd_str(st.hits[3u64].row)
+        let act_a3 = handle_tui_event(mut st, terminal.Event.Key { code: 51u32, mods: terminal.MOD_ALT, kind: terminal.KEY_PRESS })
+        assert act_a3 == tui.Action.Quit
+        match st.outcome {
+            TuiOutcome.Edit { cmd } => assert cmd == expected_alt3,
+            _ => assert false,
+        }
+
+        // 6. Ctrl+D inside Inspector tab STILL deletes the selected run
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 111u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert st.show_inspector
+        tui_load_inspector_data(mut st)
+        let act_insp_del = handle_tui_event(mut st, terminal.Event.Key { code: 100u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert act_insp_del == tui.Action.Redraw
+        assert st.deleted_ids.len() == 1u64
+    }
+}
+
+test "cli_tui: Track A Config TUI wiring ([keys], word_jump_mode/word_chars, auto_hide_height, search_filters)" {
+    provide { std.sys.Host, SqliteNative, SodiumNative, SysNative } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-ta-cfg")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let db_path = "${std.r#test.TempDir.path(td)}/history.db"
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db(db_path, false)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { assert false; return }
+        defer db.close()
+
+        let base_ts: i64 = 1_750_000_000_000_000_000i64
+        let cmds: [str; 3] = ["git status", "cargo test", "echo latest"]
+        for i in 0u64..3u64 {
+            let e = HistoryEntry {
+                id: "ta_c_${i}",
+                timestamp: base_ts + i.to_i64() * 1_000_000_000i64,
+                duration: 1_000_000i64,
+                exit: 0i64,
+                command: cmds[i].clone(),
+                cwd: "/proj",
+                session: "s1",
+                hostname: "box:u",
+                deleted_at: .None,
+                author: .None,
+                intent: .None,
+                shell: .None,
+                author_kind: .None,
+            }
+            let _ = try { history_save(db, e)? } catch { _ => assert false }
+        }
+
+        let tbl_opt: Option<HistoryTable> = try {
+            .Some(history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, true, 0u64)?)
+        } catch { _ => .None }
+        let .Some(tbl) = tbl_opt else { assert false; return }
+
+        let st = BatuinTuiState.new(
+            move tbl, "", FilterMode.Global, SearchMode.Fuzzy,
+            "box:u", "s1", "/proj", "/proj", true, base_ts + 10_000_000_000i64, 0i64, true, "return-original",
+        )
+        st.configure(KeymapMode.Emacs, false, "compact", db_path)
+
+        // (1) keys_scroll_exits: KEY_DOWN at selected=0 exits when true, stays when false; Ctrl+N never exits
+        st.keys_scroll_exits = true
+        let act_cn = handle_tui_event(mut st, terminal.Event.Key { code: 110u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert act_cn == tui.Action.None
+        let act_dn = handle_tui_event(mut st, terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0u8, kind: terminal.KEY_PRESS })
+        assert act_dn == tui.Action.Quit
+        assert st.outcome == TuiOutcome.Cancel
+
+        st.keys_scroll_exits = false
+        let act_dn_off = handle_tui_event(mut st, terminal.Event.Key { code: terminal.KEY_DOWN, mods: 0u8, kind: terminal.KEY_PRESS })
+        assert act_dn_off == tui.Action.None
+
+        // (2) keys_exit_past_line_start & keys_accept_past_line_start & keys_accept_past_line_end & keys_accept_with_backspace
+        st.query = ""
+        st.cursor = 0u64
+        st.keys_exit_past_line_start = true
+        st.keys_accept_past_line_start = false
+        let act_left_exit = handle_tui_event(mut st, terminal.Event.Key { code: terminal.KEY_LEFT, mods: 0u8, kind: terminal.KEY_PRESS })
+        assert act_left_exit == tui.Action.Quit
+        assert st.outcome == TuiOutcome.Cancel
+
+        st.keys_accept_past_line_start = true
+        let act_left_acc = handle_tui_event(mut st, terminal.Event.Key { code: terminal.KEY_LEFT, mods: 0u8, kind: terminal.KEY_PRESS })
+        assert act_left_acc == tui.Action.Quit
+        match st.outcome {
+            TuiOutcome.Edit { cmd } => assert cmd == "echo latest",
+            _ => assert false,
+        }
+
+        st.keys_accept_past_line_end = true
+        let act_right_acc = handle_tui_event(mut st, terminal.Event.Key { code: terminal.KEY_RIGHT, mods: 0u8, kind: terminal.KEY_PRESS })
+        assert act_right_acc == tui.Action.Quit
+        match st.outcome {
+            TuiOutcome.Edit { cmd } => assert cmd == "echo latest",
+            _ => assert false,
+        }
+
+        st.keys_accept_with_backspace = true
+        let act_bs_acc = handle_tui_event(mut st, terminal.Event.Key { code: terminal.KEY_BACKSPACE, mods: 0u8, kind: terminal.KEY_PRESS })
+        assert act_bs_acc == tui.Action.Quit
+        match st.outcome {
+            TuiOutcome.Edit { cmd } => assert cmd == "echo latest",
+            _ => assert false,
+        }
+
+        // (3) word_jump_mode ("emacs" vs "subl") + word_chars
+        st.query = "foo---bar baz"
+        st.cursor = 9u64 // right after "bar"
+        st.word_jump_mode = "emacs"
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: terminal.KEY_LEFT, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert st.cursor == 6u64 // start of "bar"
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: terminal.KEY_LEFT, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert st.cursor == 0u64 // emacs skips "---" and "foo" together
+
+        st.cursor = 6u64
+        st.word_jump_mode = "subl"
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: terminal.KEY_LEFT, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert st.cursor == 3u64 // subl stops at punctuation group "---"
+
+        // Alt+D deletes forward word
+        st.cursor = 0u64
+        st.word_jump_mode = "emacs"
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 100u32, mods: terminal.MOD_ALT, kind: terminal.KEY_PRESS })
+        assert st.query == "---bar baz"
+
+        // (4) search_filters custom Ctrl+R rotation (with and without workspace)
+        st.search_filters = [FilterMode.Global, FilterMode.Directory, FilterMode.Workspace]
+        st.filter_mode = FilterMode.Global
+        st.has_workspace = true
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 114u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert st.filter_mode == FilterMode.Directory
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 114u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert st.filter_mode == FilterMode.Workspace
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 114u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert st.filter_mode == FilterMode.Global
+
+        st.has_workspace = false
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 114u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert st.filter_mode == FilterMode.Directory
+        let _ = handle_tui_event(mut st, terminal.Event.Key { code: 114u32, mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS })
+        assert st.filter_mode == FilterMode.Global
+
+        // (5) auto_hide_height ultracompact layout hides header/tabs/preview cleanly at <= 8 rows
+        st.query = ""
+        st.cursor = 0u64
+        st.requery()
+        st.auto_hide_height = 8u64
+        st.show_help = true
+        st.show_tabs = true
+        st.show_preview = true
+        let ultra = tui.TestApp.new<TuiMsg>(80u16, 8u16)
+        ultra.rt.set_theme(tui.Theme {})
+        st.set_viewport_size(8u64, 80u64)
+        let _ = ultra.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert !ultra.contains("Batuin v0.1.0")
+        assert !ultra.contains("Inspect")
+        assert ultra.contains("echo latest")
+        assert tui.lint_layout(ultra.rt.view.decl, ultra.rt.laid).len() == 0u64
+
+        // Above auto_hide_height (12 rows): header and tabs reappear
+        let normal = tui.TestApp.new<TuiMsg>(80u16, 12u16)
+        normal.rt.set_theme(tui.Theme {})
+        st.set_viewport_size(12u64, 80u64)
+        let _ = normal.draw({ mut v => draw_batuin_tui(st, mut v) })
+        assert normal.contains("Batuin v0.1.0")
+        assert normal.contains("Inspect")
+        assert tui.lint_layout(normal.rt.view.decl, normal.rt.laid).len() == 0u64
+    }
+}
+
+test "cli_tui: Track A Atuin search operators (r/regex/, |, ^, $, ', !, smart-case) & non-interactive parity" {
+    provide {
+        std.sys.Host, SqliteNative, SodiumNative, SysNative, DaemonNative, RegexNative,
+        terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup,
+    } {
+        let _ = SodiumNative.init()
+        let td_opt: Option<std.r#test.TempDir> = try { .Some(std.r#test.TempDir.with_prefix("batuin-ta-srch")?) } catch { _ => .None }
+        let .Some(td) = td_opt else { assert false; return }
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root = std.r#test.TempDir.path(td)
+        let cfg = Config.default_with_dirs("${root}/cfg", "${root}/data")
+        let _ = try { std.sys.Fs.make_dir_all(cfg.data_dir)? } catch { _ => () }
+        let db_opt: Option<SqliteDb> = try { .Some(open_history_db(cfg.db_path, false)?) } catch { _ => .None }
+        let .Some(db) = db_opt else { assert false; return }
+        defer db.close()
+
+        let base_ts: i64 = 1_750_000_000_000_000_000i64
+        let cmds: [str; 8] = [
+            "git commit -m 'init'",
+            "git push origin main",
+            "docker compose up -d",
+            "kubectl get pods -n prod",
+            "GIT_TRACE=1 git status",
+            "ls",
+            "ls -la /tmp",
+            "cargo test --release",
+        ]
+        for i in 0u64..8u64 {
+            let e = HistoryEntry {
+                id: "ta_s_${i}",
+                timestamp: base_ts + i.to_i64() * 1_000_000_000i64,
+                duration: 1_000_000i64,
+                exit: 0i64,
+                command: cmds[i].clone(),
+                cwd: "/repo",
+                session: "s1",
+                hostname: "box:u",
+                deleted_at: .None,
+                author: .None,
+                intent: .None,
+                shell: .None,
+                author_kind: .None,
+            }
+            let _ = try { history_save(db, e)? } catch { _ => assert false }
+        }
+
+        let tbl_opt: Option<HistoryTable> = try {
+            .Some(history_load_compact(db, .None, .None, .None, .None, .None, .None, .None, true, 0u64)?)
+        } catch { _ => .None }
+        let .Some(tbl) = tbl_opt else { assert false; return }
+        let eng = SearchEngine.new()
+
+        // 1. Regex `r/.../` (closed, unclosed trailing, invalid regex no-crash, negated `!r/.../`)
+        let rx1 = eng.search_table(tbl, "r/git.*main/", SearchMode.Fuzzy, FilterMode.Global, "", "", "", "", 0u64)
+        assert rx1.len() == 1u64
+        assert tbl.cmd_str(rx1[0].row) == "git push origin main"
+
+        let rx_unclosed = eng.search_table(tbl, "r/docker\\s+compose", SearchMode.Fulltext, FilterMode.Global, "", "", "", "", 0u64)
+        assert rx_unclosed.len() == 1u64
+        assert tbl.cmd_str(rx_unclosed[0].row) == "docker compose up -d"
+
+        let rx_invalid = eng.search_table(tbl, "r/[unclosed/", SearchMode.Fuzzy, FilterMode.Global, "", "", "", "", 0u64)
+        assert rx_invalid.len() == 0u64
+
+        let rx_neg = eng.search_table(tbl, "r/kubectl/ !r/prod/", SearchMode.Fulltext, FilterMode.Global, "", "", "", "", 0u64)
+        assert rx_neg.len() == 0u64
+
+        // 2. OR operator `|` and AND-within-OR
+        let or_hits = eng.search_table(tbl, "cargo | kubectl", SearchMode.Fulltext, FilterMode.Global, "", "", "", "", 0u64)
+        assert or_hits.len() == 2u64
+
+        let or_and = eng.search_table(tbl, "git commit | docker up", SearchMode.Fuzzy, FilterMode.Global, "", "", "", "", 0u64)
+        assert or_and.len() == 2u64
+
+        // 3. Anchors `^`, `$`, `^...$`, exact `'`, and combinable negation `!`
+        let pre_hits = eng.search_table(tbl, "^git", SearchMode.Fulltext, FilterMode.Global, "", "", "", "", 0u64)
+        assert pre_hits.len() == 3u64 // includes smart-case lowercase match on "GIT_TRACE=1 git status"
+
+        let suf_hits = eng.search_table(tbl, "main$", SearchMode.Fulltext, FilterMode.Global, "", "", "", "", 0u64)
+        assert suf_hits.len() == 1u64 && tbl.cmd_str(suf_hits[0].row) == "git push origin main"
+
+        let full_hits = eng.search_table(tbl, "^ls$", SearchMode.Fulltext, FilterMode.Global, "", "", "", "", 0u64)
+        assert full_hits.len() == 1u64 && tbl.cmd_str(full_hits[0].row) == "ls"
+
+        let exact_hits = eng.search_table(tbl, "'compose", SearchMode.Fuzzy, FilterMode.Global, "", "", "", "", 0u64)
+        assert exact_hits.len() == 1u64 && tbl.cmd_str(exact_hits[0].row) == "docker compose up -d"
+
+        let neg_pre = eng.search_table(tbl, "git !^GIT_TRACE !main$", SearchMode.Fulltext, FilterMode.Global, "", "", "", "", 0u64)
+        assert neg_pre.len() == 1u64 && tbl.cmd_str(neg_pre[0].row) == "git commit -m 'init'"
+
+        // 4. Smart-case sensitivity (uppercase triggers case-sensitive)
+        let sc_upper = eng.search_table(tbl, "GIT_TRACE", SearchMode.Fulltext, FilterMode.Global, "", "", "", "", 0u64)
+        assert sc_upper.len() == 1u64
+        let sc_upper_miss = eng.search_table(tbl, "DOCKER", SearchMode.Fulltext, FilterMode.Global, "", "", "", "", 0u64)
+        assert sc_upper_miss.len() == 0u64
+        let sc_lower_hit = eng.search_table(tbl, "git_trace", SearchMode.Fulltext, FilterMode.Global, "", "", "", "", 0u64)
+        assert sc_lower_hit.len() == 1u64
+
+        // 5. Highlight positions handle operators cleanly
+        let pos_or = compute_match_positions(mut eng, "^git | main$", SearchMode.Fulltext, "git push origin main")
+        assert pos_or.len() == 7u64 // "git"(3) + "main"(4)
+
+        // 6. Non-interactive `cmd_search_entry`: exit 1 on 0 results, exit 0 on regex & --reverse matches
+        let rc_miss = cmd_search_entry(cfg, ["batuin", "search", "nonexistent_xyz_999"])
+        assert rc_miss == 1u8
+        let rc_rx = cmd_search_entry(cfg, ["batuin", "search", "--cmd-only", "r/git.*main/"])
+        assert rc_rx == 0u8
+        let rc_rev = cmd_search_entry(cfg, ["batuin", "search", "--cmd-only", "--reverse", "git"])
+        assert rc_rev == 0u8
     }
 }

@@ -311,8 +311,48 @@ pub fn decrypt_store_record(rec: StoreRecord, master_key: [u8]) -> Vec<u8> needs
     base64_decode_any(b64_data)?
 }
 
+/// Returns `true` for Atuin 18.24.5 plaintext record tags whose payloads are stored
+/// unencrypted without a CEK (e.g. `"packfile"` manifests).
+pub fn is_plaintext_tag(tag: str) -> bool {
+    tag == "packfile"
+}
+
+priv fn vec_u8_to_utf8_str(data: [u8]) -> str fails { CryptoError } {
+    let b = std.bytes.Bytes.with_capacity(data.len())
+    b.push_bytes(data)
+    try { b.to_str()? } catch {
+        std.Malformed { .. } => fail CryptoError { message: "plaintext record payload is not valid UTF-8" },
+    }
+}
+
+priv fn str_to_vec_u8(s: str) -> Vec<u8> {
+    let sb: [u8] = s
+    let out: Vec<u8> = Vec.with_capacity(sb.len())
+    for i in 0u64..sb.len() { out.push(sb[i]) }
+    out
+}
+
 /// Converts a compact `StoreRecord` to Sync v2 HTTP wire tokens (`v4.local....`, `{"wpk":...,"kid":...}`).
+/// Plaintext tags (e.g. `"packfile"`) pass their UTF-8 payload through without PASETO/CEK encoding.
 pub fn store_record_to_wire(rec: StoreRecord) -> WireRecord fails { CryptoError } {
+    if is_plaintext_tag(rec.tag) {
+        let data_token = vec_u8_to_utf8_str(rec.data.view_of())?
+        let cek_json = if rec.cek.len() == 0u64 {
+            ""
+        } else {
+            try { vec_u8_to_utf8_str(rec.cek.view_of())? } catch { _ => "" }
+        }
+        return WireRecord {
+            id: rec.id.clone(),
+            idx: rec.idx,
+            host: rec.host.clone(),
+            tag: rec.tag.clone(),
+            timestamp: rec.timestamp,
+            version: rec.version.clone(),
+            data_token,
+            cek_json,
+        }
+    }
     let (wpk_raw, kid_raw) = parse_cek_blob(rec.cek.view_of())?
     let p_raw = parse_data_blob(rec.data.view_of())?
     let data_token = "v4.local.${base64_url_nopad_encode(p_raw.view_of())}"
@@ -332,7 +372,20 @@ pub fn store_record_to_wire(rec: StoreRecord) -> WireRecord fails { CryptoError 
 }
 
 /// Converts Sync v2 HTTP wire fields into a compact `StoreRecord` for `records.db`.
+/// Plaintext tags (e.g. `"packfile"`) store their UTF-8 payload directly without PASETO/CEK parsing.
 pub fn wire_record_to_store(w: WireRecord) -> StoreRecord fails { CryptoError } {
+    if is_plaintext_tag(w.tag) {
+        return StoreRecord {
+            id: w.id.clone(),
+            idx: w.idx,
+            host: w.host.clone(),
+            tag: w.tag.clone(),
+            timestamp: w.timestamp,
+            version: w.version.clone(),
+            data: str_to_vec_u8(w.data_token),
+            cek: str_to_vec_u8(w.cek_json),
+        }
+    }
     let data_bytes: [u8] = w.data_token
     let cek_bytes: [u8] = w.cek_json
     let p_raw = parse_data_blob(data_bytes)?
@@ -354,7 +407,9 @@ pub fn wire_record_to_store(w: WireRecord) -> StoreRecord fails { CryptoError } 
 
 /// Returns `true` when `rec` already uses Atuin 18.24.5's compact on-disk encoding:
 /// 129-byte raw binary `cek` (`wpk_raw(96) || kid_raw(33)`) and raw binary `data` (no `"v4.local."` ASCII prefix).
+/// Plaintext tags (e.g. `"packfile"`) are always treated as already compact.
 pub fn is_record_compact(rec: StoreRecord) -> bool {
+    if is_plaintext_tag(rec.tag) { return true }
     let cek_ok = rec.cek.len() == 129u64
     let data_legacy = rec.data.len() >= 9u64 && std.bytes.eq(rec.data[0..9], b"v4.local.")
     cek_ok && !data_legacy
@@ -362,7 +417,24 @@ pub fn is_record_compact(rec: StoreRecord) -> bool {
 
 /// Rewrites any legacy JSON `cek` / ASCII `"v4.local."` `data` `StoreRecord` into
 /// Atuin 18.24.5's 129-byte binary `cek` + raw binary `data` compact format.
+/// Plaintext tags (e.g. `"packfile"`) pass through unchanged.
 pub fn compact_store_record(rec: StoreRecord) -> StoreRecord fails { CryptoError } {
+    if is_plaintext_tag(rec.tag) {
+        let data_copy: Vec<u8> = Vec.with_capacity(rec.data.len())
+        for i in 0u64..rec.data.len() { data_copy.push(rec.data[i]) }
+        let cek_copy: Vec<u8> = Vec.with_capacity(rec.cek.len())
+        for i in 0u64..rec.cek.len() { cek_copy.push(rec.cek[i]) }
+        return StoreRecord {
+            id: rec.id.clone(),
+            idx: rec.idx,
+            host: rec.host.clone(),
+            tag: rec.tag.clone(),
+            timestamp: rec.timestamp,
+            version: rec.version.clone(),
+            data: data_copy,
+            cek: cek_copy,
+        }
+    }
     let (wpk_raw, kid_raw) = parse_cek_blob(rec.cek.view_of())?
     let p_raw = parse_data_blob(rec.data.view_of())?
     let cek_blob = std.bytes.Bytes.with_capacity(129u64)
