@@ -4414,7 +4414,7 @@ priv fn ai_https_post(url: str, token: str, json_body: str) -> HttpReply needs {
     OpenSslNative, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns,
 } fails { SyncError } {
     let req = http.ClientRequest.new(http.Method.Post, url)
-    req = try { req.with_header("User-Agent", "batuin/0.1.0")? } catch {
+    req = try { req.with_header("User-Agent", "batuin/${BATUIN_VERSION}")? } catch {
         _ => fail SyncError { message: "failed to set User-Agent header" },
     }
     if token.len() > 0u64 {

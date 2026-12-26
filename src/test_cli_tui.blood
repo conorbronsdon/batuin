@@ -162,7 +162,7 @@ test "cli_tui: TUI vim modes, Alt+1..9, Ctrl+O inspector, Ctrl+Y copy, invert & 
         let app = tui.TestApp.new<TuiMsg>(100u16, 22u16)
         app.rt.set_theme(tui.Theme {})
         let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
-        assert app.contains("Batuin v0.1.0")
+        assert app.contains("Batuin v${BATUIN_VERSION}")
         // Atuin 18.24.5 does NOT render a custom [VIM-I]/[VIM-N] badge in the header
         assert !app.contains("VIM-I")
         assert !app.contains("VIM-N")
@@ -1198,7 +1198,7 @@ test "cli_tui: show_help=false hides header and keeps selected row visible acros
         app.rt.set_theme(tui.Theme {})
         st.set_viewport_size(15u64, 80u64)
         let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
-        assert !app.contains("Batuin v0.1.0")
+        assert !app.contains("Batuin v${BATUIN_VERSION}")
         assert app.contains(" > ")
         assert app.contains("echo gamma")
         assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
@@ -1207,7 +1207,7 @@ test "cli_tui: show_help=false hides header and keeps selected row visible acros
         st.style = "full"
         st.set_viewport_size(15u64, 80u64)
         let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
-        assert !app.contains("Batuin v0.1.0")
+        assert !app.contains("Batuin v${BATUIN_VERSION}")
         assert app.contains(" > ")
         assert app.contains("echo gamma")
         assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
@@ -1218,7 +1218,7 @@ test "cli_tui: show_help=false hides header and keeps selected row visible acros
         st.show_tabs = false
         st.set_viewport_size(15u64, 80u64)
         let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
-        assert !app.contains("Batuin v0.1.0")
+        assert !app.contains("Batuin v${BATUIN_VERSION}")
         assert app.contains(" > ")
         assert app.contains("echo gamma")
         assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
@@ -1231,7 +1231,7 @@ test "cli_tui: show_help=false hides header and keeps selected row visible acros
         st.show_tabs = true
         st.set_viewport_size(12u64, 60u64)
         let _ = narrow.draw({ mut v => draw_batuin_tui(st, mut v) })
-        assert !narrow.contains("Batuin v0.1.0")
+        assert !narrow.contains("Batuin v${BATUIN_VERSION}")
         assert narrow.contains(" > ")
         assert tui.lint_layout(narrow.rt.view.decl, narrow.rt.laid).len() == 0u64
 
@@ -1240,7 +1240,7 @@ test "cli_tui: show_help=false hides header and keeps selected row visible acros
         assert st.show_inspector
         tui_load_inspector_data(mut st)
         let _ = app.draw({ mut v => draw_batuin_tui(st, mut v) })
-        assert !app.contains("Batuin v0.1.0")
+        assert !app.contains("Batuin v${BATUIN_VERSION}")
         assert app.contains("Selected run")
         assert app.contains("<esc>: search")
         assert tui.lint_layout(app.rt.view.decl, app.rt.laid).len() == 0u64
@@ -1488,7 +1488,7 @@ test "cli_tui: Track A Config TUI wiring ([keys], word_jump_mode/word_chars, aut
         ultra.rt.set_theme(tui.Theme {})
         st.set_viewport_size(8u64, 80u64)
         let _ = ultra.draw({ mut v => draw_batuin_tui(st, mut v) })
-        assert !ultra.contains("Batuin v0.1.0")
+        assert !ultra.contains("Batuin v${BATUIN_VERSION}")
         assert !ultra.contains("Inspect")
         assert ultra.contains("echo latest")
         assert tui.lint_layout(ultra.rt.view.decl, ultra.rt.laid).len() == 0u64
@@ -1498,7 +1498,7 @@ test "cli_tui: Track A Config TUI wiring ([keys], word_jump_mode/word_chars, aut
         normal.rt.set_theme(tui.Theme {})
         st.set_viewport_size(12u64, 80u64)
         let _ = normal.draw({ mut v => draw_batuin_tui(st, mut v) })
-        assert normal.contains("Batuin v0.1.0")
+        assert normal.contains("Batuin v${BATUIN_VERSION}")
         assert normal.contains("Inspect")
         assert tui.lint_layout(normal.rt.view.decl, normal.rt.laid).len() == 0u64
     }

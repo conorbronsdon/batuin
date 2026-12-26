@@ -60,7 +60,7 @@ pub fn sync_http_request_cfg(
     json_body_opt: Option<str>,
 ) -> HttpReply needs { OpenSslNative, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } fails { SyncError } {
     let req = http.ClientRequest.new(method, url)
-    req = try { req.with_header("User-Agent", "batuin/0.1.0")? } catch {
+    req = try { req.with_header("User-Agent", "batuin/${BATUIN_VERSION}")? } catch {
         _ => fail SyncError { message: "failed to set User-Agent header" },
     }
     req = try { req.with_header("Atuin-Version", "18.24.5")? } catch {

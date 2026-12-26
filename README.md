@@ -54,7 +54,7 @@ Prebuilt Linux `x86_64` binaries (`glibc >= 2.34`, `libsodium` statically linked
 
 ```bash
 mkdir -p ~/.local/bin
-curl -fsSL https://github.com/minpeter/batuin/releases/download/v0.1.0/batuin-v0.1.0-linux-x86_64.tar.gz \
+curl -fsSL https://github.com/minpeter/batuin/releases/download/v0.1.1/batuin-v0.1.1-linux-x86_64.tar.gz \
   | tar -xz -C ~/.local/bin batuin
 batuin --version
 ```

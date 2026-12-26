@@ -445,7 +445,7 @@ pub fn daemon_handle_ipc_line(
         out.push_u64(st.tail_fds.len())
         out.push_str(",\"socket\":")
         std.json.push_str(mut out, dcfg.socket_path)
-        out.push_str(",\"version\":\"0.1.0\"}")
+        out.push_str(",\"version\":\"${BATUIN_VERSION}\"}")
         let s = try { out.to_str()? } catch { std.Malformed { .. } => "{\"ok\":true}" }
         return (s, false)
     }
@@ -2245,7 +2245,7 @@ priv fn hpack_decode_int(buf: [u8], mut pos: u64, prefix_bits: u64) -> Option<u6
 // ---------- RFC 7541 Appendix B Canonical HPACK Huffman Decoder ----------
 
 pub const DAEMON_BUILD_HEADER: str = "x-atuin-build"
-pub const DAEMON_BUILD_STR: str = "18.24.5+batuin-0.1.0"
+pub const DAEMON_BUILD_STR: str = "18.24.5+batuin-0.1.1"
 
 // Canonical code start per bit length L in 0..=30 (RFC 7541 Appendix B, Kraft sum = 2^30)
 priv const HPACK_HUFF_FIRST: [u64; 31] = [

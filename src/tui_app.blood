@@ -832,7 +832,7 @@ priv fn draw_atuin_header(s: BatuinTuiState, mut v: tui.View<TuiMsg>, cols: u64)
         background: bg,
         padding: tui.Insets.x(1u8),
     })
-    let title = "Batuin v0.1.0"
+    let title = "Batuin v${BATUIN_VERSION}"
     let count_txt = if s.status_msg.len() > 0u64 {
         "${s.status_msg}  history count: ${s.total_history_count}"
     } else {
