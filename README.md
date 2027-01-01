@@ -63,7 +63,7 @@ batuin --version
 
 ### Prerequisites
 
-- Blood compiler (`blood 0.0.29+`) + `clang` (16+) & `lld`
+- Blood compiler (`blood 0.0.30+`) + `clang` (16+) & `lld`
 - System C libraries: `libsqlite3`, `libsodium`, `libssl`, `libcrypto`, `libzstd`
 
 ### Build & Test
